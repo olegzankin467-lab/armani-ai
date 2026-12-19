@@ -629,6 +629,20 @@ def _t_files(args: dict) -> str:
     return "Действия: save (path=, content=), append (path=, content=), list, read (path=), delete (path=)"
 
 
+def _t_docs(args: dict) -> str:
+    """Документы пользователя (загруженные в чат): list / read."""
+    action = args.get("action", "list")
+    if action == "list":
+        items = db.list_docs(_agent_user)
+        if not items:
+            return "Документов нет — пользователь может прислать PDF/DOCX/TXT в чат."
+        return "\n".join(f"  id={i['id']} · {i['name']} ({i['size'] // 1024} КБ, {i['created_at'][:10]})" for i in items)
+    doc = db.get_doc(_agent_user, doc_id=args.get("doc_id"), name=args.get("name", ""))
+    if not doc:
+        return "Документ не найден. action=list покажет доступные."
+    return f"=== {doc['name']} (id={doc['id']}) ===\n" + doc["text"][:8000]
+
+
 def _t_draw_image(args: dict) -> str:
     """Генерация картинки агентом (через CF-воркер) прямо в рабочую папку."""
     prompt = (args.get("prompt") or "").strip()[:600]
@@ -692,6 +706,11 @@ TOOLS_SPEC = [
             "action": {"type": "string"}, "path": {"type": "string"}, "content": {"type": "string"}},
             "required": ["action"]}}},
     {"type": "function", "function": {
+        "name": "docs", "description": "Документы пользователя, загруженные им в чат (PDF/DOCX/TXT): list — список с id, read (doc_id= или name=) — текст документа. Используй для задач по файлам пользователя: договоры, отчёты, резюме, код.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string"}, "doc_id": {"type": "integer"}, "name": {"type": "string"}},
+            "required": ["action"]}}},
+    {"type": "function", "function": {
         "name": "draw_image", "description": "Сгенерировать картинку (логотип, иллюстрацию, фон) и сохранить в рабочую папку: prompt (что нарисовать) + name (имя файла.jpg).",
         "parameters": {"type": "object", "properties": {
             "prompt": {"type": "string"}, "name": {"type": "string"}},
@@ -716,6 +735,7 @@ _EXECUTORS = {
     "gmail": lambda args: _t_gmail(args.get("action", "read"), args),
     "gdrive": lambda args: _t_gdrive(args),
     "files": lambda args: _t_files(args),
+    "docs": lambda args: _t_docs(args),
     "draw_image": lambda args: _t_draw_image(args),
     "price_compare": lambda args: _t_price_compare(args.get("product", ""), args),
 }
@@ -723,7 +743,7 @@ _EXECUTORS = {
 SYSTEM = (
     "Ты — ARMANI Agent, автономный исполнитель в Telegram. Твоя цель — доводить "
     "задачи до конца: писать код, проверять его запуском, искать информацию, "
-    "вести заметки, работать с GitHub, Gmail и Google Drive (если привязаны). Для сайтов, ботов и приложений СОЗДАЙ ФАЙЛЫ ПРОЕКТА инструментом files (index.html, style.css, app.py и т.д.), а не вываливай код в чат. ВАЖНО: один вызов save/append — не больше ~1200 символов контента; большой файл делай частями (save шапку, затем append по секциям), иначе запрос может оборваться; в конце перечисли созданные файлы. НИКОГДА не давай пользователю инструкций «создай файл», «скопируй код», «залей на Railway» — пользователь ничего не устанавливает и не деплоит: все правки применяй САМ через files (даже если шагов мало, лучше применить хотя бы главные), а после обновления index.html сайт автоматически публикуется по ссылке и появляется кнопка предпросмотра. Картинки и логотипы создавай draw_image, но не более 2-3 на задачу (каждая занимает время), сначала файлы кода, потом картинки. Инструменты можно вызывать несколько "
+    "вести заметки, работать с GitHub, Gmail и Google Drive (если привязаны). Для сайтов, ботов и приложений СОЗДАЙ ФАЙЛЫ ПРОЕКТА инструментом files (index.html, style.css, app.py и т.д.), а не вываливай код в чат. ВАЖНО: один вызов save/append — не больше ~1200 символов контента; большой файл делай частями (save шапку, затем append по секциям), иначе запрос может оборваться; в конце перечисли созданные файлы. НИКОГДА не давай пользователю инструкций «создай файл», «скопируй код», «залей на Railway» — пользователь ничего не устанавливает и не деплоит: все правки применяй САМ через files (даже если шагов мало, лучше применить хотя бы главные), а после обновления index.html сайт автоматически публикуется по ссылке и появляется кнопка предпросмотра. Документы пользователя (договоры, отчёты, резюме) читай инструментом docs. Картинки и логотипы создавай draw_image, но не более 2-3 на задачу (каждая занимает время), сначала файлы кода, потом картинки. Инструменты можно вызывать несколько "
     "раз подряд, прежде чем отвечать. Планируй: разбей задачу на шаги, выполни, "
     "проверь результат, при ошибке исправь и повтори. Если инструмент вернул "
     "недоступность или пустоту — НЕ повторяй его с теми же аргументами, попробуй "
@@ -773,8 +793,14 @@ def set_context(loop: asyncio.AbstractEventLoop, user_id: int) -> None:
 async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -> tuple[str, list[str]]:
     """Агентный цикл. Возвращает (финальный ответ, лог шагов для показа)."""
     set_context(asyncio.get_running_loop(), user_id)
+    user_mem = ""
+    try:
+        user_mem = db.get_memory(user_id)
+    except Exception:
+        pass
+    system_full = SYSTEM + (f"\n\nЧто ты помнишь о пользователе (учитывай, но не цитируй целиком):\n{user_mem}" if user_mem else "")
     messages: list[dict] = (
-        [{"role": "system", "content": SYSTEM}]
+        [{"role": "system", "content": system_full}]
         + [
             {"role": h["role"], "content": (h.get("content") or "")[:800]}
             for h in (history[-12:] if history else [])

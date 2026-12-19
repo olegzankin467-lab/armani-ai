@@ -600,6 +600,101 @@ async def cb_file(cb: CallbackQuery, bot: Bot):
     await cb.message.answer_document(FSInputFile(f), caption=f"📄 {rel}")
 
 
+# ------------------------------------------------------- долгосрочная память
+
+def _profile_add(user_id: int, fact: str) -> None:
+    fact = fact.strip().lstrip("•-; ")[:300]
+    if not fact:
+        return
+    cur = db.get_memory(user_id)
+    low_cur = cur.lower()
+    for piece in fact.split(";"):
+        piece = piece.strip()[:300]
+        if piece and piece.lower() not in low_cur:
+            cur = (cur + "\n• " + piece).strip()[:2000]
+            low_cur = cur.lower()
+    db.set_memory(user_id, cur)
+
+
+@router.message(Command("memory"))
+async def cmd_memory(message: Message):
+    mem = db.get_memory(message.from_user.id)
+    if not mem:
+        await message.answer(
+            "🧠 <b>Долгосрочная память пуста</b>\n\n"
+            "Бот запоминает важное о тебе сам по ходу chats, а ещё понимает команды:\n"
+            "▸ «запомни я живу в Казани»\n"
+            "▸ «запомни пиши кратко и по делу»"
+        )
+        return
+    await message.answer(
+        f"🧠 <b>Что бот помнит о тебе:</b>\n{mem}\n\n"
+        "<i>/forget — забыть всё</i>"
+    )
+
+
+@router.message(Command("forget"))
+async def cmd_forget(message: Message):
+    db.set_memory(message.from_user.id, "")
+    await message.answer("🧠 Память очищена — бот ничего о тебе не помнит.")
+
+
+# ------------------------------------------------------- экспорт чата
+
+@router.message(Command("export"))
+async def cmd_export(message: Message):
+    import tempfile
+    import webapp as webapp_mod
+
+    uid = message.from_user.id
+    cid = db.get_current_chat(uid)
+    chat_row = db.get_chat(cid)
+    name = (chat_row["name"] if chat_row and chat_row["name"] else "Чат")[:60]
+    history = db.get_history(uid, limit=200)
+    if not history:
+        await message.answer("Чат пуст — экспортировать нечего. Напиши что-нибудь сначала.")
+        return
+    rows: list[str] = []
+    for m in history:
+        if m["role"] == "user":
+            rows.append(
+                '<div class="msg user"><div class="who">👤 Ты</div>'
+                f"<div>{html.escape((m.get('content') or '')[:4000])}</div></div>"
+            )
+        else:
+            body = webapp_mod._answer_html((m.get("content") or "")[:8000])
+            rows.append(f'<div class="msg bot"><div class="who">🤖 ARMANI</div><div>{body}</div></div>')
+    page = (
+        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        f"<title>{html.escape(name)} — ARMANI AI</title><style>"
+        "body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Roboto,sans-serif;padding:16px}"
+        ".top{text-align:center;margin:6px 0 18px}.top h1{font-size:17px;margin:0 0 3px}"
+        ".top .sub{color:#8b8b94;font-size:12px}"
+        ".msg{border-radius:14px;padding:11px 13px;margin:0 0 10px;max-width:92%}"
+        ".msg.user{background:#25204a;margin-left:auto}"
+        ".msg.bot{background:#16161a;border:1px solid #26262c}"
+        ".who{font-size:11px;color:#8b8b94;margin-bottom:5px;letter-spacing:.06em}"
+        ".msg div div{word-wrap:break-word}"
+        "p{margin:0 0 8px}h2,h3{margin:10px 0 6px}code{background:#23232b;border-radius:5px;padding:1px 5px}"
+        "pre{background:#191920;border:1px solid #26262c;border-radius:10px;padding:10px;overflow-x:auto}"
+        "table{border-collapse:collapse}td,th{border:1px solid #2c2c34;padding:4px 8px}"
+        "</style></head><body>"
+        f'<div class="top"><h1>{html.escape(name)}</h1>'
+        f'<div class="sub">ARMANI AI · {len(history)} сообщений · экспорт из Telegram</div></div>'
+        + "".join(rows) + "</body></html>"
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False, encoding="utf-8") as f:
+        f.write(page)
+        path = f.name
+    from aiogram.types import FSInputFile
+
+    await message.answer_document(
+        FSInputFile(path, filename=f"armani-{name.replace(' ', '_')[:30]}.html"),
+        caption=f"📜 Экспорт чата «{name}» — открой в браузере и поделись",
+    )
+
+
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext):
     await state.clear()
@@ -890,6 +985,27 @@ async def _send_picture(message: Message, status: Message, img_bytes: bytes, mod
     await message.answer_photo(photo=photo, caption=f"{html.escape(caption[:150])} · {model}")
 
 
+async def _auto_profile(user_id: int):
+    """Фоновое извлечение постоянных фактов о юзере из свежего диалога (flash, дёшево)."""
+    try:
+        hist = db.get_history(user_id, limit=6)
+        if not hist:
+            return
+        convo = "\n".join(f"{'ЮЗЕР' if m['role']=='user' else 'БОТ'}: {(m.get('content') or '')[:300]}" for m in hist)
+        r = await chat(
+            "Из диалога извлеки ТОЛЬКО устойчивые факты О ПОЛЬЗОВАТЕЛЕ, полезные для будущих ответов "
+            "(город, профессия, предпочтения в стиле ответов, постоянные проекты, известные данные). "
+            "Временные/случайные вещи игнорируй. Если фактов нет — верни ровно NOTHING. "
+            "Формат: факты через ; без вступлений. Диалог:\n" + convo,
+            mode="text", tier="flash",
+        )
+        r = (r or "").strip()
+        if r and r.upper() != "NOTHING" and len(r) < 800:
+            _profile_add(user_id, r)
+    except Exception:
+        pass
+
+
 async def _deliver_llm(message: Message, status: Message, request: str, result: str, user_id: int):
     """Короткий ответ — одним сообщением в чат.
     Длинный — одно сообщение с превью + кнопка «Полный ответ»: мини-приложение
@@ -912,6 +1028,20 @@ async def _deliver_llm(message: Message, status: Message, request: str, result: 
         except TelegramBadRequest:
             pass  # фолбэк ниже: разрежем в чат
 
+    # стриминг: короткий ответ проявляется «живым набором», затем финальная вёрстка
+    full = parts[0]
+    plain = html.unescape(_preview_html(full))
+    plain = re.sub(r"<[^>]+>", "", plain)
+    if 120 < len(plain) <= 1500:
+        step = max(40, len(plain) // 8)
+        shown = 0
+        try:
+            for _ in range(8):
+                shown = min(len(plain), shown + step)
+                await status.edit_text(plain[:shown] + " ▌")
+                await asyncio.sleep(0.3)
+        except TelegramBadRequest:
+            pass
     await _edit_html(status, parts[0])
     for p in parts[1:]:
         await asyncio.sleep(0.35)
@@ -1005,6 +1135,15 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
         await _handle_photo_analysis(message, bot)
         return
 
+    # «запомни …» — прямая запись в долгосрочную память
+    if mode in ("text", "code", "agent") and prompt.lower().startswith("запомни"):
+        fact = prompt[7:].strip()
+        if fact:
+            _profile_add(message.from_user.id, fact)
+            await message.answer(f"🧠 Запомнил: <b>{fact[:200]}</b>\n<i>буду учитывать всегда (/memory — что помню)</i>")
+            await _follow_up(message)
+            return
+
     prompt = (message.text or "").strip()
     if not prompt:
         await message.answer("Пришли промпт текстом.")
@@ -1035,6 +1174,8 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
             db.add_history(message.from_user.id, "user", prompt)
             db.add_history(message.from_user.id, "assistant", result)
             asyncio.create_task(_autoname_chat(message.from_user.id, prompt))
+            if len(db.get_history(message.from_user.id)) % 6 == 0:
+                asyncio.create_task(_auto_profile(message.from_user.id))
             await _deliver_llm(message, status, prompt, result, message.from_user.id)
             await _follow_up(message)
             return
@@ -1646,6 +1787,94 @@ async def on_service_token(message: Message, state: FSMContext):
         "Агент теперь умеет: читать последние письма, искать по ящику, отправлять письма.",
         reply_markup=main_menu(),
     )
+
+
+# ------------------------------------------------------- документы (PDF/DOCX/TXT)
+
+def _extract_doc_text(name: str, payload: bytes) -> str | None:
+    low = name.lower()
+    try:
+        if low.endswith(".pdf"):
+            from pypdf import PdfReader
+            from io import BytesIO as _BIO
+
+            reader = PdfReader(_BIO(payload))
+            pages = [(pg.extract_text() or "") for pg in reader.pages[:60]]
+            return "\n".join(pages).strip() or None
+        if low.endswith((".docx", ".doc")):
+            from docx import Document as _Doc
+            from io import BytesIO as _BIO2
+
+            d = _Doc(_BIO2(payload))
+            parts = [p.text for p in d.paragraphs[:2000]]
+            for t in d.tables[:40]:
+                for row in t.rows:
+                    parts.append(" | ".join(c.text.strip() for c in row.cells))
+            return "\n".join(x for x in parts if x).strip() or None
+        if low.endswith((".txt", ".md", ".csv", ".py", ".js", ".html", ".css", ".json", ".log", ".xml", ".yaml", ".yml")):
+            return payload.decode("utf-8", errors="replace").strip() or None
+    except Exception:
+        return None
+    return None
+
+
+@router.message(F.document)
+async def on_document(message: Message, bot: Bot, state: FSMContext):
+    import tempfile
+
+    doc = message.document
+    name = doc.file_name or "документ"
+    if doc.file_size and doc.file_size > 10_000_000:
+        await message.answer("Файл больше 10 МБ — не потяну. Пришли поменьше.")
+        return
+    thinking: Message = await message.answer("📄 Читаю документ…")
+    f = await bot.get_file(doc.file_id)
+    with tempfile.NamedTemporaryFile(delete=False) as tmp:
+        await bot.download_file(f.file_path, tmp)
+        path = tmp.name
+    try:
+        payload = open(path, "rb").read()
+    finally:
+        import os as _os
+
+        _os.unlink(path)
+    text = _extract_doc_text(name, payload)
+    if text is None:
+        try:
+            await thinking.edit_text(
+                f"✕ Формат «{name.rsplit('.', 1)[-1]}» пока не умею. Поддерживаю: PDF, DOCX, TXT, CSV, MD, код и конфиги."
+            )
+        except TelegramBadRequest:
+            pass
+        return
+    text = text[:40000]
+    doc_id = db.save_doc(message.from_user.id, name, text)
+    question = (message.caption or "").strip()
+    if not question:
+        question = "Кратко: что это за документ, структура и главные пункты. По-русски."
+    try:
+        await thinking.edit_text(f"📄 <b>{html.escape(name)}</b> прочитан ({len(text) // 1024} КБ текста)\n⏳ Анализирую…")
+    except TelegramBadRequest:
+        pass
+    uid = message.from_user.id
+    row = db.ensure_user(uid)
+    tier = norm_tier(row["model"])
+    result = await chat(
+        f"Документ «{name}»:\n\n{text[:15000]}\n\nВопрос пользователя: {question}",
+        mode="text",
+        memory=db.get_memory(uid),
+        history=db.get_history(uid),
+        tier=tier,
+    )
+    db.add_history(uid, "user", f"[документ: {name}] {question}")
+    db.add_history(uid, "assistant", result)
+    await _deliver_llm(message, thinking, f"📄 {name}: {question}", result, uid)
+    await message.answer(
+        f"✓ Документ сохранён (id {doc_id}) — агент может читать его по запросу. "
+        "Задай вопрос по нему следующим сообщением или напиши агенту.",
+        reply_markup=main_menu(),
+    )
+    await _follow_up(message)
 
 
 @router.message(Command("allow"))

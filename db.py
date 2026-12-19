@@ -81,6 +81,17 @@ def _get() -> sqlite3.Connection:
         )
         _conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS docs (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id    INTEGER NOT NULL,
+                name       TEXT NOT NULL,
+                text       TEXT NOT NULL,
+                created_at TEXT DEFAULT (datetime('now'))
+            )
+            """
+        )
+        _conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS long_answers (
                 id         TEXT PRIMARY KEY,
                 user_id    INTEGER NOT NULL,
@@ -456,6 +467,57 @@ def user_info(user_id: int) -> dict | None:
 # ------------------------------------------------------------------ токены
 
 TOKEN_PACK: int = 5_000_000  # объём пакета ключа (cheapdev, заказ 66431490177)
+
+
+def save_doc(user_id: int, name: str, text: str) -> int:
+    """Сохраняет извлечённый текст документа (последние 5 на юзера)."""
+    with _lock:
+        conn = _get()
+        conn.execute(
+            "DELETE FROM docs WHERE user_id = ? AND id NOT IN ("
+            "SELECT id FROM docs WHERE user_id = ? ORDER BY id DESC LIMIT 4)",
+            (user_id, user_id),
+        )
+        cur = conn.execute(
+            "INSERT INTO docs (user_id, name, text) VALUES (?, ?, ?)",
+            (user_id, name[:120], text[:60000]),
+        )
+        conn.commit()
+        return cur.lastrowid
+
+
+def list_docs(user_id: int) -> list[sqlite3.Row]:
+    with _lock:
+        return _get().execute(
+            "SELECT id, name, length(text) AS size, created_at FROM docs "
+            "WHERE user_id = ? ORDER BY id DESC", (user_id,),
+        ).fetchall()
+
+
+def get_doc(user_id: int, doc_id: int | None = None, name: str = "") -> sqlite3.Row | None:
+    with _lock:
+        if doc_id:
+            return _get().execute(
+                "SELECT id, name, text FROM docs WHERE user_id = ? AND id = ?",
+                (user_id, doc_id),
+            ).fetchone()
+        if name:
+            return _get().execute(
+                "SELECT id, name, text FROM docs WHERE user_id = ? AND name LIKE ? "
+                "ORDER BY id DESC LIMIT 1", (user_id, f"%{name[:60]}%"),
+            ).fetchone()
+        return _get().execute(
+            "SELECT id, name, text FROM docs WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+
+
+def get_memory(user_id: int) -> str:
+    with _lock:
+        row = _get().execute(
+            "SELECT memory FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return (row["memory"] if row else "") or ""
 
 
 def tokens_remaining() -> int:

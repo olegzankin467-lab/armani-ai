@@ -4,3 +4,5 @@ python-dotenv>=1.0
 Pillow>=10.0
 google-auth>=2
 requests>=2.31
+pypdf
+python-docx
