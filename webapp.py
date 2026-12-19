@@ -17,28 +17,124 @@ import db_helpers
 
 CODE_RE = re.compile(r"```(\w+)?\n(.*?)```", re.DOTALL)
 
+_HEAD_RE = re.compile(r"^(#{1,4})\s+(.*)$")
+_LIST_RE = re.compile(r"^\s*([-*•]|\d+[.)])\s+(.*)$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?[\s:\-|]+\|?\s*$")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_ITAL_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+_CODE_IN_RE = re.compile(r"`([^`]+)`")
+
+
+def _inline(s: str) -> str:
+    """Инлайн-разметка (строка уже экранирована от HTML)."""
+    s = _LINK_RE.sub(r'<a href="\2" target="_blank" rel="noopener">\1</a>', s)
+    s = _BOLD_RE.sub(r"<strong>\1</strong>", s)
+    s = _ITAL_RE.sub(r"<em>\1</em>", s)
+    s = _CODE_IN_RE.sub(r"<code>\1</code>", s)
+    return s
+
+
+def _md_blocks(text: str) -> str:
+    """Markdown-блоки без кодовых ограждений -> HTML."""
+    out: list[str] = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip():
+            i += 1
+            continue
+        m = _HEAD_RE.match(line)
+        if m:
+            lvl = min(len(m.group(1)) + 1, 4)  # # -> h2, ## -> h3 ...
+            out.append(f"<h{lvl}>{_inline(html.escape(m.group(2).strip()))}</h{lvl}>")
+            i += 1
+            continue
+        if line.strip().startswith("|"):
+            rows: list[list[str]] = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                raw = lines[i].strip().strip("|")
+                cells = [c.strip() for c in raw.split("|")]
+                if not _TABLE_SEP_RE.match(lines[i]):
+                    rows.append(cells)
+                i += 1
+            if rows:
+                head = rows[0]
+                body = rows[1:]
+                t = "<div class='tblwrap'><table><thead><tr>"
+                t += "".join(f"<th>{_inline(html.escape(c))}</th>" for c in head)
+                t += "</tr></thead><tbody>"
+                for r in body:
+                    r = r + [""] * (len(head) - len(r))
+                    t += "<tr>" + "".join(f"<td>{_inline(html.escape(c))}</td>" for c in r[: len(head)]) + "</tr>"
+                t += "</tbody></table></div>"
+                out.append(t)
+            continue
+        m = _LIST_RE.match(line)
+        if m:
+            ordered = m.group(1).isdigit()
+            items: list[str] = []
+            while i < len(lines):
+                mm = _LIST_RE.match(lines[i])
+                if not mm:
+                    break
+                items.append(_inline(html.escape(mm.group(2).strip())))
+                i += 1
+            tag = "ol" if ordered else "ul"
+            out.append(f"<{tag}>" + "".join(f"<li>{it}</li>" for it in items) + f"</{tag}>")
+            continue
+        stripped = line.strip()
+        if stripped.startswith(">"):
+            quote: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                quote.append(_inline(html.escape(lines[i].strip()[1:].strip())))
+                i += 1
+            out.append("<blockquote>" + "<br>".join(quote) + "</blockquote>")
+            continue
+        if len(stripped) >= 3 and set(stripped) <= set("-—•*"):
+            out.append("<hr>")
+            i += 1
+            continue
+        para: list[str] = []
+        while i < len(lines):
+            cur = lines[i]
+            if (
+                not cur.strip()
+                or _HEAD_RE.match(cur)
+                or cur.strip().startswith("|")
+                or _LIST_RE.match(cur)
+                or cur.strip().startswith(">")
+            ):
+                break
+            para.append(_inline(html.escape(cur.rstrip())))
+            i += 1
+        if para:
+            out.append("<p>" + "<br>".join(para) + "</p>")
+    return "".join(out)
+
 
 def _answer_html(answer: str) -> str:
-    """Ответ -> HTML: код в <pre> с кнопкой копирования, остальное абзацами."""
+    """Ответ -> HTML: markdown-разметка + код в <pre> с кнопкой копирования."""
     out: list[str] = []
-    pos = 0
-    for i, m in enumerate(CODE_RE.finditer(answer)):
-        plain = html.escape(answer[pos : m.start()]).strip()
-        if plain:
-            out.append(f"<div class='txt'>{plain}</div>")
-        lang = m.group(1) or "код"
-        code = html.escape(m.group(2).rstrip())
-        out.append(
-            f"<div class='codebox'><div class='codebar'>"
-            f"<span>{html.escape(lang)}</span>"
-            f"<button onclick='copyEl(this)'>копировать</button></div>"
-            f"<pre><code>{code}</code></pre></div>"
-        )
-        pos = m.end()
-    plain = html.escape(answer[pos:]).strip()
-    if plain:
-        out.append(f"<div class='txt'>{plain}</div>")
-    return "".join(out) or "<div class='txt'>(пусто)</div>"
+    parts = CODE_RE.split(answer)
+    for idx, part in enumerate(parts):
+        rem = idx % 3
+        if rem == 1:  # язык кодового блока
+            continue
+        if rem == 2:  # код
+            lang = parts[idx - 1] or "код"
+            out.append(
+                f"<div class='codebox'><div class='codebar'>"
+                f"<span>{html.escape(lang)}</span>"
+                f"<button onclick='copyEl(this)'>копировать</button></div>"
+                f"<pre><code>{html.escape(part.rstrip())}</code></pre></div>"
+            )
+            continue
+        md = _md_blocks(part)
+        if md:
+            out.append(md)
+    return "".join(out).strip() or "<p>(пусто)</p>"
 
 
 PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
@@ -55,6 +151,22 @@ body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Ro
 .card{background:#16161a;border:1px solid #26262c;border-radius:14px;padding:13px;margin-bottom:12px}
 .lbl{font-size:11px;letter-spacing:.14em;color:#8b8b94;text-transform:uppercase;margin-bottom:7px}
 .txt{white-space:pre-wrap;word-wrap:break-word}
+#answer p{margin:0 0 10px;line-height:1.6}
+#answer h2,#answer h3,#answer h4{color:#fff;margin:18px 0 8px;line-height:1.3}
+#answer h2{font-size:18px}#answer h3{font-size:16px}#answer h4{font-size:14.5px;color:#c9c9d4}
+#answer strong{color:#fff}
+#answer em{color:#c9c9d4}
+#answer code{background:#23232b;border:1px solid #30303a;border-radius:6px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:#b8a6ff;word-break:break-word}
+#answer .tblwrap{overflow-x:auto;margin:0 0 12px;border-radius:10px;border:1px solid #26262c}
+#answer table{width:100%;border-collapse:collapse;font-size:13.5px}
+#answer th{background:#1f1f26;color:#cfcfda;text-align:left;padding:7px 10px;border:1px solid #2c2c34;font-weight:600;white-space:nowrap}
+#answer td{padding:6px 10px;border:1px solid #26262c;color:#d8d8e0}
+#answer tr:nth-child(even) td{background:#191920}
+#answer ul,#answer ol{margin:0 0 12px 22px;line-height:1.55}
+#answer li{margin:0 0 5px}
+#answer hr{border:0;border-top:1px solid #2c2c34;margin:14px 0}
+#answer blockquote{border-left:3px solid #7c5cff;background:#1a1a22;padding:8px 12px;margin:0 0 12px;border-radius:0 10px 10px 0;color:#c9c9d4}
+#answer a{color:#9d8cff}
 .codebox{background:#16161a;border:1px solid #26262c;border-radius:14px;overflow:hidden;margin-bottom:12px}
 .codebar{display:flex;justify-content:space-between;align-items:center;background:#1c1c21;padding:8px 13px;font-size:12px;color:#8b8b94}
 .codebar button{background:#2c2c33;color:#e9e9ee;border:0;border-radius:8px;padding:5px 12px;font-size:12px;cursor:pointer}
@@ -67,7 +179,7 @@ pre{padding:13px;overflow-x:auto;font:12.5px/1.5 ui-monospace,Menlo,Consolas,mon
 <div class="hdr"><div class="logo">A</div><div class="brand">ARMANI AI</div></div>
 <div class="card"><div class="lbl">Запрос</div><div class="txt">__REQUEST__</div></div>
 <div class="lbl">Ответ нейронки</div>
-__ANSWER__
+<div id="answer">__ANSWER__</div>
 <button class="big" onclick="copyAll(this)">Скопировать всё</button>
 <script>
 function copyEl(btn){
