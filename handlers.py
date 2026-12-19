@@ -63,6 +63,10 @@ class ServiceToken(StatesGroup):
     input = State()
 
 
+class ServiceEmail(StatesGroup):
+    input = State()
+
+
 def _is_admin(user_id: int) -> bool:
     return user_id in config.ADMIN_IDS
 
@@ -1147,24 +1151,38 @@ async def adm_invite(message: Message):
 SERVICE_INFO = {
     "github": {
         "title": "🐙 GitHub",
-        "desc": "1. Открой https://github.com/settings/tokens\n"
-                "2. Generate new token (classic) → отметь <b>repo</b> → Generate\n"
-                "3. Пришли сюда токен (начинается с ghp_...)",
         "key": "github_pat",
+        "desc": (
+            "<b>Как получить токен (2 минуты):</b>\n"
+            "1. Открой ссылку — страница «Generate new token» откроется уже с нужным "
+            "доступом (repo) и названием:\n"
+            "https://github.com/settings/tokens/new?scopes=repo&amp;description=ARMANI%20AI\n"
+            "2. Прокрути вниз → зелёная кнопка <b>Generate token</b>\n"
+            "3. Скопируй токен (вида <code>ghp_...</code>) и пришли его следующим сообщением.\n\n"
+            "/cancel — отмена"
+        ),
     },
     "gmail": {
         "title": "📧 Gmail",
-        "desc": "1. Открой https://aistudio.google.com/app/apikey — НЕ нужен!\n"
-                "Вместо OAuth пришли сюда <b>App Password</b>:\n"
-                "Google аккаунт → Безопасность → Двухфакторная аутентификация (включи) "
-                "→ Пароли приложений → Почта → скопируй 16 символов",
         "key": "gmail_app_password",
+        "desc": (
+            "<b>Как привязать Gmail (3 шага):</b>\n\n"
+            "1️⃣ Включи двухэтапную аутентификацию, если ещё выключена:\n"
+            "https://myaccount.google.com/security\n\n"
+            "2️⃣ Открой страницу «Пароли приложений» (без 2FA она не откроется):\n"
+            "https://myaccount.google.com/apppasswords\n"
+            "Введи название (например ARMANI) → <b>Создать</b>. Google покажет пароль: "
+            "16 символов четырьмя группами вида <code>abcd efgh ijkl mnop</code>. "
+            "Страницу не закрывай — пароль понадобится на следующем шаге.\n\n"
+            "3️⃣ Пришли сюда свой Gmail-адрес (например <code>ivan@gmail.com</code>) — "
+            "после этого спрошу сам пароль и проверю вход.\n\n"
+            "/cancel — отмена"
+        ),
     },
     "gdrive": {
         "title": "📁 Google Drive",
-        "desc": "Пока не реализовано — скоро. Используй Gmail-аккаунт для писем "
-                "и GitHub для файлов.",
         "key": None,
+        "desc": "Скоро. Сейчас агент работает с Gmail (письма) и GitHub (файлы/репо).",
     },
 }
 
@@ -1214,12 +1232,59 @@ async def cb_svc(cb: CallbackQuery, state: FSMContext):
     if not info or info["key"] is None:
         await cb.answer()
         return
-    await state.set_state(ServiceToken.input)
+    if svc == "gmail":
+        await state.set_state(ServiceEmail.input)
+    else:
+        await state.set_state(ServiceToken.input)
     await state.update_data(service=svc)
     await cb.answer()
     await cb.message.answer(
         f"{info['title']} — привязка:\n\n{info['desc']}\n\n"
         "(просто пришли значение следующим сообщением, /cancel — отмена)"
+    )
+
+
+def _imap_check(email: str, pwd: str) -> str | None:
+    """Реальный вход в Gmail IMAP. None — успех, иначе текст ошибки."""
+    import imaplib
+
+    try:
+        m = imaplib.IMAP4_SSL("imap.gmail.com")
+        m.login(email, pwd)
+        m.logout()
+        return None
+    except imaplib.IMAP4.error as e:
+        msg = str(e)
+        low = msg.lower()
+        if "application-specific" in low or "web login required" in low:
+            return "Gmail отклонил вход: двухэтапная аутентификация не включена или это не App Password."
+        if "invalid credentials" in low or "authenticationfailed" in low:
+            return "Gmail отклонил вход: адрес или пароль неверны."
+        return f"Gmail отклонил вход ({msg[:90]})."
+    except Exception as e:
+        return f"Не удалось связаться с Gmail ({type(e).__name__}). Попробуй ещё раз."
+
+
+@router.message(ServiceEmail.input)
+async def on_service_email(message: Message, state: FSMContext):
+    email = (message.text or "").strip().lower()
+    if "@" not in email or "." not in email.rsplit("@", 1)[-1]:
+        await message.answer(
+            "Это не похоже на email. Пришли адрес вида <code>ivan@gmail.com</code>, или /cancel."
+        )
+        return
+    await state.update_data(gmail_email=email, service="gmail")
+    await state.set_state(ServiceToken.input)
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+    await message.answer(
+        f"Адрес записал: <b>{email}</b>\n\n"
+        "Теперь пришли <b>App Password</b> — те самые 16 символов со страницы Google.\n"
+        "• Можно с пробелами — сам их уберу\n"
+        "• Если вставилось 32 символа — похоже, вставилось дважды: проверю обе половины входом\n\n"
+        "/cancel — отмена"
     )
 
 
@@ -1230,35 +1295,81 @@ async def on_service_token(message: Message, state: FSMContext):
     info = SERVICE_INFO.get(svc)
     token = (message.text or "").strip()
     if not info or not token:
-        await message.answer("Пришли токен текстом или /cancel")
+        await message.answer("Пришли значение текстом или /cancel")
         return
-    # проверка токена
+
     if svc == "github":
-        r = httpx.get(
-            "https://api.github.com/user",
-            headers={"Authorization": f"token {token}", "User-Agent": "ARMANI"},
-            timeout=20,
-        )
+        try:
+            r = httpx.get(
+                "https://api.github.com/user",
+                headers={"Authorization": f"token {token}", "User-Agent": "ARMANI"},
+                timeout=20,
+            )
+        except Exception as e:
+            await message.answer(f"GitHub не ответил ({type(e).__name__}). Попробуй ещё раз или /cancel.")
+            return
         if r.status_code != 200:
-            await message.answer(f"✕ Токен не работает (HTTP {r.status_code}). Проверь и пришли снова, или /cancel.")
+            await message.answer(
+                f"✕ Токен не работает (HTTP {r.status_code}). Открой ссылку из инструкции заново, "
+                "создай новый токен и пришли его. Или /cancel."
+            )
             return
         who = r.json().get("login", "?")
-    elif svc == "gmail":
-        # лёгкая проверка формата app password
-        clean = token.replace(" ", "")
-        if len(clean) != 16 or not clean.isalnum():
-            await message.answer("✕ App Password — ровно 16 символов без пробелов. Проверь и пришли снова, или /cancel.")
-            return
-        who = " Gmail App Password"
-    db_helpers.set_user_setting(message.from_user.id, info["key"], token)
+        db_helpers.set_user_setting(message.from_user.id, info["key"], token)
+        await state.clear()
+        try:
+            await message.delete()
+        except TelegramBadRequest:
+            pass
+        await message.answer(
+            f"✓ 🐙 GitHub привязан (аккаунт <b>{who}</b>).\n"
+            "Агент теперь умеет: читать/создавать репо, класть файлы, коммитить.",
+            reply_markup=main_menu(),
+        )
+        return
+
+    # ---- gmail: пароль + реальная проверка входом ----
+    email = data.get("gmail_email", "")
+    if not email:
+        await state.set_state(ServiceEmail.input)
+        await message.answer("Сначала пришли Gmail-адрес (например <code>ivan@gmail.com</code>).")
+        return
+    clean = "".join(c for c in token if c.isalnum())
+    if len(clean) == 32:
+        candidates = [clean[:16], clean[16:]]
+    elif len(clean) == 16:
+        candidates = [clean]
+    else:
+        await message.answer(
+            "✕ Не похоже на App Password. Google показывает ровно <b>16 символов</b> "
+            "четырьмя группами (например <code>abcd efgh ijkl mnop</code>).\n"
+            "Открой страницу Паролей приложений заново и скопируй пароль целиком. Или /cancel."
+        )
+        return
+    err = None
+    accepted = None
+    for cand in candidates:
+        err = _imap_check(email, cand)
+        if err is None:
+            accepted = cand
+            break
+    if accepted is None:
+        await message.answer(
+            f"✕ {err}\n\nПроверь: 2FA включена? Пароль скопирован целиком (16 символов)? "
+            "Попробуй ещё раз или /cancel."
+        )
+        return
+    db_helpers.set_user_setting(message.from_user.id, "gmail_app_password", accepted)
+    db_helpers.set_user_setting(message.from_user.id, "gmail_email", email)
     await state.clear()
     try:
-        await message.delete()  # сразу стереть токен из чата — безопасность
+        await message.delete()
     except TelegramBadRequest:
         pass
+    note = "\n(в твоём сообщении было 32 символа — взял рабочую половину, вход проверен)" if len(candidates) > 1 else ""
     await message.answer(
-        f"✓ {info['title']} привязан{(' (' + who + ')') if svc == 'github' else ''}. "
-        "Агент теперь может им пользоваться.",
+        f"✓ 📧 Gmail привязан: <b>{email}</b>{note}\n"
+        "Агент теперь умеет: читать последние письма, искать по ящику, отправлять письма.",
         reply_markup=main_menu(),
     )
 
