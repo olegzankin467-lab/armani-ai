@@ -3,17 +3,23 @@
 from .qwen import (
     ProviderError,
     ProviderNotConfigured,
-    generate_code,
-    generate_image,
-    generate_text,
-    generate_video,
+    analyze_photo,
+    chat,
+    create_image,
+    effective_text_key,
+    refine_image_prompt,
+    search_answer,
+    transform_prompt,
 )
 
 __all__ = [
     "ProviderError",
     "ProviderNotConfigured",
-    "generate_code",
-    "generate_image",
-    "generate_text",
-    "generate_video",
+    "analyze_photo",
+    "chat",
+    "create_image",
+    "effective_text_key",
+    "refine_image_prompt",
+    "search_answer",
+    "transform_prompt",
 ]

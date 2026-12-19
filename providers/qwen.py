@@ -1,15 +1,12 @@
-"""Реальные вызовы Alibaba Model Studio (DashScope).
+"""Провайдеры нейросетей для ARMANI AI.
 
-Текст и код  -> OpenAI-совместимый эндпоинт (compatible-mode), модель qwen3.8-flash
-Картинки     -> async task text2image, модель qwen-image
-Видео        -> async task video-synthesis, модель wan2.2-t2v-plus
-
-Пока DASHSCOPE_API_KEY пуст, любой вызов бросает ProviderNotConfigured —
-бот вежливо сообщит об этом пользователю. Как только вставишь ключ в .env,
-всё заработает без изменений в коде.
+Текст/код/фото-анализ: OpenAI-совместимый API (дешёвый ключ реселлера или прямой Alibaba).
+Картинки: Flux через Pollinations (бесплатно, без ключа) или прямой qwen-image.
+Видео: прямой Alibaba (включается позже переменной VIDEO_ENABLED).
 """
 
 import asyncio
+import base64
 
 import httpx
 
@@ -21,17 +18,58 @@ class ProviderNotConfigured(Exception):
 
 
 class ProviderError(Exception):
-    """Провайдер вернул ошибку (исчерпан баланс, ошибка модели и т.п.)."""
+    """Провайдер вернул ошибку."""
 
 
-def _require_key() -> None:
-    if not config.API_READY:
-        raise ProviderNotConfigured()
+async def _post_chat(base: str, key: str, payload: dict) -> dict:
+    """POST /chat/completions с автоповтором при временных сбоях (503/429/502/504)."""
+    url = f"{base}/chat/completions"
+    last = ""
+    for attempt in range(3):
+        try:
+            async with httpx.AsyncClient(timeout=240) as client:
+                r = await client.post(url, json=payload, headers=_headers(key))
+        except httpx.TimeoutException as e:
+            # зависший запрос — повтор (частая временная вялость реселлера)
+            last = f"Тайм-аут запроса к нейросети ({type(e).__name__})"
+            if attempt < 2:
+                await asyncio.sleep(5)
+                continue
+            raise ProviderError(last)
+        except httpx.HTTPError as e:
+            last = f"Сетевая ошибка ({type(e).__name__})"
+            if attempt < 2:
+                await asyncio.sleep(5)
+                continue
+            raise ProviderError(last)
+        if r.status_code == 200:
+            data = r.json()
+            try:
+                # списываем токены по факту из ответа API (или оценка для RU-текста)
+                used = (data.get("usage") or {}).get("total_tokens") or 0
+                if not used:
+                    used = sum(len(str(m.get("content", ""))) for m in payload.get("messages", [])) // 3
+                if used:
+                    import db as _db
+
+                    _db.record_usage(int(used))
+            except Exception:
+                pass
+            return data
+        last = f"HTTP {r.status_code}: {r.text[:250]}"
+        if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+            await asyncio.sleep(6)
+            continue
+        raise ProviderError(last)
+    raise ProviderError(last)
 
 
-def _headers(extra: dict | None = None) -> dict:
+_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
+
+
+def _headers(key: str, extra: dict | None = None) -> dict:
     h = {
-        "Authorization": f"Bearer {config.DASHSCOPE_API_KEY}",
+        "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
     }
     if extra:
@@ -39,52 +77,164 @@ def _headers(extra: dict | None = None) -> dict:
     return h
 
 
+def _system(mode: str, memory: str) -> str:
+    base = {
+        "text": (
+            "Ты — ARMANI AI, дружелюбный русскоязычный ассистент в Telegram-боте. "
+            "Отвечай по делу, красиво форматируй ответ (короткие абзацы, списки)."
+        ),
+        "code": (
+            "Ты — ARMANI AI, опытный программист. Отвечай на русском, пояснения кратко, "
+            "а код — в блоке ``` с указанием языка. Пиши рабочий, чистый код."
+        ),
+    }[mode]
+    base += (
+        "\n\nПРАВИЛА ПОНИМАНИЯ ПОЛЬЗОВАТЕЛЯ (критично):\n"
+        "1. Пользователь часто пишет с опечатками. Автоматически понимай задуманное: "
+        "«псвдить» → «посветить», «кидеть» → «видеть», «размывлаю» → «размышляю», "
+        "«смарез» → «саморез». Отвечай по смыслу задуманного слова.\n"
+        "2. Пользователь может набирать русские слова В АНГЛИЙСКОЙ РАСКЛАДКЕ "
+        "(латиницей, посимвольно с клавиатуры ЙЦУКЕН). Примеры: «ghbdtn» = «привет», "
+        "«nehrf» = «турка», «vbh» = «мир», «gjcnjdtn» = «посоветуй». Мысленно переведи "
+        "раскладку обратно в русские слова и отвечай на русском по смыслу запроса.\n"
+        "3. Возможен и обратный случай: русскими буквами набрано английское слово — "
+        "также декодируй по раскладке.\n"
+        "4. НИКОГДА не указывай на опечатки, не поправляй и не комментируй их. "
+        "Не спрашивай «вы имели в виду…» — просто молча пойми и ответь по делу. "
+        "Переспрашивай только если запрос совершенно неинтерпретируем даже после "
+        "всех исправлений.\n"
+    )
+    if memory:
+        base += f"\n\nПостоянные инструкции пользователя (учитывай всегда): {memory}"
+    return base
+
+
 def _describe_error(payload: dict) -> str:
     out = payload.get("output") or {}
     return out.get("message") or payload.get("message") or "неизвестная ошибка"
 
 
-# ---------------------------------------------------------------- текст и код
+# ------------------------------------------------------------------ текст/код
 
-SYSTEM_TEXT = (
-    "Ты — дружелюбный русскоязычный ассистент в Telegram-боте. "
-    "Отвечай по делу, красиво форматируй ответ (короткие абзацы, списки)."
-)
+def effective_text_key() -> str:
+    """Действующий ключ текстовой нейросети (с учётом замены через /addkey)."""
+    if config.GEMINI_READY:
+        return config.GEMINI_API_KEY
+    try:
+        import db
 
-SYSTEM_CODE = (
-    "Ты — опытный программист. Отвечай на русском, пояснения кратко, "
-    "а код — в блоке ``` с указанием языка. Пиши рабочий, чистый код."
-)
-
-
-async def generate_text(prompt: str) -> str:
-    _require_key()
-    return await _chat(prompt, SYSTEM_TEXT)
-
-
-async def generate_code(prompt: str) -> str:
-    _require_key()
-    return await _chat(prompt, SYSTEM_CODE)
+        k = db.admin_get_setting("text_api_key")
+        if k:
+            return k
+    except Exception:
+        pass
+    return config.API_KEY
 
 
-async def _chat(prompt: str, system: str) -> str:
-    url = f"{config.DASHSCOPE_BASE_URL}/compatible-mode/v1/chat/completions"
+def route_for(tier: str) -> tuple[str, str, str]:
+    """(base_url, api_key, model) для уровня flash/neon/carbon."""
+    t = config.TIERS.get(tier) or config.TIERS[config.DEFAULT_TIER]
+    if config.GEMINI_READY:
+        return config.GEMINI_BASE, config.GEMINI_API_KEY, t["gemini"]
+    return config.TEXT_API_BASE, effective_text_key(), t["qwen"]
+
+
+async def chat(
+    prompt: str,
+    mode: str = "text",
+    memory: str = "",
+    history: list[dict] | None = None,
+    tier: str = "flash",
+) -> str:
+    """Диалог с учётом памяти (инструкций), истории и выбранного уровня модели."""
+    if not config.TEXT_READY and not config.GEMINI_READY:
+        raise ProviderNotConfigured()
+
+    base, key, model = route_for(tier)
+    messages: list[dict] = [{"role": "system", "content": _system(mode, memory)}]
+    if history:
+        messages.extend(history)
+    messages.append({"role": "user", "content": prompt})
+
+    url = f"{base}/chat/completions"
+    payload = {"model": model, "messages": messages}
+    data = await _post_chat(base, key, payload)
+    try:
+        return data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError) as e:
+        raise ProviderError(f"Неожиданный ответ модели: {data}") from e
+
+
+async def _vision(
+    route: tuple[str, str, str],
+    instruction: str,
+    image_bytes: bytes,
+    memory: str = "",
+    history: list[dict] | None = None,
+) -> str:
+    base, key, model = route
+    b64 = base64.b64encode(image_bytes).decode()
+    data_url = f"data:image/jpeg;base64,{b64}"
+    messages: list[dict] = [{"role": "system", "content": _system("text", memory)}]
+    if history:
+        messages.extend(history)
+    messages.append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": instruction},
+                {"type": "image_url", "image_url": {"url": data_url}},
+            ],
+        }
+    )
     payload = {
-        "model": config.TEXT_MODEL,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
-        ],
+        "model": model,
+        "messages": messages,
     }
-    async with httpx.AsyncClient(timeout=180) as client:
-        r = await client.post(url, json=payload, headers=_headers())
-        if r.status_code != 200:
-            raise ProviderError(f"HTTP {r.status_code}: {r.text[:300]}")
-        data = r.json()
-        try:
-            return data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError) as e:
-            raise ProviderError(f"Неожиданный ответ модели: {data}") from e
+    url = f"{base}/chat/completions"
+    data = await _post_chat(base, key, payload)
+    try:
+        return data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError) as e:
+        raise ProviderError(f"Неожиданный ответ модели: {data}") from e
+
+
+async def analyze_photo(
+    image_bytes: bytes,
+    question: str,
+    memory: str = "",
+    tier: str = "flash",
+    history: list[dict] | None = None,
+) -> str:
+    """Анализ фото (vision) С КОНТЕКСТОМ диалога: подпись интерпретируется
+    с учётом последних сообщений, а не в вакууме."""
+    if not config.TEXT_READY and not config.GEMINI_READY:
+        raise ProviderNotConfigured()
+    if history:
+        ctx_note = (
+            "Ниже — предыдущий диалог пользователя с тобой. Проанализируй фото "
+            "В КОНТЕКСТЕ этого разговора: подпись к фото связывай с темой диалога "
+            "(например, если обсуждали ремонт турки — фото относится к ней). "
+            "Не угадывай «что хотел спросить» — отвечай по делу в контексте.\n\n"
+        )
+        question = ctx_note + (question or "Опиши, что на изображении.")
+    return await _vision(route_for(tier), question, image_bytes, memory, history=history)
+
+
+async def transform_prompt(image_bytes: bytes, instruction: str, memory: str = "") -> str:
+    """Vision превращает фото + инструкцию в детальный АНГЛИЙСКИЙ промпт (как на сайте:
+    текстовая модель — «промпт-режиссёр»: переводит на EN и разворачивает детали)."""
+    if not config.TEXT_READY and not config.GEMINI_READY:
+        raise ProviderNotConfigured()
+    instruction = (
+        f"The user sent a photo and an instruction in Russian: «{instruction}».\n\n"
+        "You are an art director. Write ONE detailed prompt IN ENGLISH (60–90 words) "
+        "for an image generator: describe what is in the photo (objects, pose, "
+        "environment, lighting, style, colors, camera angle) and how exactly to apply "
+        "the instruction to this scene, preserving the subject's identity and key details. "
+        "Reply with the prompt only, no introductions, no quotes."
+    )
+    return await _vision(route_for("flash"), instruction, image_bytes, memory)
 
 
 # ------------------------------------------------------- общее для async-задач
@@ -93,10 +243,10 @@ PENDING = {"PENDING", "RUNNING", "SUSPENDED"}
 
 
 async def _wait_task(client: httpx.AsyncClient, task_id: str, timeout: int = 600) -> dict:
-    url = f"{config.DASHSCOPE_BASE_URL}/api/v1/tasks/{task_id}"
+    url = f"{config.IMAGE_API_BASE}/api/v1/tasks/{task_id}"
     waited = 0
     while waited < timeout:
-        r = await client.get(url, headers=_headers())
+        r = await client.get(url, headers=_headers(config.IMAGE_API_KEY))
         if r.status_code != 200:
             raise ProviderError(f"HTTP {r.status_code}: {r.text[:300]}")
         data = r.json()
@@ -111,7 +261,6 @@ async def _wait_task(client: httpx.AsyncClient, task_id: str, timeout: int = 600
 
 
 def _extract_urls(data: dict) -> list[str]:
-    """Результаты приходят то списком, то словарём — поддержим оба варианта."""
     results = (data.get("output") or {}).get("results") or {}
     urls = []
     if isinstance(results, list):
@@ -131,18 +280,63 @@ def _extract_urls(data: dict) -> list[str]:
 
 
 # -------------------------------------------------------------------- картинка
+# Каскад как на сайте armani-ai.pages.dev:
+#   1) Cloudflare Workers AI (FLUX.2 klein -> dev; image-to-image через input_image_0)
+#   2) прямой ключ Alibaba (qwen-image), если задан IMAGE_API_KEY
+#   3) Pollinations Flux — бесплатный резерв (только text2image)
 
-async def generate_image(prompt: str) -> list[str]:
-    """Возвращает список ссылок на картинки (1 шт)."""
-    _require_key()
-    url = f"{config.DASHSCOPE_BASE_URL}/api/v1/services/aigc/text2image/image-synthesis"
+def _shrink(image_bytes: bytes, max_side: int = 512) -> bytes:
+    """Сжимает фото до max_side px JPEG (ограничение FLUX.2 на вход)."""
+    import io
+
+    from PIL import Image
+
+    im = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    im.thumbnail((max_side, max_side))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=85)
+    return buf.getvalue()
+
+
+async def _cf_image(prompt: str, width: int, height: int, ref_image: bytes | None = None) -> bytes:
+    """Генерация через свой Cloudflare Worker (FLUX.2). Возвращает байты JPEG."""
+    if not config.CF_READY:
+        return b""
+    payload: dict = {"prompt": prompt[:2000], "width": width, "height": height}
+    if ref_image:
+        payload["imageBase64"] = base64.b64encode(_shrink(ref_image)).decode()
+        payload["imageMimeType"] = "image/jpeg"
+    async with httpx.AsyncClient(timeout=180) as client:
+        r = await client.post(
+            config.CF_WORKER_URL,
+            json=payload,
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36"},
+        )
+        if r.status_code != 200:
+            raise ProviderError(f"Cloudflare HTTP {r.status_code}: {r.text[:200]}")
+        data = r.json()
+    data_url = data.get("image", "")
+    if not data_url.startswith("data:"):
+        raise ProviderError(f"Cloudflare: {str(data)[:150]}")
+    return base64.b64decode(data_url.split(",", 1)[1])
+
+
+async def _alibaba_image(prompt: str) -> bytes:
+    """Платный qwen-image (если задан IMAGE_API_KEY). Возвращает байты."""
+    if not config.IMAGE_READY:
+        return b""
+    url = f"{config.IMAGE_API_BASE}/api/v1/services/aigc/text2image/image-synthesis"
     payload = {
         "model": config.IMAGE_MODEL,
         "input": {"prompt": prompt},
         "parameters": {"size": "1024*1024", "n": 1},
     }
     async with httpx.AsyncClient(timeout=60) as client:
-        r = await client.post(url, json=payload, headers=_headers({"X-DashScope-Async": "enable"}))
+        r = await client.post(
+            url,
+            json=payload,
+            headers=_headers(config.IMAGE_API_KEY, {"X-DashScope-Async": "enable"}),
+        )
         if r.status_code != 200:
             raise ProviderError(f"HTTP {r.status_code}: {r.text[:300]}")
         task_id = (r.json().get("output") or {}).get("task_id")
@@ -153,30 +347,379 @@ async def generate_image(prompt: str) -> list[str]:
     urls = _extract_urls(data)
     if not urls:
         raise ProviderError("Модель не вернула картинку")
-    return urls
+    async with httpx.AsyncClient(timeout=300, follow_redirects=True) as client:
+        r = await client.get(urls[0])
+        r.raise_for_status()
+        return r.content
+
+
+def _pollinations_url(prompt: str) -> str:
+    import urllib.parse
+
+    return (
+        "https://image.pollinations.ai/prompt/"
+        + urllib.parse.quote(prompt[:500])
+        + "?width=1024&height=1024&model=flux&nologo=true"
+    )
+
+
+async def download_image(url: str) -> bytes:
+    """Скачивает картинку, уважая лимиты бесплатного генератора (1 шт/45 сек).
+
+    503/402 → читаем «Retry after N» из JSON и ждём; до 5 попыток.
+    """
+    import re as _re
+
+    last_err = ""
+    for _attempt in range(5):
+        async with httpx.AsyncClient(timeout=300, follow_redirects=True) as client:
+            r = await client.get(url)
+        if r.status_code == 200 and len(r.content) > 3000:
+            return r.content
+        try:
+            err = r.json()
+            msg = (err.get("error") or {}).get("message", "") or r.text[:200]
+        except Exception:
+            msg = r.text[:200]
+        last_err = msg
+        m = _re.search(r"[Rr]etry after (\d+)", msg)
+        wait = int(m.group(1)) + 3 if m else 15
+        await asyncio.sleep(min(wait, 75))
+    raise ProviderError(
+        f"Бесплатный генератор занят ({last_err[:120]}). Попробуй ещё раз через минуту."
+    )
+
+
+async def refine_image_prompt(prompt: str, history: list[dict], memory: str = "") -> str:
+    """Если промпт-продолжение («более детально», «добавь закат») — модель разворачивает
+    его в самостоятельный детальный промпт с учётом последних сообщений диалога."""
+    if not history:
+        return prompt
+    if not config.TEXT_READY and not config.GEMINI_READY:
+        return prompt
+    ctx = "\n".join(f"[{m['role']}] {m['content'][:200]}" for m in history[-6:])
+    try:
+        return await chat(
+            "Ты редактор промптов для генератора изображений. Ниже — история диалога "
+            "и НОВЫЙ запрос пользователя. Если новый запрос отсылается к предыдущей "
+            "картинке («более детально», «а теперь ночью», «добавь дождь») — напиши "
+            "ПОЛНЫЙ самостоятельный промпт: опиши сцену из истории со всеми деталями "
+            "и примени изменение. Если запрос самодостаточный — верни его как есть "
+            "(можно чуть улучшить детализацию). Ответь ТОЛЬКО финальным промптом "
+            "без пояснений, 15–60 слов.\n\n"
+            f"ИСТОРИЯ:\n{ctx}\n\nНОВЫЙ ЗАПРОС: {prompt[:300]}",
+            mode="text", memory=memory, history=None, tier="flash",
+        )
+    except Exception:
+        return prompt
+
+
+async def create_image(prompt: str, ref_image: bytes | None = None) -> tuple[bytes, str]:
+    """Генерация картинки с каскадом (как на сайте).
+
+    Возвращает (байты JPEG, название модели).
+    ref_image — фото для редактирования (image-to-image, только Cloudflare).
+    """
+    errors: list[str] = []
+
+    # 1) Cloudflare Workers AI — FLUX.2 (основной канал сайта)
+    if config.CF_READY:
+        try:
+            return await _cf_image(prompt, 1024, 1024, ref_image), "FLUX.2"
+        except ProviderError as e:
+            errors.append(str(e))
+
+    # 2) Прямой ключ Alibaba — qwen-image (только text2image)
+    if ref_image is None:
+        try:
+            b = await _alibaba_image(prompt)
+            if b:
+                return b, "qwen-image"
+        except ProviderError as e:
+            errors.append(str(e))
+
+    # 3) Бесплатный резерв: Pollinations Flux
+    #    (без референса — но промпт уже содержит описание фото от vision)
+    b = await download_image(_pollinations_url(prompt))
+    return b, "Flux"
 
 
 # ----------------------------------------------------------------------- видео
 
-async def generate_video(prompt: str) -> str:
-    """Возвращает ссылку на mp4 (5 секунд, 480p — самый дешёвый тариф)."""
-    _require_key()
-    url = f"{config.DASHSCOPE_BASE_URL}/api/v1/services/aigc/video-generation/video-synthesis"
-    payload = {
-        "model": config.VIDEO_MODEL,
-        "input": {"prompt": prompt},
-        "parameters": {"size": "832*480", "duration": 5},
-    }
-    async with httpx.AsyncClient(timeout=60) as client:
-        r = await client.post(url, json=payload, headers=_headers({"X-DashScope-Async": "enable"}))
+# ------------------------------------------------------------------ поиск в интернете
+
+async def web_search(query: str) -> list[dict]:
+    """Поиск через DuckDuckGo. Каскад: jina+lite -> jina+html -> прямой lite."""
+    import re as _re
+    import urllib.parse as _up
+
+    q = _up.quote_plus(query[:400])
+    results: list[dict] = []
+
+    def _decode(redir: str) -> str:
+        mm = _re.search(r"uddg=([^&)\s]+)", redir)
+        return _up.unquote(mm.group(1)) if mm else ""
+
+    def _parse_lite(md: str) -> list[dict]:
+        out: list[dict] = []
+        pat = _re.compile(
+            r"\d+\.\[([^\]]+)\]\(https://duckduckgo\.com/l/\?uddg=([^)&\s]+)[^)]*\)\s*\n([^\n]*)",
+            _re.S,
+        )
+        for m in pat.finditer(md):
+            url = _up.unquote(m.group(2))
+            if not url.startswith("http") or "duckduckgo" in url:
+                continue
+            snip = _re.sub(r"\*\*", "", m.group(3)).strip()
+            out.append({"title": m.group(1).strip(), "url": url, "snippet": snip[:400]})
+            if len(out) >= 8:
+                break
+        return out
+
+    def _parse_html(md: str) -> list[dict]:
+        out: list[dict] = []
+        pat = _re.compile(
+            r"##\s*\[([^\]]+)\]\((https://duckduckgo\.com/l/\?uddg=[^)\s]+)\)", _re.S
+        )
+        for m in pat.finditer(md):
+            url = _decode(m.group(2))
+            if not url.startswith("http") or "duckduckgo" in url:
+                continue
+            out.append({"title": m.group(1).strip(), "url": url, "snippet": ""})
+            if len(out) >= 8:
+                break
+        return out
+
+    async def _via_jina(target: str) -> str:
+        for _attempt in range(2):
+            try:
+                async with httpx.AsyncClient(timeout=50, follow_redirects=True) as client:
+                    r = await client.get(
+                        f"https://r.jina.ai/{target}", headers={"User-Agent": _UA}
+                    )
+                if r.status_code == 200 and "Warning: Target URL returned error" not in r.text:
+                    return r.text
+                if r.status_code == 429:  # лимит прокси — короткая пауза и повтор
+                    await asyncio.sleep(4)
+                    continue
+                break
+            except Exception:
+                break
+        return ""
+
+    # 1) jina + DDG lite (GET)
+    md = await _via_jina(f"https://lite.duckduckgo.com/lite/?q={q}")
+    if md:
+        results = _parse_lite(md)
+
+    # 2) jina + DDG html
+    if not results:
+        md = await _via_jina(f"https://html.duckduckgo.com/html/?q={q}")
+        if md:
+            results = _parse_html(md)
+
+    # 3) прямой DDG lite POST
+    if not results:
+        try:
+            async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+                rr = await client.post(
+                    "https://lite.duckduckgo.com/lite/",
+                    data={"q": query[:400]},
+                    headers={"User-Agent": _UA},
+                )
+            if rr.status_code == 200:
+                html_doc = rr.text
+                blocks = html_doc.split("result-link")
+                for b in blocks[1:]:
+                    m_url = _re.search(r'href="([^"]+)"', b)
+                    m_title = _re.search(r">([^<]+)</a>", b)
+                    if not (m_url and m_title):
+                        continue
+                    u = m_url.group(1)
+                    if u.startswith("//duckduckgo.com/l/"):
+                        u = _decode(u.replace("&amp;", "&"))
+                    title = _re.sub(r"<[^>]+>", "", m_title.group(1)).strip()
+                    if u.startswith("http") and title:
+                        results.append({"title": title, "url": u, "snippet": ""})
+                    if len(results) >= 8:
+                        break
+        except Exception:
+            pass
+
+    # 4) Википедия API (стабильна, идеальна для «расскажи про X»)
+    if not results:
+        try:
+            results = await _wiki_search(query)
+        except Exception:
+            results = []
+
+    # 5) Google News RSS (стабилен, для новостей)
+    if not results:
+        try:
+            results = await _news_search(query)
+        except Exception:
+            results = []
+
+    if not results:
+        raise ProviderError(
+            "Поисковики временно ограничили запросы — попробуй через минуту"
+        )
+    return results
+
+
+_WIKI_STOPWORDS = {
+    "все", "про", "хочу", "узнать", "какой", "какая", "что", "где", "когда",
+    "почему", "зачем", "как", "это", "и", "в", "на", "с", "о", "об", "по",
+    "для", "мне", "меня", "расскажи", "дай", "самое", "главное", "кратко",
+}
+
+
+def _wiki_query(query: str) -> str:
+    """Запрос без стоп-слов: «все про роналду хочу узнать» → «криштиану роналду»."""
+    import re as _re
+
+    words = [
+        w for w in _re.findall(r"[а-яёa-z0-9-]+", query.lower())
+        if w not in _WIKI_STOPWORDS and len(w) > 2
+    ]
+    return " ".join(words[:5]) or query[:100]
+
+
+async def _wiki_search(query: str) -> list[dict]:
+    """Резерв 1: ru.wikipedia.org API — надёжен и без анти-бота."""
+    import urllib.parse as _up
+
+    cleaned = _wiki_query(query)
+    for attempt, q_raw in enumerate((cleaned, query[:100])):
+        q = _up.quote(q_raw)
+        url = (
+            "https://ru.wikipedia.org/w/api.php?action=query&generator=search"
+            f"&gsrsearch={q}&gsrlimit=4&prop=extracts%7Cinfo&inprop=url"
+            "&exintro=1&explaintext=1&exlimit=4&format=json"
+        )
+        async with httpx.AsyncClient(timeout=25, follow_redirects=True) as client:
+            r = await client.get(url, headers={"User-Agent": _UA})
+            if r.status_code == 429:  # всплеск лимита — пауза и повтор
+                await asyncio.sleep(3)
+                r = await client.get(url, headers={"User-Agent": _UA})
         if r.status_code != 200:
-            raise ProviderError(f"HTTP {r.status_code}: {r.text[:300]}")
-        task_id = (r.json().get("output") or {}).get("task_id")
-        if not task_id:
-            raise ProviderError(f"Не удалось запустить задачу: {r.text[:300]}")
-    async with httpx.AsyncClient(timeout=60) as client:
-        data = await _wait_task(client, task_id, timeout=900)
-    urls = _extract_urls(data)
-    if not urls:
-        raise ProviderError("Модель не вернула видео")
-    return urls[0]
+            continue
+        out: list[dict] = []
+        data = r.json()
+        for page in (data.get("query") or {}).get("pages", {}).values():
+            title = page.get("title", "")
+            extract = (page.get("extract") or "")[:500]
+            link = page.get("fullurl") or f"https://ru.wikipedia.org/wiki/{_up.quote(title)}"
+            if title:
+                out.append({"title": f"{title} — Википедия", "url": link, "snippet": extract})
+        if out:
+            return out
+    return []
+
+
+async def _news_search(query: str) -> list[dict]:
+    """Резерв 2: Google News RSS — стабилен, без анти-бота."""
+    import re as _re
+    import urllib.parse as _up
+
+    q = _up.quote(query[:300])
+    url = f"https://news.google.com/rss/search?q={q}&hl=ru&gl=RU&ceid=RU:ru"
+    async with httpx.AsyncClient(timeout=25, follow_redirects=True) as client:
+        r = await client.get(url, headers={"User-Agent": _UA})
+    if r.status_code != 200:
+        return []
+    out: list[dict] = []
+    for item in r.text.split("<item>")[1:7]:
+        m_t = _re.search(r"<title>(.*?)</title>", item, _re.S)
+        m_l = _re.search(r"<link>(.*?)</link>", item, _re.S)
+        m_d = _re.search(r"<description>(.*?)</description>", item, _re.S)
+        if not (m_t and m_l):
+            continue
+        snip = _re.sub(r"<[^>]+>", "", m_d.group(1)).strip()[:300] if m_d else ""
+        out.append({
+            "title": m_t.group(1).strip(),
+            "url": m_l.group(1).strip(),
+            "snippet": snip,
+        })
+    return out
+
+
+async def _fetch_page_text(url: str, limit: int = 2800) -> str:
+    """Скачивает страницу и вырезает видимый текст; резерв — r.jina.ai."""
+    import re as _re
+
+    async def _via_jina(u: str) -> str:
+        try:
+            async with httpx.AsyncClient(timeout=45, follow_redirects=True) as client:
+                r = await client.get(f"https://r.jina.ai/{u}", headers={"User-Agent": _UA})
+            if r.status_code == 200:
+                t = _re.sub(r"\s+", " ", r.text).strip()
+                # отрезаем служебные шапки ридера
+                t = _re.sub(r"^(Title|URL Source|Markdown Content):.*?(?=\w)", "", t, count=3)
+                return t[:limit]
+        except Exception:
+            pass
+        return ""
+
+    try:
+        async with httpx.AsyncClient(timeout=25, follow_redirects=True) as client:
+            r = await client.get(url, headers={"User-Agent": _UA})
+        if r.status_code == 200:
+            t = r.text
+            t = _re.sub(r"(?is)<(script|style|noscript|header|footer|nav)[^>]*>.*?</\1>", " ", t)
+            t = _re.sub(r"(?s)<[^>]+>", " ", t)
+            t = html.unescape(_re.sub(r"\s+", " ", t)).strip()
+            if len(t) >= 400:
+                return t[:limit]
+        # страница пустая/JS-тяжёлая — читаем через ридер
+        return await _via_jina(url)
+    except Exception:
+        return await _via_jina(url)
+
+
+async def search_answer(query: str, memory: str = "", tier: str = "flash") -> tuple[str, list[dict]]:
+    """Собирает информацию из интернета и выдаёт структурированный ответ со источниками.
+
+    Возвращает (ответ, использованные_источники).
+    """
+    if not config.TEXT_READY and not config.GEMINI_READY:
+        raise ProviderNotConfigured()
+
+    results = await web_search(query)
+
+    # Тексты страниц: приоритет официальным доменам (.gov, .edu, docs., wiki, офиц. сайты)
+    def _officiality(u: str) -> int:
+        low = u.lower()
+        if any(d in low for d in (".gov", ".edu", "docs.", "developer.", "wiki", "official")):
+            return 0
+        if any(d in low for d in (".org", ".ru", ".com")):
+            return 1
+        return 2
+
+    pages: list[str] = []
+    used: list[dict] = []
+    for item in sorted(results, key=lambda x: _officiality(x["url"]))[:4]:
+        txt = await _fetch_page_text(item["url"])
+        if len(txt) > 400:
+            pages.append(f"[ИСТОЧНИК {len(used)+1}] {item['title']}\nURL: {item['url']}\nСодержание: {txt}")
+            used.append(item)
+    if not pages:
+        pages = [
+            f"[ИСТОЧНИК {i+1}] {r['title']}\nURL: {r['url']}\nСодержание: {r['snippet']}"
+            for i, r in enumerate(results[:4])
+        ]
+        used = results[:4]
+
+    src_block = "\n\n".join(pages)
+    instr = (
+        "Ты — исследователь. Ниже выдержки из веб-страниц по запросу пользователя.\n\n"
+        f"ЗАПРОС ПОЛЬЗОВАТЕЛЯ: {query}\n\n"
+        f"МАТЕРИАЛЫ ИЗ ИНТЕРНЕТА:\n{src_block[:9000]}\n\n"
+        "Составь ПОЛНЫЙ структурированный ответ на русском:\n"
+        "1) краткий вывод сначала;\n"
+        "2) основные факты в ЛОГИЧНОМ порядке (не хаотично): определения, детали, цифры, даты;\n"
+        "3) используемые источники в конце — нумерованный список со ссылками из материалов.\n"
+        "Опирайсь только на материалы. Если материалы противоречивы — укажи это."
+    )
+    answer = await chat(instr, mode="text", memory=memory, history=None, tier=tier)
+    return answer, used

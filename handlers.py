@@ -1,34 +1,47 @@
-"""Все хэндлеры бота: меню, режимы, оплата видео, админ-команды."""
+"""ARMANI AI — Telegram-бот (паритет сайта armani-ai.pages.dev).
 
+Уровни моделей Flash/Neon/Carbon, память (инструкции), чат-сессии с
+переименованием/удалением/расшариванием, поиск в интернете, картинки и
+фото→арт через FLUX.2, мини-приложение для длинных ответов, ETA-таймер.
+"""
+
+import asyncio
 import html
 import re
+import time
 
 import httpx
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
-    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    LabeledPrice,
     Message,
-    PreCheckoutQuery,
-    URLInputFile,
+    WebAppInfo,
 )
 
+from aiogram import BaseMiddleware
+from aiogram.filters import CommandObject
+from aiogram.types import Update as TgUpdate
+
+import agent as agent_mod
 import config
 import db
+import db_helpers
 from providers import (
     ProviderError,
+    effective_text_key,
     ProviderNotConfigured,
-    generate_code,
-    generate_image,
-    generate_text,
-    generate_video,
+    analyze_photo,
+    chat,
+    create_image,
+    refine_image_prompt,
+    transform_prompt,
 )
 
 router = Router()
@@ -38,7 +51,94 @@ class Wait(StatesGroup):
     prompt = State()
 
 
+class Memory(StatesGroup):
+    input = State()
+
+
+class ChatRename(StatesGroup):
+    input = State()
+
+
+class ServiceToken(StatesGroup):
+    input = State()
+
+
+def _is_admin(user_id: int) -> bool:
+    return user_id in config.ADMIN_IDS
+
+
+class AccessGate(BaseMiddleware):
+    """Приватный режим: чужие апдейты молча игнорируются (токены не тратятся).
+
+    Пропускаются: админы, одобренные (/allow или код-приглашение),
+    и только /start у чужих — чтобы они могли ввести код.
+    """
+
+    async def __call__(self, handler, event: TgUpdate, data):
+        if config.ACCESS_MODE != "private":
+            return await handler(event, data)
+        obj = (
+            event.message
+            or event.callback_query
+            or event.my_chat_member
+            or event.pre_checkout_query
+            or event.chat_join_request
+        )
+        user = getattr(obj, "from_user", None)
+        if user is None:
+            return await handler(event, data)
+        if _is_admin(user.id) or db.is_approved(user.id):
+            return await handler(event, data)
+        # чужой: пропускаем только /start (ввод кода-приглашения)
+        if event.message and (event.message.text or "").startswith("/start"):
+            return await handler(event, data)
+        return  # всё остальное молча игнорируем
+
+
+
+
+def norm_tier(model_in_db: str) -> str:
+    if model_in_db in config.TIERS:
+        return model_in_db
+    return config.TIER_BY_LEGACY.get(model_in_db, config.DEFAULT_TIER)
+
+
 # ------------------------------------------------------------------ клавиатуры
+
+UNNAMED_TITLES = ("New chat", "Мой чат")
+
+
+def _is_unnamed(title: str) -> bool:
+    return title in UNNAMED_TITLES or title.startswith("Чат ·") or title.startswith("Чат ")
+
+
+async def _autoname_chat(user_id: int, prompt: str):
+    """Нейронка даёт чату короткое точное имя по первому сообщению (New chat → «Поиск о Роналду»)."""
+    try:
+        chat_id = db.get_current_chat(user_id)
+        chat_row = db.get_chat(chat_id)
+        if not chat_row or not _is_unnamed(chat_row["title"]):
+            return
+        name = await chat(
+            "Придумай очень короткое и точное название для этого диалога (2–4 слова). "
+            "Только название: без кавычек, без точки в конце. "
+            "Примеры: «Поиск о Роналду», «Рецепт пирога», «Код для C#».\n\n"
+            f"Первое сообщение пользователя: {prompt[:500]}",
+            mode="text", memory="", history=None, tier="flash",
+        )
+        name = name.strip().strip('\"«»„““').splitlines()[0][:60]
+        if name:
+            db.rename_chat(user_id, chat_id, name)
+    except Exception:
+        pass  # имя не критично — останется New chat
+
+
+def return_kb() -> InlineKeyboardMarkup:
+    """Кнопка возврата в меню — под подсказками."""
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="↩️ В меню", callback_data="menu")
+    ]])
+
 
 def main_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -49,47 +149,84 @@ def main_menu() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="🖼 Картинка", callback_data="mode:image"),
-                InlineKeyboardButton(
-                    text=f"🎬 Видео · {config.VIDEO_PRICE_RUB} ₽",
-                    callback_data="mode:video",
-                ),
+                InlineKeyboardButton(text="🤖 Агент", callback_data="mode:agent"),
             ],
-            [InlineKeyboardButton(text="💰 Баланс", callback_data="balance")],
-        ]
-    )
-
-
-def buy_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
             [
-                InlineKeyboardButton(
-                    text=f"⭐ Купить 1 генерацию — {config.STARS_PRICE} звёзд",
-                    callback_data="buy_video",
-                )
+                InlineKeyboardButton(text="⚡ Модель", callback_data="models"),
+                InlineKeyboardButton(text="📜 История", callback_data="history"),
             ],
-            [InlineKeyboardButton(text="↩️ В меню", callback_data="menu")],
         ]
     )
+
+
+def models_keyboard(current: str) -> InlineKeyboardMarkup:
+    rows = []
+    for key, t in config.TIERS.items():
+        mark = "✓ " if key == current else ""
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{mark}{t['label']} {t['emoji']} — {t['mult']}",
+                callback_data=f"setmodel:{key}",
+            )
+        ])
+    rows.append([InlineKeyboardButton(text="↩︎ В меню", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def history_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    chats = db.list_chats(user_id)
+    current = db.get_current_chat(user_id)
+    rows = []
+    for c in chats:
+        mark = "▸ " if c["id"] == current else ""
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{mark}{c['title']} ({c['msgs']})",
+                callback_data=f"chatopen:{c['id']}",
+            )
+        ])
+        rows.append([
+            InlineKeyboardButton(text="✏️", callback_data=f"chatren:{c['id']}"),
+            InlineKeyboardButton(text="🗑", callback_data=f"chatdel:{c['id']}"),
+            InlineKeyboardButton(text="📤 Поделиться", callback_data=f"chatshare:{c['id']}"),
+        ])
+    rows.append([
+        InlineKeyboardButton(text="🆕 Новый чат", callback_data="chatnew"),
+        InlineKeyboardButton(text="🧠 Память", callback_data="memory"),
+    ])
+    rows.append([InlineKeyboardButton(text="↩︎ В меню", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def memory_keyboard(has_memory: bool) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text="✏️ Изменить", callback_data="memory_edit")]]
+    if has_memory:
+        rows.append([InlineKeyboardButton(text="🗑 Очистить", callback_data="memory_clear")])
+    rows.append([
+        InlineKeyboardButton(text="↩️ В меню", callback_data="menu"),
+        InlineKeyboardButton(text="📜 История", callback_data="history"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 MODE_INFO = {
-    "text": "📝 <b>Текст</b>\n\nПришли промпт — я напишу текст, пост, ответ на вопрос или переведу.",
-    "code": "💻 <b>Код</b>\n\nОпиши задачу — напишу код с пояснениями на любом языке.",
-    "image": "🖼 <b>Картинка</b>\n\nОпиши, что нарисовать — пришлю изображение 1024×1024.",
-    "video": f"🎬 <b>Видео</b>\n\nОпиши сцену — сделаю ролик 5 секунд, 480p.\nЦена: <b>{config.VIDEO_PRICE_RUB} ₽</b> за генерацию.",
+    "text": "📝 Текст\n\nПришли вопрос — отвечу с учётом памяти и контекста чата.",
+    "code": "💻 Код\n\nПришли задачу — напишу код.",
+    "image": "🖼 Картинка\n\nОпиши, что нарисовать.\nИли пришли фото с подписью, что сделать — перерисую.",
+    "agent": "🤖 Агент\n\nАвтономный исполнитель: сам планирует шаги, пишет и проверяет код, "
+             "ищет в интернете, ведёт заметки, работает с GitHub (после привязки).\n\n"
+             "Примеры: «сделай сайт-визитку кофейни», «найди цены на турки и сравни», "
+             "«напиши и протестируй функцию…»",
 }
+
+# ---------------------------------------------------------------- формат ответов
 
 CODE_BLOCK_RE = re.compile(r"```(\w+)?\n(.*?)```", re.DOTALL)
 
+HTML_LIMIT = 3900  # запас до телеграмного лимита 4096
+
 
 def format_llm(text: str) -> str:
-    """Готовит ответ модели к отправке в HTML-режиме Telegram.
-
-    ```-блоки превращаем в <pre>, остальное экранируем, чтобы
-    угловые скобки из ответа модели не ломали разметку.
-    """
-
     def _sub(m: re.Match) -> str:
         lang = m.group(1) or ""
         code = html.escape(m.group(2).rstrip())
@@ -109,26 +246,241 @@ def format_llm(text: str) -> str:
     return text
 
 
+MD_CODE = re.compile(r"`([^`\n]+)`")
+MD_HEAD = re.compile(r"(?m)^#{1,6}\s+(.+?)\s*$")
+MD_BOLD = re.compile(r"\*\*(.+?)\*\*", re.S)
+MD_ITAL = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
+
+
+def _md_to_html(plain: str) -> str:
+    """Markdown модели -> HTML Telegram (жирный, курсив, инлайн-код)."""
+    tokens: list[str] = []
+
+    def _stash(tag: str):
+        def _inner(m):
+            tokens.append(f"<{tag}>{html.escape(m.group(1))}</{tag}>")
+            return f"\x01{len(tokens) - 1}\x01"
+
+        return _inner
+
+    s = MD_CODE.sub(_stash("code"), plain)
+    s = MD_HEAD.sub(_stash("b"), s)
+    s = MD_BOLD.sub(_stash("b"), s)
+    s = MD_ITAL.sub(_stash("i"), s)
+    s = html.escape(s)
+    return re.sub(r"\x01(\d+)\x01", lambda m: tokens[int(m.group(1))], s)
+
+
+def _fmt_block(lang: str, code: str) -> str:
+    attr = f' class="language-{lang}"' if lang else ""
+    return f"<pre><code{attr}>{html.escape(code.rstrip())}</code></pre>"
+
+
+def _split_plain(text: str) -> list[str]:
+    """Обычный текст: markdown -> HTML, режем по строкам, если не влезает."""
+    esc = _md_to_html(text)
+    if len(esc) <= HTML_LIMIT:
+        return [esc] if esc.strip() else []
+    out: list[str] = []
+    buf = ""
+    for ln in esc.split("\n"):
+        if buf and len(buf) + len(ln) + 1 > HTML_LIMIT:
+            out.append(buf)
+            buf = ln
+        else:
+            buf = f"{buf}\n{ln}" if buf else ln
+    if buf.strip():
+        out.append(buf)
+    return out
+
+
+def _split_block(lang: str, code: str) -> list[str]:
+    """Код-блок: если не влезает — режем по строкам, каждый кусок со своими тегами."""
+    whole = _fmt_block(lang, code)
+    if len(whole) <= HTML_LIMIT:
+        return [whole]
+    chunks: list[str] = []
+    buf = ""
+    for ln in code.rstrip().split("\n"):
+        cand = f"{buf}\n{ln}" if buf else ln
+        if buf and len(html.escape(cand)) > HTML_LIMIT - 40:
+            chunks.append(buf)
+            buf = ln
+        else:
+            buf = cand
+    if buf:
+        chunks.append(buf)
+    return [_fmt_block(lang, c) for c in chunks]
+
+
+def split_llm_answer(text: str, max_parts: int = 8) -> list[str]:
+    """Длинный ответ -> несколько валидных HTML-сообщений (лимит Telegram 4096)."""
+    raw: list[str] = []
+    pos = 0
+    for m in CODE_BLOCK_RE.finditer(text):
+        if text[pos : m.start()].strip():
+            raw.extend(_split_plain(text[pos : m.start()]))
+        raw.extend(_split_block(m.group(1) or "", m.group(2)))
+        pos = m.end()
+    if text[pos:].strip():
+        raw.extend(_split_plain(text[pos:]))
+
+    merged: list[str] = []
+    for p in raw:
+        if merged and len(merged[-1]) + len(p) + 2 <= HTML_LIMIT:
+            merged[-1] += "\n\n" + p
+        else:
+            merged.append(p)
+
+    if len(merged) > max_parts:
+        merged = merged[:max_parts]
+        merged[-1] += "\n\n… (ответ сокращён)"
+    return merged or ["(пустой ответ)"]
+
+
+def _preview_html(result: str, limit: int = 800) -> str:
+    """Короткое превью длинного ответа: теги не ломаются, код-блок закрывается."""
+    cut = result[:limit]
+    if cut.count("```") % 2:
+        cut += "\n```"
+    if len(result) > limit:
+        cut += " …"
+    return split_llm_answer(cut, max_parts=1)[0]
+
+
+async def _follow_up(message: Message):
+    """После ответа — выбор: продолжить / новый чат / меню."""
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="💬 Продолжить", callback_data="follow:stay"),
+        InlineKeyboardButton(text="🆕 Новый чат", callback_data="follow:new"),
+        InlineKeyboardButton(text="📋 Меню", callback_data="menu"),
+    ]])
+    try:
+        await message.answer("Что дальше?", reply_markup=kb)
+    except TelegramBadRequest:
+        pass
+
+
+def _strip_tags(s: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", s))
+
+
+async def _edit_html(msg: Message, html_text: str):
+    """edit_text с фолбэком: если Telegram не принял разметку — шлём простым текстом."""
+    try:
+        await msg.edit_text(html_text)
+    except TelegramBadRequest:
+        await msg.edit_text(_strip_tags(html_text)[:4000], parse_mode=None)
+
+
+async def _send_html(message: Message, html_text: str):
+    """answer с тем же фолбэком."""
+    try:
+        return await message.answer(html_text)
+    except TelegramBadRequest:
+        return await message.answer(_strip_tags(html_text)[:4000], parse_mode=None)
+
+
+MODE_EMOJI = {"text": "📝", "code": "💻", "image": "🖼", "agent": "🤖"}
+MODE_LABEL = {
+    "text": "Текст",
+    "code": "Код",
+    "image": "Генерация",
+    "agent": "Агент",
+}
+
+
+def status_line(user_row) -> str:
+    tier = norm_tier(user_row["model"])
+    t = config.TIERS[tier]
+    try:
+        chat = db.get_chat(db.get_current_chat(user_row["user_id"]))
+        chat_str = chat["title"] if chat else "—"
+    except Exception:
+        chat_str = "—"
+    try:
+        mode = user_row["mode"] if "mode" in user_row.keys() else "text"
+    except Exception:
+        mode = "text"
+    return (
+        f"{t['label']} {t['emoji']} · {chat_str} 📜"
+        f" · {MODE_LABEL.get(mode, 'Текст')} {MODE_EMOJI.get(mode, '📝')}"
+    )
+
+
+# ------------------------------------------------------------- ETA-таймер
+
+def eta_seconds(mode: str, tier: str) -> int:
+    base = {"text": 15, "code": 18, "image": 40, "agent": 90}.get(mode, 20)
+    if mode in ("text", "code"):
+        base *= {"flash": 1.0, "neon": 1.6, "carbon": 2.2}.get(tier, 1.0)
+    return int(base)
+
+
+async def run_with_eta(status: Message, coro, total: int, label: str = "⏳ Думаю"):
+    """Вращает статус с обратным отсчётом, пока выполняется генерация."""
+    task = asyncio.create_task(coro)
+    t0 = time.monotonic()
+    while True:
+        done, _pending = await asyncio.wait({task}, timeout=5)
+        if done:
+            return task.result()
+        elapsed = int(time.monotonic() - t0)
+        left = max(0, total - elapsed)
+        if left > 0:
+            text = f"{label}… осталось ~{left} с"
+        else:
+            text = f"{label}… финализирую"
+        try:
+            await status.edit_text(text)
+        except TelegramBadRequest:
+            pass
+
+
 # ---------------------------------------------------------------------- старт
 
 @router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext):
+async def cmd_start(message: Message, state: FSMContext, command: CommandObject):
     await state.clear()
-    db.ensure_user(message.from_user.id)
+    uid = message.from_user.id
+    # приватный режим: вход только по одноразовой ссылке-приглашению
+    if config.ACCESS_MODE == "private" and not _is_admin(uid):
+        payload = (command.args or "").strip()
+        if payload and db.redeem_invite(payload, uid):
+            db.approve_user(uid)
+            await message.answer(
+                "🔑 Приглашение принято — доступ открыт. Добро пожаловать!"
+            )
+        elif payload and payload == config.INVITE_CODE:
+            db.approve_user(uid)
+            await message.answer("🔑 Код принят — доступ открыт.")
+        elif config.ACCESS_SILENT:
+            return  # чужой без кода: бот молчит, будто не существует
+        else:
+            await message.answer(
+                "🔒 <b>Приватный бот</b>\n\n"
+                "Доступ — по личному приглашению владельца."
+            )
+            return
+    row = db.ensure_user(uid)
     await message.answer(
-        f"👋 Привет, <b>{html.escape(message.from_user.first_name or '')}</b>!\n\n"
-        "Я — нейро-бот 🤖 Выбери, что создать:",
+        f"<b>ARMANI AI</b> · привет, {html.escape(message.from_user.first_name or '')}\n"
+        f"{status_line(row)}\n\nВыбери режим:",
         reply_markup=main_menu(),
     )
 
 
-@router.message(Command("balance"))
-async def cmd_balance(message: Message):
-    row = db.ensure_user(message.from_user.id)
+
+@router.message(Command("new"))
+async def cmd_new(message: Message, state: FSMContext):
+    cid = db.create_chat(message.from_user.id)
+    chat = db.get_chat(cid)
+    db.set_mode(message.from_user.id, "text")
+    await state.set_state(Wait.prompt)
+    await state.update_data(mode="text")
     await message.answer(
-        f"💰 Твой баланс: <b>{row['videos']}</b> видеогенераций.\n\n"
-        "Текст, код и картинки — без доплаты, ты оплачиваешь только API-баланс.\n"
-        f"Видео — <b>{config.VIDEO_PRICE_RUB} ₽</b> за генерацию.",
+        f"🆕 Новый чат создан: <b>{html.escape(chat['title'])}</b>\n"
+        "Контекст чистый — просто пиши, я в режиме текста.",
         reply_markup=main_menu(),
     )
 
@@ -136,7 +488,7 @@ async def cmd_balance(message: Message):
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Ок, отменено.", reply_markup=main_menu())
+    await message.answer("Отменено.", reply_markup=main_menu())
 
 
 # ---------------------------------------------------------------------- меню
@@ -144,21 +496,251 @@ async def cmd_cancel(message: Message, state: FSMContext):
 @router.callback_query(F.data == "menu")
 async def cb_menu(cb: CallbackQuery, state: FSMContext):
     await state.clear()
+    row = db.ensure_user(cb.from_user.id)
     try:
-        await cb.message.edit_reply_markup(reply_markup=main_menu())
+        await cb.message.edit_text(
+            f"{status_line(row)}\n\nВыбери режим:",
+            reply_markup=main_menu(),
+        )
     except TelegramBadRequest:
         await cb.message.answer("Главное меню:", reply_markup=main_menu())
     await cb.answer()
 
 
-@router.callback_query(F.data == "balance")
-async def cb_balance(cb: CallbackQuery):
+@router.callback_query(F.data == "follow:stay")
+async def cb_follow_stay(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.set_state(Wait.prompt)
+    if "mode" not in data:
+        await state.update_data(mode="text")
+    await cb.answer("Продолжаем здесь")
+    try:
+        await cb.message.delete()  # убираем выбор, чтобы не мусорить
+    except TelegramBadRequest:
+        pass
+
+
+@router.callback_query(F.data == "follow:new")
+async def cb_follow_new(cb: CallbackQuery, state: FSMContext):
+    cid = db.create_chat(cb.from_user.id)
+    db.set_mode(cb.from_user.id, "text")
+    await state.set_state(Wait.prompt)
+    await state.update_data(mode="text")
+    await cb.answer("Новый чат создан")
+    try:
+        await cb.message.edit_text("🆕 Новый чат создан — пиши вопрос.")
+    except TelegramBadRequest:
+        pass
+
+
+# ------------------------------------------------------- модель (Flash/Neon/Carbon)
+
+@router.callback_query(F.data == "models")
+async def cb_models(cb: CallbackQuery):
     row = db.ensure_user(cb.from_user.id)
-    await cb.message.answer(
-        f"💰 Твой баланс: <b>{row['videos']}</b> видеогенераций.",
+    tier = norm_tier(row["model"])
+    t = config.TIERS[tier]
+    text = (
+        f"Модель: сейчас <b>{t['label']} {t['emoji']}</b> ({t['mult']})\n"
+        f"{t['desc']}\n\nВыбери уровень:"
+    )
+    try:
+        await cb.message.edit_text(text, reply_markup=models_keyboard(tier))
+    except TelegramBadRequest:
+        await cb.message.answer(text, reply_markup=models_keyboard(tier))
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("setmodel:"))
+async def cb_setmodel(cb: CallbackQuery):
+    tier = cb.data.split(":", 1)[1]
+    if tier not in config.TIERS:
+        await cb.answer("Неизвестная модель", show_alert=True)
+        return
+    db.set_model(cb.from_user.id, tier)
+    t = config.TIERS[tier]
+    try:
+        await cb.message.edit_text(
+            f"✓ Уровень: <b>{t['label']} {t['emoji']}</b> ({t['mult']})\n\n{t['desc']}",
+            reply_markup=models_keyboard(tier),
+        )
+    except TelegramBadRequest:
+        pass
+    await cb.answer(f"Модель: {t['label']} {t['emoji']}")
+
+
+# ------------------------------------------------------------- история (чаты)
+
+@router.callback_query(F.data == "history")
+async def cb_history(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    db.ensure_user(cb.from_user.id)
+    current = db.get_chat(db.get_current_chat(cb.from_user.id))
+    title = html.escape(current["title"]) if current else "—"
+    try:
+        await cb.message.edit_text(
+            f"📜 Чаты · текущий: <b>{title}</b>\n"
+            "Тапни чат — продолжить. ✏️ переименовать · 🗑 удалить · 📤 файл/ссылка",
+            reply_markup=history_keyboard(cb.from_user.id),
+        )
+    except TelegramBadRequest:
+        await cb.message.answer(
+            "📜 История чатов:", reply_markup=history_keyboard(cb.from_user.id)
+        )
+    await cb.answer()
+
+
+@router.callback_query(F.data == "chatnew")
+async def cb_chatnew(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    cid = db.create_chat(cb.from_user.id)
+    chat = db.get_chat(cid)
+    db.set_mode(cb.from_user.id, "text")
+    await state.set_state(Wait.prompt)
+    await state.update_data(mode="text")
+    await cb.answer("Новый чат создан")
+    try:
+        await cb.message.edit_text(
+            f"🆕 Создан <b>{html.escape(chat['title'])}</b> — он теперь текущий.",
+            reply_markup=history_keyboard(cb.from_user.id),
+        )
+    except TelegramBadRequest:
+        pass
+
+
+@router.callback_query(F.data.startswith("chatopen:"))
+async def cb_chatopen(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    chat_id = int(cb.data.split(":", 1)[1])
+    chat = db.get_chat(chat_id)
+    if not chat or chat["user_id"] != cb.from_user.id:
+        await cb.answer("Чат не найден", show_alert=True)
+        return
+    db.set_current_chat(cb.from_user.id, chat_id)
+    db.set_mode(cb.from_user.id, "text")
+    await state.set_state(Wait.prompt)
+    await state.update_data(mode="text")
+    await cb.answer(f"Открыт: {chat['title']}")
+    try:
+        await cb.message.edit_text(
+            f"📜 Открыт чат <b>{html.escape(chat['title'])}</b> — контекст подгружен.\n\n"
+            "Просто пиши — я в режиме текста. Или выбери режим в меню.",
+            reply_markup=history_keyboard(cb.from_user.id),
+        )
+    except TelegramBadRequest:
+        pass
+
+
+@router.callback_query(F.data.startswith("chatren:"))
+async def cb_chatren(cb: CallbackQuery, state: FSMContext):
+    chat_id = int(cb.data.split(":", 1)[1])
+    await state.set_state(ChatRename.input)
+    await state.update_data(chat_id=chat_id)
+    await cb.message.answer("✏️ Напиши новое название чата одним сообщением.\n(/cancel — отмена)")
+    await cb.answer()
+
+
+@router.message(ChatRename.input)
+async def on_chat_rename(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer("Пришли название текстом или /cancel")
+        return
+    data = await state.get_data()
+    db.rename_chat(message.from_user.id, data["chat_id"], text)
+    await state.clear()
+    await message.answer(
+        f"✓ Переименовано: <b>{html.escape(text[:60])}</b>",
         reply_markup=main_menu(),
     )
+
+
+@router.callback_query(F.data.startswith("chatdel:"))
+async def cb_chatdel(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    chat_id = int(cb.data.split(":", 1)[1])
+    db.delete_chat(cb.from_user.id, chat_id)
+    await cb.answer("Чат удалён")
+    try:
+        await cb.message.edit_text(
+            "🗑 Чат удалён.", reply_markup=history_keyboard(cb.from_user.id)
+        )
+    except TelegramBadRequest:
+        pass
+
+
+@router.callback_query(F.data.startswith("chatshare:"))
+async def cb_chatshare(cb: CallbackQuery, bot: Bot):
+    chat_id = int(cb.data.split(":", 1)[1])
+    chat = db.get_chat(chat_id)
+    if not chat or chat["user_id"] != cb.from_user.id:
+        await cb.answer("Чат не найден", show_alert=True)
+        return
+    txt = db.chat_export_text(chat_id)
+    doc = BufferedInputFile(txt.encode("utf-8"), filename=f"chat-{chat_id}.txt")
+    await bot.send_document(cb.from_user.id, document=doc, caption=f"📜 Чат «{chat['title']}»")
+    if config.WEBAPP_READY:
+        url = f"{config.PUBLIC_URL}/chat/{chat['share_token']}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🔗 Открыть как страницу", url=url)
+        ]])
+        await cb.message.answer("Или поделись ссылкой — страница чата в мини-приложении:", reply_markup=kb)
     await cb.answer()
+
+
+# ------------------------------------------------------- память (как на сайте)
+
+@router.callback_query(F.data == "memory")
+async def cb_memory(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    row = db.ensure_user(cb.from_user.id)
+    mem = row["memory"]
+    mem_text = html.escape(mem) if mem else "пусто"
+    text = (
+        f"🧠 Память — указания для всех чатов и генераций фото.\n"
+        f"Сейчас: <b>{mem_text}</b>"
+    )
+    try:
+        await cb.message.edit_text(text, reply_markup=memory_keyboard(bool(mem)))
+    except TelegramBadRequest:
+        await cb.message.answer(text, reply_markup=memory_keyboard(bool(mem)))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "memory_edit")
+async def cb_memory_edit(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(Memory.input)
+    await cb.message.answer(
+        "✏️ Напиши инструкции одним сообщением.\n\n"
+        "Например: «Отвечай кратко», «Я из Москвы», «Зовите меня Дима», "
+        "«Всегда добавляй эмодзи».\n\n(/cancel — отмена)"
+    )
+    await cb.answer()
+
+
+@router.message(Memory.input)
+async def on_memory_input(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer("Пришли текст инструкций или /cancel")
+        return
+    db.set_memory(message.from_user.id, text[:1000])
+    await state.clear()
+    await message.answer(
+        f"🧠 Память сохранена:\n\n«{html.escape(text[:1000])}»\n\n"
+        "Теперь я учитываю это во всех чатах и при генерации фото.",
+        reply_markup=main_menu(),
+    )
+
+
+@router.callback_query(F.data == "memory_clear")
+async def cb_memory_clear(cb: CallbackQuery):
+    db.set_memory(cb.from_user.id, "")
+    try:
+        await cb.message.edit_text("🧠 Память очищена.")
+    except TelegramBadRequest:
+        pass
+    await cb.answer("Память очищена")
 
 
 # ------------------------------------------------------------- выбор режима
@@ -169,161 +751,622 @@ async def cb_mode(cb: CallbackQuery, state: FSMContext):
     if mode not in MODE_INFO:
         await cb.answer("Неизвестный режим", show_alert=True)
         return
-
-    if mode == "video":
-        row = db.ensure_user(cb.from_user.id)
-        if row["videos"] <= 0:
-            await cb.message.answer(
-                MODE_INFO[mode]
-                + f"\n\n⚠️ У тебя <b>0</b> генераций. Купи кредит — {config.VIDEO_PRICE_RUB} ₽:",
-                reply_markup=buy_keyboard(),
-            )
-            await cb.answer()
-            return
-        await cb.message.answer(MODE_INFO[mode] + "\n\n✅ Кредит уже оплачен. Пришли промпт:")
-    else:
-        await cb.message.answer(MODE_INFO[mode] + "\n\nПришли промпт:")
-
     await state.set_state(Wait.prompt)
     await state.update_data(mode=mode)
+    db.set_mode(cb.from_user.id, mode)
+    try:
+        await cb.message.edit_text(MODE_INFO[mode], reply_markup=return_kb())
+    except TelegramBadRequest:
+        await cb.message.answer(MODE_INFO[mode], reply_markup=return_kb())
     await cb.answer()
 
 
-# --------------------------------------------------------------- покупка видео
+# ------------------------------------------------------------- утилиты фото
 
-@router.callback_query(F.data == "buy_video")
-async def cb_buy(cb: CallbackQuery):
-    await cb.message.answer_invoice(
-        title="🎬 Видеогенерация",
-        description=f"1 генерация видео ({config.VIDEO_PRICE_RUB} ₽) — 5 сек, 480p",
-        payload="video_credit_1",
-        currency="XTR",  # Telegram Stars
-        prices=[LabeledPrice(label="1 видеогенерация", amount=config.STARS_PRICE)],
-    )
-    await cb.answer()
+async def _download_photo_message(message: Message, bot: Bot) -> bytes:
+    photo = message.photo[-1]
+    buf = await bot.download(photo, destination=None)
+    return buf.getvalue() if hasattr(buf, "getvalue") else buf.read()
 
 
-@router.pre_checkout_query()
-async def pre_checkout(q: PreCheckoutQuery):
-    await q.answer(ok=True)
+async def _send_picture(message: Message, status: Message, img_bytes: bytes, model: str, caption: str):
+    photo = BufferedInputFile(img_bytes, filename="armani.jpg")
+    await status.delete()
+    await message.answer_photo(photo=photo, caption=f"{html.escape(caption[:150])} · {model}")
 
 
-@router.message(F.successful_payment)
-async def on_paid(message: Message):
-    new_balance = db.add_videos(message.from_user.id, 1)
-    await message.answer(
-        f"✅ Оплата получена: <b>+1</b> видеогенерация.\n"
-        f"💰 Теперь у тебя <b>{new_balance}</b> генераций.\n\n"
-        "🎬 Жми «Видео» в меню и пришли промпт:",
-        reply_markup=main_menu(),
-    )
+async def _deliver_llm(message: Message, status: Message, request: str, result: str, user_id: int):
+    """Короткий ответ — одним сообщением в чат.
+    Длинный — одно сообщение с превью + кнопка «Полный ответ»: мини-приложение
+    открывается внутри Telegram, там запрос, весь ответ и копирование."""
+    rid = db.save_long_answer(user_id, request, result)
+    parts = split_llm_answer(result)
+
+    if config.WEBAPP_READY and len(parts) > 1:
+        preview = _preview_html(result)
+        url = f"{config.PUBLIC_URL}/app/{rid}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="📄 Полный ответ", web_app=WebAppInfo(url=url))
+        ]])
+        try:
+            await status.edit_text(
+                preview + "\n\n<i>▸ Ответ длинный — целиком в мини-приложении</i>",
+                reply_markup=kb,
+            )
+            return
+        except TelegramBadRequest:
+            pass  # фолбэк ниже: разрежем в чат
+
+    await _edit_html(status, parts[0])
+    for p in parts[1:]:
+        await asyncio.sleep(0.35)
+        await _send_html(message, p)
+
+
+# ---------------------------------------------------- фото-потоки (анализ/арт)
+
+async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext):
+    """Режим Фото→Арт: фото + инструкция -> трансформация (image-to-image)."""
+    user_row = db.ensure_user(message.from_user.id)
+    status: Message = await message.answer("🎨 Смотрю фото…")
+    try:
+        photo_bytes = await _download_photo_message(message, bot)
+        instr = (message.caption or "").strip() or (message.text or "").strip()
+        if not instr:
+            await state.update_data(mode="photoedit", art_photo_ready=True)
+            await status.delete()
+            await message.answer("Фото получено. Напиши, что с ним сделать.")
+            return
+
+        tier = norm_tier(user_row["model"])
+        art_prompt = await run_with_eta(
+            status,
+            transform_prompt(photo_bytes, instr, memory=user_row["memory"]),
+            total=25,
+            label="📝 Составляю промпт",
+        )
+        img_bytes, model = await run_with_eta(
+            status,
+            create_image(art_prompt, ref_image=photo_bytes),
+            total=60,
+            label="🎨 Рисую",
+        )
+        await _send_picture(message, status, img_bytes, model, instr)
+        await state.clear()
+    except ProviderError as e:
+        await status.edit_text(
+            f"✕ Не получилось:\n<code>{html.escape(str(e)[:400])}</code>"
+        )
+    except Exception as e:
+        await status.edit_text(
+            f"✕ Что-то сломалось: <code>{html.escape(str(e)[:300])}</code>"
+        )
+
+
+async def _handle_photo_analysis(message: Message, bot: Bot | None = None):
+    bot = bot or message.bot
+    row = db.ensure_user(message.from_user.id)
+    status: Message = await message.answer("⏳ Смотрю…")
+    try:
+        image_bytes = await _download_photo_message(message, bot)
+        q = (message.caption or "").strip() or "Опиши, что на изображении, и дай полезные комментарии."
+        tier = norm_tier(row["model"])
+        history = db.get_history(message.from_user.id)  # контекст диалога!
+        result = await run_with_eta(
+            status,
+            analyze_photo(image_bytes, q, memory=row["memory"], tier=tier, history=history),
+            total=eta_seconds("text", tier),
+            label="🔍 Анализирую фото",
+        )
+        # фото и ответ остаются в диалоге — следующие сообщения знают про фото
+        db.add_history(message.from_user.id, "user", f"[фото] {q}")
+        db.add_history(message.from_user.id, "assistant", result)
+        parts = split_llm_answer(result)
+        await _edit_html(status, parts[0])
+        for p in parts[1:]:
+            await _send_html(message, p)
+        await _follow_up(message)
+    except ProviderError as e:
+        await status.edit_text(
+            f"✕ Не удалось проанализировать фото:\n<code>{html.escape(str(e)[:400])}</code>"
+        )
+    except Exception as e:
+        await status.edit_text(
+            f"✕ Что-то сломалось: <code>{html.escape(str(e)[:300])}</code>"
+        )
 
 
 # ------------------------------------------------------------------ генерация
 
 @router.message(Wait.prompt)
-async def on_prompt(message: Message, state: FSMContext):
+async def on_prompt(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     mode = data.get("mode", "text")
+    row = db.ensure_user(message.from_user.id)
+    tier = norm_tier(row["model"])
+
+    # фото: в режиме картинок — перерисовка (бывший Фото→Арт), иначе — анализ
+    if message.photo and mode != "image":
+        await _handle_photo_analysis(message, bot)
+        return
+
     prompt = (message.text or "").strip()
-    status: Message = await message.answer("⏳ Генерирую, подожди…")
+    if not prompt:
+        await message.answer("Пришли промпт текстом.")
+        return
 
-    video_paid = False
+    label = {
+        "text": "⏳ Думаю",
+        "code": "⏳ Пишу код",
+        "image": "🎨 Рисую",
+        "agent": "🤖 Агент работает",
+    }.get(mode, "⏳ Думаю")
+    status: Message = await message.answer(f"{label}… ~{eta_seconds(mode, tier)} с")
+
     try:
-        if mode == "text":
-            result = await generate_text(prompt)
-            await status.edit_text(format_llm(result)[:4000])
+        if mode in ("text", "code"):
+            result = await run_with_eta(
+                status,
+                chat(
+                    prompt,
+                    mode=mode,
+                    memory=row["memory"],
+                    history=db.get_history(message.from_user.id),
+                    tier=tier,
+                ),
+                total=eta_seconds(mode, tier),
+                label=label,
+            )
+            db.add_history(message.from_user.id, "user", prompt)
+            db.add_history(message.from_user.id, "assistant", result)
+            asyncio.create_task(_autoname_chat(message.from_user.id, prompt))
+            await _deliver_llm(message, status, prompt, result, message.from_user.id)
+            await _follow_up(message)
             return
 
-        if mode == "code":
-            result = await generate_code(prompt)
-            await status.edit_text(format_llm(result)[:4000])
+        if mode == "agent":
+            result, steps = await run_with_eta(
+                status,
+                agent_mod.run_agent(prompt, db.get_history(message.from_user.id), tier, message.from_user.id),
+                total=eta_seconds("agent", tier),
+                label=label,
+            )
+            db.add_history(message.from_user.id, "user", f"[агент] {prompt}")
+            db.add_history(message.from_user.id, "assistant", result)
+            if steps:
+                try:
+                    await status.edit_text(
+                        "🤖 Шаги агента:\n" + "\n".join(f"▸ {s}" for s in steps[-8:])
+                    )
+                except TelegramBadRequest:
+                    pass
+            await _deliver_llm(message, status, f"🤖 Агент: {prompt}", result, message.from_user.id)
+            await _follow_up(message)
             return
-
-        if mode == "video":
-            if not db.try_use_video(message.from_user.id):
-                await status.edit_text(
-                    f"❌ Кредитов нет. Купи генерацию — {config.VIDEO_PRICE_RUB} ₽:",
-                    reply_markup=buy_keyboard(),
-                )
-                return
-            video_paid = True
 
         if mode == "image":
-            urls = await generate_image(prompt)
-            await status.delete()
-            await message.answer_photo(
-                photo=URLInputFile(urls[0]), caption=html.escape(prompt[:200])
+            history = db.get_history(message.from_user.id)
+            full_prompt = await refine_image_prompt(prompt, history, memory=row["memory"])
+            if row["memory"] and row["memory"] not in full_prompt:
+                full_prompt = f"{row['memory']}\n\n{full_prompt}"
+            db.add_history(message.from_user.id, "user", prompt)
+            asyncio.create_task(_autoname_chat(message.from_user.id, f"Картинка: {prompt}"))
+            img_bytes, model = await run_with_eta(
+                status,
+                create_image(full_prompt),
+                total=eta_seconds("image", tier),
+                label=label,
             )
-            return
-
-        if mode == "video":
-            url = await generate_video(prompt)
-            await status.edit_text("⬇️ Скачиваю видео…")
-            tmp = f"/tmp/video_{message.from_user.id}.mp4"
-            async with httpx.AsyncClient(timeout=300, follow_redirects=True) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                with open(tmp, "wb") as f:
-                    f.write(resp.content)
-            await status.delete()
-            await message.answer_video(
-                video=FSInputFile(tmp), caption=html.escape(prompt[:200])
-            )
+            db.add_history(message.from_user.id, "assistant", f"[картинка] {prompt}")
+            await _send_picture(message, status, img_bytes, model, prompt)
+            await _follow_up(message)
             return
 
     except ProviderNotConfigured:
-        if video_paid:
-            db.refund_video(message.from_user.id)
-        await status.edit_text(
-            "⚙️ Нейросеть ещё не подключена: админ не добавил API-ключ.\n"
-            "Он появится совсем скоро — попробуй позже!"
-        )
+        await status.edit_text("⚙️ Нейросеть ещё не подключена: админ не добавил API-ключ.")
     except ProviderError as e:
-        if video_paid:
-            db.refund_video(message.from_user.id)
         await status.edit_text(
-            f"❌ Ошибка генерации:\n<code>{html.escape(str(e)[:500])}</code>"
+            f"✕ Ошибка генерации:\n<code>{html.escape(str(e)[:500])}</code>"
         )
-    except Exception as e:  # сеть и прочее неожиданное
-        if video_paid:
-            db.refund_video(message.from_user.id)
+    except Exception as e:
         await status.edit_text(
-            f"❌ Что-то сломалось: <code>{html.escape(str(e)[:300])}</code>"
+            f"✕ Что-то сломалось: <code>{html.escape(str(e)[:300])}</code>"
         )
 
 
-@router.message(F.text.startswith("/give"))
-async def cmd_give(message: Message):
-    if message.from_user.id not in config.ADMIN_IDS:
+# ------------------------------------------------- фото вне режимов = анализ
+
+@router.message(F.photo)
+async def on_photo(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    if data.get("mode") == "image":
+        # слияние Фото→Арт: в режиме Картинка фото с подписью перерисовывается
+        await _handle_photo_edit(message, bot, state)
         return
-    parts = (message.text or "").split()
-    if len(parts) != 3 or not parts[1].lstrip("-").isdigit() or not parts[2].lstrip("-").isdigit():
-        await message.answer(
-            "Формат: <code>/give user_id количество</code>\n"
-            "Например: <code>/give 123456789 1</code>"
-        )
-        return
-    new_balance = db.add_videos(int(parts[1]), int(parts[2]))
-    await message.answer(
-        f"✅ Готово. Баланс {parts[1]}: <b>{new_balance}</b> генераций."
-    )
+    await _handle_photo_analysis(message, bot)
 
 
-@router.message(F.text.startswith("/stats"))
-async def cmd_stats(message: Message):
-    if message.from_user.id not in config.ADMIN_IDS:
+# ---------------------------------------------------------------------- админ
+
+def _mask(key: str) -> str:
+    return f"{key[:8]}…{key[-4:]}" if len(key) > 14 else "не задан"
+
+
+def _admin(m: Message) -> bool:
+    return m.from_user.id in config.ADMIN_IDS
+
+
+@router.message(Command("stats"))
+async def adm_stats(message: Message):
+    if not _admin(message):
         return
     s = db.stats()
     await message.answer(
-        f"📊 Пользователей: <b>{s['users']}</b>\n"
-        f"🎬 Генераций видео всего: <b>{s['videos']}</b>"
+        "📊 <b>Статистика ARMANI AI</b>\n\n"
+        f"▸ Пользователей: <b>{s['users']}</b> (сегодня +{s['users_today']})\n"
+        f"▸ Чатов создано: <b>{s['chats']}</b>\n"
+        f"▸ Сообщений в истории: <b>{s['messages']}</b>\n"
+        f"▸ Длинных ответов (мини-ап): <b>{s['long_answers']}</b>"
     )
+
+
+@router.message(Command("user"))
+async def adm_user(message: Message):
+    if not _admin(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].lstrip("-").isdigit():
+        await message.answer("Формат: <code>/user id_пользователя</code>")
+        return
+    info = db.user_info(int(parts[1]))
+    if not info:
+        await message.answer("Пользователь не найден.")
+        return
+    mem = info["memory"] or "пусто"
+    await message.answer(
+        f"👤 <b>Юзер {info['user_id']}</b>\n"
+        f"▸ С нами с: {info['created_at']}\n"
+        f"▸ Модель: <b>{info['model']}</b>\n"
+        f"▸ Текущий чат: {html.escape(info['current_chat'])}\n"
+        f"▸ Чатов: {info['chats']} · сообщений: {info['messages']}\n"
+        f"▸ Память: <i>{html.escape(mem[:200])}</i>"
+    )
+
+
+@router.message(Command("broadcast"))
+async def adm_broadcast(message: Message, bot: Bot):
+    if not _admin(message):
+        return
+    text = (message.text or "").partition(" ")[2].strip()
+    if not text:
+        await message.answer(
+            "Формат: <code>/broadcast текст рассылки</code>\n"
+            "Сообщение уйдёт всем пользователям бота."
+        )
+        return
+    ids = db.all_user_ids()
+    status: Message = await message.answer(f"📣 Рассылка на {len(ids)} пользователей…")
+    ok = fail = 0
+    for uid in ids:
+        try:
+            await bot.send_message(uid, f"📣 <b>ARMANI AI</b>\n\n{text}")
+            ok += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.1)  # лимит Telegram ~30 сообщ/сек
+    await status.edit_text(
+        f"✓ Рассылка завершена: доставлено <b>{ok}</b>, не доставлено <b>{fail}</b>."
+    )
+
+
+@router.message(Command("sys"))
+async def adm_sys(message: Message):
+    if not _admin(message):
+        return
+    engine = "Gemini" if config.GEMINI_READY else "Qwen (cheapdev.store)"
+    key = effective_text_key()
+    cf_state = "не подключён"
+    if config.CF_READY:
+        try:
+            async with httpx.AsyncClient(timeout=8) as client:
+                r = await client.get(config.CF_WORKER_URL.replace("/ai/image", "/health"))
+            cf_state = "FLUX.2 активен" if r.status_code == 200 else f"HTTP {r.status_code}"
+        except Exception as e:
+            cf_state = f"недоступен ({type(e).__name__})"
+    webapp_state = config.PUBLIC_URL if config.WEBAPP_READY else "выключен"
+    tiers = " · ".join(
+        f"{t['label']} {t['emoji']}→{t['qwen'].replace('qwen', 'q')}"
+        for t in config.TIERS.values()
+    )
+    await message.answer(
+        "🛠 <b>Состояние систем</b>\n\n"
+        f"▸ Движок текста: <b>{engine}</b>\n"
+        f"▸ Ключ текста: <code>{_mask(key)}</code>\n"
+        f"▸ Картинка (осн. канал): {cf_state}\n"
+        f"▸ Мини-ап: {webapp_state}\n"
+        f"▸ База: <code>{config.DB_PATH}</code>\n"
+        f"▸ Уровни: {tiers}\n"
+        f"▸ Админы: {', '.join(str(i) for i in config.ADMIN_IDS)}"
+    )
+
+
+@router.message(Command("tokens"))
+async def adm_tokens(message: Message):
+    if not _admin(message):
+        return
+    left = db.tokens_remaining()
+    used = db.tokens_used_total()
+    pct = round(used / db.TOKEN_PACK * 100, 1) if db.TOKEN_PACK else 0
+    await message.answer(
+        "🎟 <b>Токены нейросети</b>\n\n"
+        f"▸ Остаток (оценка): <b>~{left:,}</b> из {db.TOKEN_PACK:,}\n".replace(",", " ")
+        + f"▸ Потрачено ботом: ~{used:,} ({pct}%)\n".replace(",", " ")
+        + "▸ Счётчик считает usage из ответов API (с 18.12).\n"
+        "▸ Точный остаток: слово «остаток» в чате заказа 66431490177 на Маркете.\n"
+        "Сверил? Внеси: <code>/settokens точное_число</code>"
+    )
+
+
+@router.message(Command("settokens"))
+async def adm_settokens(message: Message):
+    if not _admin(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer(
+            "Формат: <code>/settokens 4200000</code> — вносит точный остаток "
+            "(узнай словом «остаток» в чате заказа на Маркете)."
+        )
+        return
+    db.set_tokens_remaining(int(parts[1]))
+    await message.answer(
+        f"✓ Остаток зафиксирован: <b>{int(parts[1]):,}</b> токенов.".replace(",", " ")
+    )
+
+
+@router.message(Command("invite"))
+async def adm_invite(message: Message):
+    """Одноразовая ссылка: при новом /invite прежняя (неиспользованная) гаснет."""
+    if not _admin(message):
+        return
+    import secrets
+
+    code = secrets.token_urlsafe(9).replace("-", "").replace("_", "")[:10].upper()
+    db.create_invite(code)
+    await message.answer(
+        "🎟 <b>Одноразовая ссылка-приглашение</b>\n\n"
+        f"<code>https://t.me/ai_gemi_superbot?start={code}</code>\n\n"
+        "▸ Сработает для первого, кто её откроет\n"
+        "▸ Сгенерируешь новую — эта погаснет (если не использована)\n"
+        "▸ Вечный код (для себя): <code>/start ARMANI</code>"
+    )
+
+
+# ------------------------------------------------------- привязка сервисов
+
+SERVICE_INFO = {
+    "github": {
+        "title": "🐙 GitHub",
+        "desc": "1. Открой https://github.com/settings/tokens\n"
+                "2. Generate new token (classic) → отметь <b>repo</b> → Generate\n"
+                "3. Пришли сюда токен (начинается с ghp_...)",
+        "key": "github_pat",
+    },
+    "gmail": {
+        "title": "📧 Gmail",
+        "desc": "1. Открой https://aistudio.google.com/app/apikey — НЕ нужен!\n"
+                "Вместо OAuth пришли сюда <b>App Password</b>:\n"
+                "Google аккаунт → Безопасность → Двухфакторная аутентификация (включи) "
+                "→ Пароли приложений → Почта → скопируй 16 символов",
+        "key": "gmail_app_password",
+    },
+    "gdrive": {
+        "title": "📁 Google Drive",
+        "desc": "Пока не реализовано — скоро. Используй Gmail-аккаунт для писем "
+                "и GitHub для файлов.",
+        "key": None,
+    },
+}
+
+
+def _services_kb(user_id: int) -> InlineKeyboardMarkup:
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    s = db_helpers.list_user_settings(user_id)
+    rows = []
+    for svc, info in SERVICE_INFO.items():
+        if info["key"] is None:
+            rows.append([InlineKeyboardButton(text=f"{info['title']} — скоро", callback_data="svc:noop")])
+            continue
+        mark = "✓ " if s.get(info["key"]) else ""
+        rows.append([InlineKeyboardButton(
+            text=f"{mark}{info['title']} — {'привязан' if s.get(info['key']) else 'привязать'}",
+            callback_data=f"svc:{svc}",
+        )])
+    rows.append([InlineKeyboardButton(text="↩️ В меню", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(Command("services"))
+async def cmd_services(message: Message, state: FSMContext):
+    await state.clear()
+    s = db_helpers.list_user_settings(message.from_user.id)
+    linked = [k for k in ("github_pat", "gmail_app_password") if s.get(k)]
+    text = (
+        "🔗 <b>Привязанные сервисы</b>\n\n"
+        "Привязанные аккаунты агент использует сам при задачах.\n"
+        f"Сейчас привязано: <b>{len(linked)}</b>\n\n"
+        "Выбери сервис:"
+    )
+    await message.answer(text, reply_markup=_services_kb(message.from_user.id))
+
+
+@router.callback_query(F.data == "svc:noop")
+async def cb_svc_noop(cb: CallbackQuery):
+    await cb.answer("Скоро — следи за обновлениями")
+    return
+
+
+@router.callback_query(F.data.startswith("svc:"))
+async def cb_svc(cb: CallbackQuery, state: FSMContext):
+    svc = cb.data.split(":", 1)[1]
+    info = SERVICE_INFO.get(svc)
+    if not info or info["key"] is None:
+        await cb.answer()
+        return
+    await state.set_state(ServiceToken.input)
+    await state.update_data(service=svc)
+    await cb.answer()
+    await cb.message.answer(
+        f"{info['title']} — привязка:\n\n{info['desc']}\n\n"
+        "(просто пришли значение следующим сообщением, /cancel — отмена)"
+    )
+
+
+@router.message(ServiceToken.input)
+async def on_service_token(message: Message, state: FSMContext):
+    data = await state.get_data()
+    svc = data.get("service")
+    info = SERVICE_INFO.get(svc)
+    token = (message.text or "").strip()
+    if not info or not token:
+        await message.answer("Пришли токен текстом или /cancel")
+        return
+    # проверка токена
+    if svc == "github":
+        r = httpx.get(
+            "https://api.github.com/user",
+            headers={"Authorization": f"token {token}", "User-Agent": "ARMANI"},
+            timeout=20,
+        )
+        if r.status_code != 200:
+            await message.answer(f"✕ Токен не работает (HTTP {r.status_code}). Проверь и пришли снова, или /cancel.")
+            return
+        who = r.json().get("login", "?")
+    elif svc == "gmail":
+        # лёгкая проверка формата app password
+        clean = token.replace(" ", "")
+        if len(clean) != 16 or not clean.isalnum():
+            await message.answer("✕ App Password — ровно 16 символов без пробелов. Проверь и пришли снова, или /cancel.")
+            return
+        who = " Gmail App Password"
+    db_helpers.set_user_setting(message.from_user.id, info["key"], token)
+    await state.clear()
+    try:
+        await message.delete()  # сразу стереть токен из чата — безопасность
+    except TelegramBadRequest:
+        pass
+    await message.answer(
+        f"✓ {info['title']} привязан{(' (' + who + ')') if svc == 'github' else ''}. "
+        "Агент теперь может им пользоваться.",
+        reply_markup=main_menu(),
+    )
+
+
+@router.message(Command("allow"))
+async def adm_allow(message: Message):
+    if not _admin(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].lstrip("-").isdigit():
+        await message.answer(
+            "Формат: <code>/allow id_пользователя</code> — открывает доступ."
+        )
+        return
+    db.approve_user(int(parts[1]))
+    await message.answer(f"✓ Доступ открыт: <b>{parts[1]}</b>")
+
+
+@router.message(Command("deny"))
+async def adm_deny(message: Message):
+    if not _admin(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].lstrip("-").isdigit():
+        await message.answer(
+            "Формат: <code>/deny id_пользователя</code> — закрывает доступ "
+            "(история сохраняется)."
+        )
+        return
+    db.revoke_user(int(parts[1]))
+    await message.answer(f"✓ Доступ закрыт: <b>{parts[1]}</b>")
+
+
+@router.message(Command("who"))
+async def adm_who(message: Message):
+    if not _admin(message):
+        return
+    with db._lock:
+        rows = db._get().execute(
+            "SELECT user_id, created_at FROM users WHERE approved = 1 "
+            "ORDER BY created_at DESC LIMIT 20"
+        ).fetchall()
+    if not rows:
+        await message.answer("Список пуст.")
+        return
+    lines = "\n".join(f"▸ <code>{r['user_id']}</code> · {r['created_at']}" for r in rows)
+    await message.answer(
+        f"👥 <b>Доступ открыт ({len(rows)}):</b>\n{lines}\n\n"
+        "Новая одноразовая ссылка: /invite\n"
+        "Закрыть доступ: /deny id"
+    )
+
+
+@router.message(Command("addkey"))
+async def adm_addkey(message: Message):
+    if not _admin(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].startswith(("tpk_", "sk-", "AI")):
+        await message.answer(
+            "Формат: <code>/addkey новый_ключ</code>\n"
+            "Заменяет ключ текстовой нейросети (cheapdev/Gemini) на лету, без передеплоя. "
+            "Ключ проверяется тестовым запросом."
+        )
+        return
+    new_key = parts[1]
+    status: Message = await message.answer("⏳ Проверяю ключ тестовым запросом…")
+    old = effective_text_key()
+    try:
+        import db as _db
+
+        _db.admin_set_setting("text_api_key", new_key)
+        result = await chat(
+            "Ответь одним словом: работает?",
+            mode="text", memory="", history=None, tier="flash",
+        )
+        await status.edit_text(
+            f"✓ Ключ заменён и работает. Ответ модели: «{html.escape(result[:50])}»"
+        )
+    except Exception as e:
+        # откат на старый ключ
+        try:
+            import db as _db
+
+            _db.admin_set_setting("text_api_key", old)
+        except Exception:
+            pass
+        await status.edit_text(
+            f"✕ Новый ключ не работает ({html.escape(str(e)[:120])}). Старый возвращён."
+        )
 
 
 @router.message()
 async def fallback(message: Message, state: FSMContext):
+    """Сюда попадают только когда бот вне ожидания промпта.
+    Текстовое сообщение от юзера — отвечаем в режиме текста (не теряем диалог)."""
+    if message.photo:
+        await _handle_photo_analysis(message)
+        return
+    if message.text and not message.text.startswith("/"):
+        # держим диалог без явного выбора режима
+        await state.set_state(Wait.prompt)
+        await state.update_data(mode="text")
+        db.set_mode(message.from_user.id, "text")
+        await on_prompt(message, state, None)
+        return
     await state.clear()
     await message.answer(
-        "Не понял 🙂 Выбери действие в меню:", reply_markup=main_menu()
+        "Не понял. Выбери действие в меню — или пришли фото, опишу его:",
+        reply_markup=main_menu(),
     )

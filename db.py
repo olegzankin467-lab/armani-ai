@@ -1,7 +1,8 @@
-"""Простая SQLite-база: пользователи и их кредиты на видеогенерации."""
+"""SQLite: пользователи, память, модели, чат-сессии (как на сайте), история."""
 
 import sqlite3
 import threading
+import uuid
 from pathlib import Path
 
 import config
@@ -20,12 +21,87 @@ def _get() -> sqlite3.Connection:
             """
             CREATE TABLE IF NOT EXISTS users (
                 user_id       INTEGER PRIMARY KEY,
-                videos        INTEGER NOT NULL DEFAULT 0,
-                total_videos  INTEGER NOT NULL DEFAULT 0,
                 created_at    TEXT DEFAULT (datetime('now'))
             )
             """
         )
+        # миграции под новый функционал (аналог сайта armani-ai)
+        for stmt in (
+            "ALTER TABLE users ADD COLUMN model TEXT DEFAULT 'qwen3.8-flash'",
+            "ALTER TABLE users ADD COLUMN memory TEXT DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN current_chat INTEGER",
+            "ALTER TABLE users ADD COLUMN mode TEXT DEFAULT 'text'",
+            "ALTER TABLE users ADD COLUMN approved INTEGER DEFAULT 0",
+            "ALTER TABLE chat_history ADD COLUMN chat_id INTEGER DEFAULT 1",
+        ):
+            try:
+                _conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass  # колонка уже есть
+        _conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chat_history (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id    INTEGER NOT NULL,
+                role       TEXT NOT NULL,
+                content    TEXT NOT NULL,
+                chat_id    INTEGER DEFAULT 1,
+                created_at TEXT DEFAULT (datetime('now'))
+            )
+            """
+        )
+        _conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chats (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id     INTEGER NOT NULL,
+                title       TEXT NOT NULL,
+                share_token TEXT NOT NULL,
+                created_at  TEXT DEFAULT (datetime('now'))
+            )
+            """
+        )
+        _conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS invites (
+                code       TEXT PRIMARY KEY,
+                used_by    INTEGER,
+                created_at TEXT DEFAULT (datetime('now')),
+                used_at    TEXT
+            )
+            """
+        )
+        _conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS admin_config (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        _conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS long_answers (
+                id         TEXT PRIMARY KEY,
+                user_id    INTEGER NOT NULL,
+                request    TEXT NOT NULL,
+                answer     TEXT NOT NULL,
+                created_at TEXT DEFAULT (datetime('now'))
+            )
+            """
+        )
+        # разовая миграция: юзеры, которые уже пользовались ботом, сохраняют доступ
+        if _conn.execute(
+            "SELECT 1 FROM admin_config WHERE key = 'approved_migrated'"
+        ).fetchone() is None:
+            _conn.execute(
+                "UPDATE users SET approved = 1 WHERE user_id IN ("
+                "SELECT DISTINCT user_id FROM chat_history)"
+            )
+            _conn.execute(
+                "INSERT INTO admin_config (key, value) VALUES ('approved_migrated', '1')"
+            )
+            _conn.commit()
         _conn.commit()
     return _conn
 
@@ -34,63 +110,484 @@ def ensure_user(user_id: int) -> sqlite3.Row:
     with _lock:
         conn = _get()
         conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        # если у юзера нет ни одного чата — создаём «Мой чат» и переносим туда старую историю
+        has_chat = conn.execute(
+            "SELECT 1 FROM chats WHERE user_id = ? LIMIT 1", (user_id,)
+        ).fetchone()
+        if not has_chat:
+            token = uuid.uuid4().hex[:16]
+            cur = conn.execute(
+                "INSERT INTO chats (user_id, title, share_token) VALUES (?, ?, ?)",
+                (user_id, "Мой чат", token),
+            )
+            first_chat = cur.lastrowid
+            conn.execute(
+                "UPDATE chat_history SET chat_id = ? WHERE user_id = ? AND chat_id = 1",
+                (first_chat, user_id),
+            )
+            conn.execute(
+                "UPDATE users SET current_chat = ? WHERE user_id = ?",
+                (first_chat, user_id),
+            )
         conn.commit()
         return conn.execute(
             "SELECT * FROM users WHERE user_id = ?", (user_id,)
         ).fetchone()
 
 
-def add_videos(user_id: int, count: int) -> int:
-    """Начислить кредиты. Возвращает новый остаток."""
+# ------------------------------------------------------------------- чаты
+
+def get_current_chat(user_id: int) -> int:
+    ensure_user(user_id)
+    with _lock:
+        conn = _get()
+        row = conn.execute(
+            "SELECT current_chat FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return int(row["current_chat"])
+
+
+def create_chat(user_id: int, title: str = "") -> int:
+    """Новый чат и сразу сделать его текущим."""
+    ensure_user(user_id)
+    with _lock:
+        conn = _get()
+        if not title:
+            title = "New chat"
+        cur = conn.execute(
+            "INSERT INTO chats (user_id, title, share_token) VALUES (?, ?, ?)",
+            (user_id, title[:60], uuid.uuid4().hex[:16]),
+        )
+        chat_id = cur.lastrowid
+        conn.execute(
+            "UPDATE users SET current_chat = ? WHERE user_id = ?", (chat_id, user_id)
+        )
+        conn.commit()
+        return chat_id
+
+
+def set_current_chat(user_id: int, chat_id: int) -> None:
+    with _lock:
+        conn = _get()
+        conn.execute(
+            "UPDATE users SET current_chat = ? WHERE user_id = ? AND EXISTS ("
+            "SELECT 1 FROM chats WHERE id = ? AND user_id = ?)",
+            (chat_id, user_id, chat_id, user_id),
+        )
+        conn.commit()
+
+
+def list_chats(user_id: int, limit: int = 6) -> list[dict]:
+    ensure_user(user_id)
+    with _lock:
+        conn = _get()
+        rows = conn.execute(
+            "SELECT c.id, c.title, c.share_token, COUNT(m.id) AS msgs, "
+            "COALESCE(MAX(m.id), 0) AS last_msg, c.id * 0 AS _o "
+            "FROM chats c LEFT JOIN chat_history m ON m.chat_id = c.id "
+            "WHERE c.user_id = ? "
+            "GROUP BY c.id ORDER BY MAX(m.id) DESC, c.id DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "share_token": r["share_token"],
+                "msgs": r["msgs"],
+            }
+            for r in rows
+        ]
+
+
+def get_chat(chat_id: int) -> sqlite3.Row | None:
+    with _lock:
+        return _get().execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+
+
+def get_chat_by_token(token: str) -> sqlite3.Row | None:
+    with _lock:
+        return (
+            _get()
+            .execute("SELECT * FROM chats WHERE share_token = ?", (token,))
+            .fetchone()
+        )
+
+
+def rename_chat(user_id: int, chat_id: int, title: str) -> None:
+    with _lock:
+        conn = _get()
+        conn.execute(
+            "UPDATE chats SET title = ? WHERE id = ? AND user_id = ?",
+            (title[:60], chat_id, user_id),
+        )
+        conn.commit()
+
+
+def delete_chat(user_id: int, chat_id: int) -> None:
+    with _lock:
+        conn = _get()
+        conn.execute(
+            "DELETE FROM chats WHERE id = ? AND user_id = ?", (chat_id, user_id)
+        )
+        conn.execute(
+            "DELETE FROM chat_history WHERE chat_id = ? AND user_id = ?",
+            (chat_id, user_id),
+        )
+        # если удалили текущий — переключаем на последний оставшийся (или создаём новый)
+        row = conn.execute(
+            "SELECT current_chat FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        if row and row["current_chat"] == chat_id:
+            left = conn.execute(
+                "SELECT id FROM chats WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            if left:
+                conn.execute(
+                    "UPDATE users SET current_chat = ? WHERE user_id = ?",
+                    (left["id"], user_id),
+                )
+            else:
+                cur = conn.execute(
+                    "INSERT INTO chats (user_id, title, share_token) VALUES (?, ?, ?)",
+                    (user_id, "New chat", uuid.uuid4().hex[:16]),
+                )
+                conn.execute(
+                    "UPDATE users SET current_chat = ? WHERE user_id = ?",
+                    (cur.lastrowid, user_id),
+                )
+        conn.commit()
+
+
+def chat_messages(chat_id: int, limit: int = 100) -> list[dict]:
+    with _lock:
+        rows = _get().execute(
+            "SELECT role, content, created_at FROM ("
+            "SELECT id, role, content, created_at FROM chat_history "
+            "WHERE chat_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            (chat_id, limit),
+        ).fetchall()
+        return [
+            {"role": r["role"], "content": r["content"], "time": r["created_at"]}
+            for r in rows
+        ]
+
+
+def chat_export_text(chat_id: int) -> str:
+    chat = get_chat(chat_id)
+    msgs = chat_messages(chat_id, limit=500)
+    lines = [f"ARMANI AI — чат «{chat['title']}»", ""]
+    for m in msgs:
+        who = "Пользователь" if m["role"] == "user" else "ARMANI AI"
+        lines.append(f"[{who}] ({m['time']})")
+        lines.append(m["content"])
+        lines.append("")
+    return "\n".join(lines) or "Чат пуст"
+
+
+# ------------------------------------------------------- модель и память
+
+def set_model(user_id: int, model: str) -> None:
     with _lock:
         conn = _get()
         conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
-        conn.execute(
-            "UPDATE users SET videos = videos + ? WHERE user_id = ?",
-            (count, user_id),
-        )
+        conn.execute("UPDATE users SET model = ? WHERE user_id = ?", (model, user_id))
         conn.commit()
-        row = conn.execute(
-            "SELECT videos FROM users WHERE user_id = ?", (user_id,)
+
+
+def set_memory(user_id: int, memory: str) -> None:
+    with _lock:
+        conn = _get()
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        conn.execute("UPDATE users SET memory = ? WHERE user_id = ?", (memory, user_id))
+        conn.commit()
+
+
+# --------------------------------------------------------------- история
+
+def save_long_answer(user_id: int, request: str, answer: str) -> str:
+    """Сохраняет запрос и полный ответ; возвращает id для мини-приложения."""
+    rid = uuid.uuid4().hex[:12]
+    with _lock:
+        _get().execute(
+            "INSERT INTO long_answers (id, user_id, request, answer) VALUES (?, ?, ?, ?)",
+            (rid, user_id, request[:4000], answer),
+        )
+        _get().commit()
+    return rid
+
+
+def get_long_answer(rid: str) -> sqlite3.Row | None:
+    with _lock:
+        return _get().execute(
+            "SELECT * FROM long_answers WHERE id = ?", (rid,)
         ).fetchone()
-        return row["videos"]
 
 
-def try_use_video(user_id: int) -> bool:
-    """Списать 1 кредит, если он есть. True — успех, False — кредитов нет."""
+def add_history(user_id: int, role: str, content: str) -> None:
+    """Реплика в текущий чат (максимум 10 последних на чат)."""
+    ensure_user(user_id)
     with _lock:
         conn = _get()
         row = conn.execute(
-            "SELECT videos FROM users WHERE user_id = ?", (user_id,)
+            "SELECT current_chat FROM users WHERE user_id = ?", (user_id,)
         ).fetchone()
-        if not row or row["videos"] <= 0:
-            return False
+        chat_id = int(row["current_chat"])
         conn.execute(
-            "UPDATE users SET videos = videos - 1, total_videos = total_videos + 1"
-            " WHERE user_id = ?",
-            (user_id,),
+            "INSERT INTO chat_history (user_id, role, content, chat_id) VALUES (?, ?, ?, ?)",
+            (user_id, role, content, chat_id),
+        )
+        conn.execute(
+            "DELETE FROM chat_history WHERE user_id = ? AND chat_id = ? AND id NOT IN ("
+            "SELECT id FROM chat_history WHERE user_id = ? AND chat_id = ? "
+            "ORDER BY id DESC LIMIT 10)",
+            (user_id, chat_id, user_id, chat_id),
         )
         conn.commit()
-        return True
 
 
-def refund_video(user_id: int) -> None:
-    """Вернуть кредит, если генерация не удалась по нашей вине."""
+def get_history(user_id: int, limit: int = 8) -> list[dict]:
+    """Контекст текущего чата (для модели)."""
+    ensure_user(user_id)
+    with _lock:
+        conn = _get()
+        row = conn.execute(
+            "SELECT current_chat FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        chat_id = int(row["current_chat"])
+        rows = conn.execute(
+            "SELECT role, content FROM ("
+            "SELECT id, role, content FROM chat_history "
+            "WHERE user_id = ? AND chat_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            (user_id, chat_id, limit),
+        ).fetchall()
+        return [{"role": r["role"], "content": r["content"]} for r in rows]
+
+
+def clear_history(user_id: int) -> None:
+    """Очистить текущий чат."""
+    ensure_user(user_id)
+    with _lock:
+        conn = _get()
+        row = conn.execute(
+            "SELECT current_chat FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        conn.execute(
+            "DELETE FROM chat_history WHERE user_id = ? AND chat_id = ?",
+            (user_id, int(row["current_chat"])),
+        )
+        conn.commit()
+
+
+# ------------------------------------------------------------------ админ
+
+def admin_get_setting(key: str) -> str | None:
+    with _lock:
+        row = _get().execute(
+            "SELECT value FROM admin_config WHERE key = ?", (key,)
+        ).fetchone()
+        return row["value"] if row else None
+
+
+def admin_set_setting(key: str, value: str) -> None:
     with _lock:
         conn = _get()
         conn.execute(
-            "UPDATE users SET videos = videos + 1, total_videos = MAX(total_videos - 1, 0)"
-            " WHERE user_id = ?",
-            (user_id,),
+            "INSERT INTO admin_config (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
         )
         conn.commit()
+
+
+def all_user_ids() -> list[int]:
+    with _lock:
+        rows = _get().execute("SELECT user_id FROM users").fetchall()
+        return [r["user_id"] for r in rows]
 
 
 def stats() -> dict:
     with _lock:
         conn = _get()
+        q = lambda sql: conn.execute(sql).fetchone()[0]  # noqa: E731
+        return {
+            "users": q("SELECT COUNT(*) FROM users"),
+            "chats": q("SELECT COUNT(*) FROM chats"),
+            "messages": q("SELECT COUNT(*) FROM chat_history"),
+            "long_answers": q("SELECT COUNT(*) FROM long_answers"),
+            "users_today": q(
+                "SELECT COUNT(*) FROM users WHERE created_at >= date('now')"
+            ),
+        }
+
+
+def user_info(user_id: int) -> dict | None:
+    with _lock:
+        conn = _get()
         row = conn.execute(
-            "SELECT COUNT(*) AS users, COALESCE(SUM(total_videos), 0) AS videos"
-            " FROM users"
+            "SELECT user_id, model, memory, created_at FROM users WHERE user_id = ?",
+            (user_id,),
         ).fetchone()
-        return {"users": row["users"], "videos": row["videos"]}
+        if not row:
+            return None
+        chats = conn.execute(
+            "SELECT COUNT(*) FROM chats WHERE user_id = ?", (user_id,)
+        ).fetchone()[0]
+        msgs = conn.execute(
+            "SELECT COUNT(*) FROM chat_history WHERE user_id = ?", (user_id,)
+        ).fetchone()[0]
+        cur = conn.execute(
+            "SELECT c.title FROM users u JOIN chats c ON c.id = u.current_chat "
+            "WHERE u.user_id = ?",
+            (user_id,),
+        ).fetchone()
+        return {
+            "user_id": row["user_id"],
+            "model": row["model"],
+            "memory": row["memory"],
+            "created_at": row["created_at"],
+            "chats": chats,
+            "messages": msgs,
+            "current_chat": cur["title"] if cur else "—",
+        }
+
+
+# ------------------------------------------------------------------ токены
+
+TOKEN_PACK: int = 5_000_000  # объём пакета ключа (cheapdev, заказ 66431490177)
+
+
+def tokens_remaining() -> int:
+    """Оценка остатка токенов (счётчик бота; сверяется вручную через /settokens)."""
+    with _lock:
+        val = _get().execute(
+            "SELECT value FROM admin_config WHERE key = 'tokens_remaining'"
+        ).fetchone()
+        if val is None:
+            _get().execute(
+                "INSERT INTO admin_config (key, value) VALUES ('tokens_remaining', ?)",
+                (str(TOKEN_PACK),),
+            )
+            _get().commit()
+            return TOKEN_PACK
+        return int(val["value"])
+
+
+def set_tokens_remaining(n: int) -> None:
+    with _lock:
+        _get().execute(
+            "INSERT INTO admin_config (key, value) VALUES ('tokens_remaining', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(max(0, n)),),
+        )
+        _get().commit()
+
+
+def tokens_used_total() -> int:
+    return max(0, TOKEN_PACK - tokens_remaining())
+
+
+def record_usage(n: int) -> None:
+    """Списывает фактически потраченные токены (из usage ответа API)."""
+    if n <= 0:
+        return
+    with _lock:
+        cur = _get().execute(
+            "SELECT value FROM admin_config WHERE key = 'tokens_remaining'"
+        ).fetchone()
+        left = int(cur["value"]) if cur else TOKEN_PACK
+        left = max(0, left - n)
+        _get().execute(
+            "INSERT INTO admin_config (key, value) VALUES ('tokens_remaining', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(left),),
+        )
+        _get().commit()
+
+
+def set_mode(user_id: int, mode: str) -> None:
+    """Запоминает активный режим (текст/код/поиск/генерация)."""
+    with _lock:
+        conn = _get()
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        conn.execute("UPDATE users SET mode = ? WHERE user_id = ?", (mode, user_id))
+        conn.commit()
+
+
+# ------------------------------------------------------------------ доступ
+
+def is_approved(user_id: int) -> bool:
+    """Пропущен ли юзер в бота (админ определяется отдельно в handlers)."""
+    with _lock:
+        conn = _get()
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        conn.commit()
+        row = conn.execute(
+            "SELECT approved FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return bool(row and row["approved"])
+
+
+def approve_user(user_id: int) -> None:
+    with _lock:
+        conn = _get()
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        conn.execute(
+            "UPDATE users SET approved = 1 WHERE user_id = ?", (user_id,)
+        )
+        conn.commit()
+
+
+def revoke_user(user_id: int) -> None:
+    """Отключить юзера от бота (история остаётся)."""
+    with _lock:
+        conn = _get()
+        conn.execute(
+            "UPDATE users SET approved = 0 WHERE user_id = ?", (user_id,)
+        )
+        conn.commit()
+
+
+def approved_count() -> int:
+    with _lock:
+        return _get().execute(
+            "SELECT COUNT(*) FROM users WHERE approved = 1"
+        ).fetchone()[0]
+
+
+# ------------------------------------------------- одноразовые приглашения
+
+def create_invite(code: str) -> None:
+    """Создаёт инвайт; все прежние неиспользованные гаснут."""
+    with _lock:
+        conn = _get()
+        conn.execute("DELETE FROM invites WHERE used_by IS NULL")
+        conn.execute(
+            "INSERT OR REPLACE INTO invites (code) VALUES (?)", (code,)
+        )
+        conn.commit()
+
+
+def redeem_invite(code: str, user_id: int) -> bool:
+    """Одноразовое погашение: True — код сработал для этого юзера."""
+    with _lock:
+        conn = _get()
+        row = conn.execute(
+            "SELECT used_by FROM invites WHERE code = ?", (code,)
+        ).fetchone()
+        if row is None or row["used_by"] is not None:
+            return False
+        conn.execute(
+            "UPDATE invites SET used_by = ?, used_at = datetime('now') WHERE code = ?",
+            (user_id, code),
+        )
+        conn.commit()
+        return True
+
+
+def invite_active_code() -> str | None:
+    row = _get().execute(
+        "SELECT code FROM invites WHERE used_by IS NULL LIMIT 1"
+    ).fetchone()
+    return row["code"] if row else None

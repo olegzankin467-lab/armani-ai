@@ -3,13 +3,15 @@
 import asyncio
 import logging
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
 import config
 import db
-from handlers import router
+import webapp
+from handlers import AccessGate, router
 
 
 async def main():
@@ -28,10 +30,24 @@ async def main():
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher()
+    dp.update.outer_middleware(AccessGate())  # приватный режим: white-list
     dp.include_router(router)
 
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    # Мини-приложение: HTTP-сервер на PORT (если задан PUBLIC_URL)
+    runner = None
+    if config.WEBAPP_READY:
+        runner = web.AppRunner(webapp.build_app())
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", config.WEB_PORT)
+        await site.start()
+        logging.info("Мини-ап: %s/app/<id> на порту %s", config.PUBLIC_URL, config.WEB_PORT)
+
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        if runner:
+            await runner.cleanup()
 
 
 if __name__ == "__main__":

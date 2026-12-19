@@ -7,19 +7,63 @@ load_dotenv()
 # --- Telegram ---
 BOT_TOKEN: str = os.getenv("BOT_TOKEN", "")
 
-# --- Qwen / Alibaba Model Studio ---
-DASHSCOPE_API_KEY: str = os.getenv("DASHSCOPE_API_KEY", "").strip()
-DASHSCOPE_BASE_URL: str = os.getenv(
-    "DASHSCOPE_BASE_URL", "https://dashscope-intl.aliyuncs.com"
-).rstrip("/")
-
+# --- Провайдер нейросети (текст/код): прямой Alibaba или реселлер ---
+API_KEY: str = os.getenv("DASHSCOPE_API_KEY", "").strip()
+TEXT_API_BASE: str = (
+    os.getenv("TEXT_API_BASE", "").strip()
+    or os.getenv("DASHSCOPE_BASE_URL", "https://dashscope-intl.aliyuncs.com").rstrip("/")
+    + "/compatible-mode/v1"
+)
 TEXT_MODEL: str = os.getenv("TEXT_MODEL", "qwen3.8-flash")
+
+# --- Gemini (опционально): если задан ключ — уровни моделей идут через Gemini ---
+GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_BASE: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+GEMINI_READY: bool = bool(GEMINI_API_KEY)
+
+# --- Уровни моделей (пользователь сам выбирает, сколько токенов потратить) ---
+TIERS: dict = {
+    "flash": {
+        "label": "Flash",
+        "emoji": "⚡",
+        "desc": "быстрый и экономный — для повседневных вопросов",
+        "mult": "×1",
+        "qwen": "qwen3.8-flash",
+        "gemini": "gemini-3.8-flash",
+    },
+    "neon": {
+        "label": "Neon",
+        "emoji": "🌟",
+        "desc": "умнее и креативнее — для сложных задач",
+        "mult": "×2",
+        "qwen": "qwen3.8-max",
+        "gemini": "gemini-4-neon",
+    },
+    "carbon": {
+        "label": "Carbon",
+        "emoji": "💠",
+        "desc": "максимальное качество и глубокие рассуждения",
+        "mult": "×9",
+        "qwen": "qwen4-max",
+        "gemini": "gemini-4-carbon",
+    },
+}
+DEFAULT_TIER: str = "flash"
+
+# --- Картинки и видео: только прямой Alibaba, отдельный ключ (появится позже) ---
+IMAGE_API_KEY: str = os.getenv("IMAGE_API_KEY", "").strip()
+IMAGE_API_BASE: str = os.getenv(
+    "IMAGE_API_BASE", "https://dashscope-intl.aliyuncs.com"
+).rstrip("/")
 IMAGE_MODEL: str = os.getenv("IMAGE_MODEL", "qwen-image")
-VIDEO_MODEL: str = os.getenv("VIDEO_MODEL", "wan2.2-t2v-plus")
 
 # --- Оплата видео ---
-VIDEO_PRICE_RUB: int = int(os.getenv("VIDEO_PRICE_RUB", "25"))
-STARS_PRICE: int = int(os.getenv("STARS_PRICE", "25"))
+
+# --- Доступ: open (всем) / private (white-list + код-приглашение) ---
+ACCESS_MODE: str = os.getenv("ACCESS_MODE", "private").strip().lower()
+INVITE_CODE: str = os.getenv("INVITE_CODE", "ARMANI").strip()
+# Тихий режим: чужие не получают НИКАКОГО ответа (бот для них выглядит мёртвым)
+ACCESS_SILENT: bool = os.getenv("ACCESS_SILENT", "true").strip().lower() in ("1", "true", "yes")
 
 # --- Админы ---
 ADMIN_IDS: set[int] = {
@@ -31,4 +75,23 @@ ADMIN_IDS: set[int] = {
 # --- База данных ---
 DB_PATH: str = os.getenv("DB_PATH", "bot.db")
 
-API_READY: bool = bool(DASHSCOPE_API_KEY)
+# legacy-имена моделей в базе -> уровни
+TIER_BY_LEGACY: dict = {
+    "qwen3.8-flash": "flash",
+    "qwen3.8-max": "neon",
+    "qwen4-max": "carbon",
+}
+
+# --- Cloudflare Workers AI (FLUX.2) — основной канал картинок, как на сайте ---
+# URL воркера целиком с эндпоинтом, например: https://my-image-proxy.user.workers.dev/ai/image
+CF_WORKER_URL: str = os.getenv("CF_WORKER_URL", "").strip()
+CF_READY: bool = bool(CF_WORKER_URL)
+
+# --- Мини-приложение (полный ответ + копирование) ---
+# Публичный URL сервиса Railway, например https://armani-ai-....up.railway.app
+PUBLIC_URL: str = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
+WEB_PORT: int = int(os.getenv("PORT", "8080") or "8080")
+WEBAPP_READY: bool = bool(PUBLIC_URL)
+
+TEXT_READY: bool = bool(API_KEY)
+IMAGE_READY: bool = bool(IMAGE_API_KEY)

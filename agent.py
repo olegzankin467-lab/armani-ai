@@ -1,0 +1,586 @@
+"""ARMANI Agent — оркестратор на function calling.
+
+Цикл: модель решает -> вызывает инструмент -> видит результат -> продолжает,
+пока не готов финальный ответ. Все инструменты падают мягко (в модель отдаётся
+текст ошибки), чтобы агент мог перестроиться.
+"""
+
+import asyncio
+import json
+import logging
+import re
+import sqlite3
+import time
+from pathlib import Path
+
+import httpx
+
+import config
+import db
+
+log = logging.getLogger("agent")
+
+MAX_STEPS = 12  # предохранитель цикла
+
+
+# ================================================================== ИНСТРУМЕНТЫ
+
+def _t_read_file(path: str, args: dict) -> str:
+    p = Path(path).expanduser()
+    if not p.exists():
+        return f"Файл {path} не существует"
+    if p.is_dir():
+        return f"Каталог {path}: {', '.join(sorted(x.name for x in p.iterdir())[:50])}"
+    text = p.read_text(errors="replace")
+    return text[:8000]
+
+
+def _t_write_file(path: str, args: dict) -> str:
+    content = args.get("content", "")
+    p = Path(path).expanduser()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content)
+    return f"Записано {len(content)} символов в {path}"
+
+
+def _t_run_python(code: str, args: dict) -> str:
+    """Изолированный запуск Python (sandbox-файл, subprocess с тайм-аутом)."""
+    import subprocess
+    import tempfile
+
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+        f.write(code)
+        fname = f.name
+    try:
+        r = subprocess.run(
+            ["python3", fname], capture_output=True, text=True, timeout=60
+        )
+        out = (r.stdout + ("\nSTDERR: " + r.stderr if r.stderr else "")).strip()
+        return out[:4000] or "(пустой вывод)"
+    except subprocess.TimeoutExpired:
+        return "Тайм-аут: код выполнялся дольше 60 секунд"
+    finally:
+        Path(fname).unlink(missing_ok=True)
+
+
+def _t_web_fetch(url: str, args: dict) -> str:
+    """Читает страницу (свой httpx + резерв r.jina.ai)."""
+    from providers.qwen import _UA
+
+    try:
+        r = httpx.get(url, headers={"User-Agent": _UA}, timeout=30, follow_redirects=True)
+        if r.status_code == 200 and len(r.text) > 500:
+            import html as _html
+
+            t = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", r.text)
+            t = _html.unescape(re.sub(r"(?s)<[^>]+>", " ", t))
+            return re.sub(r"\s+", " ", t).strip()[:6000]
+        raise ValueError(r.status_code)
+    except Exception:
+        try:
+            r = httpx.get(
+                f"https://r.jina.ai/{url}", headers={"User-Agent": _UA},
+                timeout=45, follow_redirects=True,
+            )
+            return r.text[:6000]
+        except Exception as e:
+            return f"Не удалось прочитать {url}: {type(e).__name__}"
+
+
+def _t_web_search(query: str, args: dict) -> str:
+    from providers.qwen import web_search
+
+    try:
+        results = asyncio.run_coroutine_threadsafe(
+            web_search(query[:300]), _loop
+        ).result(timeout=40)
+        return "\n".join(
+            f"{i+1}. {r['title']} — {r['url']}\n   {r['snippet'][:150]}"
+            for i, r in enumerate(results[:6])
+        )
+    except Exception as e:
+        return f"Поиск не удался: {e}"
+
+
+def _t_calc(expr: str, args: dict) -> str:
+    import ast
+
+    ops = {
+        ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b,
+        ast.Mult: lambda a, b: a * b, ast.Div: lambda a, b: a / b,
+        ast.Pow: lambda a, b: a ** b, ast.Mod: lambda a, b: a % b,
+        ast.USub: lambda a: -a, ast.UAdd: lambda a: a,
+    }
+
+    def ev(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            return ops[type(node.op)](ev(node.left), ev(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
+            return ops[type(node.op)](ev(node.operand))
+        raise ValueError("не поддерживается")
+
+    try:
+        return str(ev(ast.parse(expr.replace("^", "**"), mode="eval")))
+    except Exception as e:
+        return f"Ошибка выражения: {e}"
+
+
+def _t_notes(action: str, args: dict) -> str:
+    """Личные заметки/задачи агента (SQLite)."""
+    text = args.get("text", "")
+    with db._lock:
+        conn = db._get()
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS agent_notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                text TEXT NOT NULL,
+                created_at TEXT DEFAULT (datetime('now')))"""
+        )
+        if action == "add":
+            conn.execute(
+                "INSERT INTO agent_notes (user_id, text) VALUES (?, ?)",
+                (_agent_user, text[:2000]),
+            )
+            conn.commit()
+            return "Заметка сохранена"
+        if action == "list":
+            rows = conn.execute(
+                "SELECT id, text, created_at FROM agent_notes WHERE user_id = ? "
+                "ORDER BY id DESC LIMIT 15",
+                (_agent_user,),
+            ).fetchall()
+            if not rows:
+                return "Заметок нет"
+            return "\n".join(f"[{r['id']}] {r['text'][:120]} ({r['created_at'][:10]})" for r in rows)
+        if action == "delete":
+            conn.execute(
+                "DELETE FROM agent_notes WHERE user_id = ? AND id = ?",
+                (_agent_user, args.get("id", 0)),
+            )
+            conn.commit()
+            return "Удалено"
+    return "Неизвестное действие (add/list/delete)"
+
+
+def _t_github(action: str, args: dict) -> str:
+    """GitHub через Personal Access Token (user setting: github_pat)."""
+    from db_helpers import get_user_setting
+
+    token = get_user_setting(_agent_user, "github_pat")
+    if not token:
+        return (
+            "GitHub не привязан. Юзер должен привязать: /services -> GitHub -> "
+            "вставить Personal Access Token (repo scope)."
+        )
+    H = {"Authorization": f"token {token}", "Accept": "application/vnd.github+json",
+         "User-Agent": "ARMANI-Agent"}
+    base = "https://api.github.com"
+    try:
+        if action == "me":
+            r = httpx.get(f"{base}/user", headers=H, timeout=30)
+            u = r.json()
+            return f"Логин: {u.get('login')}, репозиториев: {u.get('public_repos')} публичных"
+        if action == "list_repos":
+            r = httpx.get(f"{base}/user/repos?per_page=30&sort=updated", headers=H, timeout=30)
+            return "\n".join(
+                f"{x['full_name']} ({'приват' if x['private'] else 'публич'}, обновлён {x['updated_at'][:10]})"
+                for x in r.json()[:20]
+            ) or "Репозиториев нет"
+        if action == "read_file":
+            r = httpx.get(
+                f"{base}/repos/{args.get('repo')}/contents/{args.get('path','')}",
+                headers=H, timeout=30,
+            )
+            data = r.json()
+            if isinstance(data, dict) and data.get("content"):
+                import base64 as _b64
+
+                return _b64.b64decode(data["content"]).decode(errors="replace")[:6000]
+            return json.dumps(data, ensure_ascii=False)[:1000]
+        if action == "write_file":
+            import base64 as _b64
+
+            repo, path, content = args.get("repo"), args.get("path"), args.get("content", "")
+            r = httpx.get(f"{base}/repos/{repo}/contents/{path}", headers=H, timeout=30)
+            sha = r.json().get("sha") if r.status_code == 200 else None
+            body = {
+                "message": args.get("message", "ARMANI Agent commit"),
+                "content": _b64.b64encode(content.encode()).decode(),
+            }
+            if sha:
+                body["sha"] = sha
+            rr = httpx.put(f"{base}/repos/{repo}/contents/{path}", headers=H, json=body, timeout=30)
+            return f"Записано в {repo}/{path} (HTTP {rr.status_code})"
+        if action == "create_repo":
+            r = httpx.post(
+                f"{base}/user/repos", headers=H,
+                json={"name": args.get("name"), "private": bool(args.get("private", True))},
+                timeout=30,
+            )
+            return f"Репозиторий: {r.json().get('full_name', r.text[:200])}"
+    except Exception as e:
+        return f"Ошибка GitHub: {type(e).__name__}: {e}"
+    return "Неизвестное действие"
+
+
+def _t_gmail(action: str, args: dict) -> str:
+    """Gmail через App Password (IMAP/SMTP) — без OAuth-танцев."""
+    from db_helpers import get_user_setting
+
+    pwd = get_user_setting(_agent_user, "gmail_app_password")
+    if not pwd:
+        return "Gmail не привязан: /services -> Gmail -> App Password."
+    user_email = get_user_setting(_agent_user, "gmail_email") or ""
+    if not user_email:
+        return "Не указан Gmail-адрес: /services -> Gmail -> пришли адрес (одной строкой после токена)."
+    import imaplib
+    import smtplib
+    from email.header import decode_header
+    from email.mime.text import MIMEText
+
+    try:
+        if action == "read":
+            n = int(args.get("limit", 5))
+            m = imaplib.IMAP4_SSL("imap.gmail.com")
+            m.login(user_email, pwd.replace(" ", ""))
+            m.select("INBOX")
+            _, data = m.search(None, "ALL")
+            ids = data[0].split()[-n:][::-1]
+            out = []
+            for i in ids:
+                _, md = m.fetch(i, "(BODY[HEADER.FIELDS (SUBJECT FROM DATE)])")
+                raw = md[0][1].decode(errors="replace")
+                subj = ""
+                frm = ""
+                for line in raw.split("\r\n"):
+                    if line.startswith("Subject:"):
+                        parts = decode_header(line[8:].strip())
+                        subj = "".join(
+                            p.decode(c or "utf-8", errors="replace") if isinstance(p, bytes) else p
+                            for p, c in parts
+                        )
+                    if line.startswith("From:"):
+                        frm = line[5:].strip()[:60]
+                out.append(f"• {subj[:80]} — от {frm}")
+            m.logout()
+            return "\n".join(out) or "Писем нет"
+        if action == "send":
+            to = args.get("to", "")
+            subject = args.get("subject", "(без темы)")
+            body = args.get("body", "")
+            msg = MIMEText(body, "plain", "utf-8")
+            msg["From"] = user_email
+            msg["To"] = to
+            msg["Subject"] = subject
+            sm = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30)
+            sm.login(user_email, pwd.replace(" ", ""))
+            sm.send_message(msg)
+            sm.quit()
+            return f"Письмо отправлено на {to}"
+        if action == "search":
+            q = args.get("query", "ALL")
+            m = imaplib.IMAP4_SSL("imap.gmail.com")
+            m.login(user_email, pwd.replace(" ", ""))
+            m.select("INBOX")
+            _, data = m.search(None, "X-GM-RAW", f'"{q[:80]}"')
+            ids = data[0].split()[-5:][::-1]
+            out = []
+            for i in ids:
+                _, md = m.fetch(i, "(BODY[HEADER.FIELDS (SUBJECT FROM)])")
+                out.append(md[0][1].decode(errors="replace").replace("\r\n", " ")[:150])
+            m.logout()
+            return "\n".join(out) or "Ничего не найдено"
+    except Exception as e:
+        return f"Ошибка Gmail: {type(e).__name__}: {str(e)[:150]}"
+    return "Действия: read (limit=), send (to=, subject=, body=), search (query=)"
+
+
+_MP_HOSTS = {
+    "wildberries.ru": "Wildberries (ВБ)",
+    "ozon.ru": "Ozon",
+    "market.yandex.ru": "Яндекс Маркет",
+    "dns-shop.ru": "DNS",
+    "citilink.ru": "Ситилинк",
+    "mvideo.ru": "М.Видео",
+    "aliexpress.ru": "AliExpress",
+}
+
+
+async def _t_price_compare(product: str, args: dict) -> str:
+    """Сверка цен: слоистая схема (рынки РФ блокируют серверные IP — честно деградируем).
+    Слой 1: site:поиск по каждому маркетплейсу (прямые товарные ссылки).
+    Слой 2: рендер товарных карточек через прокси-ридер (цены из отрисованной страницы).
+    Слой 3: агрегаторы/обзоры через общий поиск.
+    Отдаёт модели прямые ссылки, найденные цены и статус каждого источника."""
+    from providers.qwen import _UA
+    import re as _re
+    import urllib.parse as _up
+
+    product = (product or "").strip()[:150]
+    mps = [
+        ("wildberries.ru", "Wildberries"),
+        ("ozon.ru", "Ozon"),
+        ("market.yandex.ru", "Яндекс Маркет"),
+    ]
+    out: list[str] = []
+    card_links: list[tuple[str, str]] = []  # (label, url)
+
+    def _jina(url: str) -> str:
+        try:
+            r = httpx.get(
+                f"https://r.jina.ai/{url}", headers={"User-Agent": _UA},
+                timeout=30, follow_redirects=True,
+            )
+            if r.status_code == 200 and "Please complete the following challenge" not in r.text:
+                return r.text
+        except Exception:
+            pass
+        return ""
+
+    def _decode(redir: str) -> str:
+        m = _re.search(r"uddg=([^)&\s]+)", redir)
+        return _up.unquote(m.group(1)) if m else ""
+
+    # ---------- Слой 1: site:поиск (через общий лимитер) ----------
+    q_enc = _up.quote(product[:120])
+    for host, label in mps:
+        md = await _ddg(f"https://html.duckduckgo.com/html/?q=site%3A{host}+{q_enc}+%D1%86%D0%B5%D0%BD%D0%B0")
+        if not md:
+            out.append(f"[{label}] site:поиск временно недоступен (капча/лимит)")
+            continue
+        links = []
+        for l in _re.findall(r"https://duckduckgo\.com/l/\?uddg=([^)&\s]+)", md):
+            real = _decode(l)
+            if host in real and real not in links and ("/product/" in real or "detail" in real or "offer" in real or "/catalog/" in real):
+                links.append(real)
+        if links:
+            card_links.extend((label, u) for u in links[:3])
+            out.append(f"[{label}] прямые ссылки на товары:\n" + "\n".join(f"  {u}" for u in links[:3]))
+        else:
+            out.append(f"[{label}] site:поиск прошёл, товарных ссылок не нашёл")
+
+    # ---------- Слой 2: рендер карточек (цены) ----------
+    for label, url in card_links[:2]:
+        page = _jina(url)
+        if not page:
+            out.append(f"[{label} · карточка] не отрисовалась: {url[:80]}")
+            continue
+        prices = _re.findall(r"([\d\s]{4,9})\s*(?:₽|руб)", page)
+        prices = [p.strip().replace(" ", "") for p in prices if 50 < int(p.strip().replace(" ", "")) < 5_000_000][:3]
+        name_m = _re.search(r"Title:\s*(.{10,100})", page)
+        name = name_m.group(1).strip() if name_m else ""
+        if prices:
+            out.append(f"[{label} · карточка] {name[:60]} → цены: {', '.join(prices + ['₽'])} ({url[:80]})")
+        else:
+            out.append(f"[{label} · карточка] {name[:60]} → цена не отобразилась (страница отрисовалась частично)")
+
+    # ---------- Слой 3: общий поиск по агрегаторам ----------
+    md = await _ddg(f"https://html.duckduckgo.com/html/?q={q_enc}+%D0%BA%D1%83%D0%BF%D0%B8%D1%82%D1%8C+%D1%86%D0%B5%D0%BD%D0%B0")
+    if md:
+        # заголовки результатов (агрегаторы/обзоры с ценами)
+        heads = _re.findall(r"##\s*\[([^\]]{12,90})\]", md)[:5]
+        if heads:
+            out.append("[Агрегаторы/обзоры]\n" + "\n".join(f"  • {h}" for h in heads))
+
+    if not out:
+        return "Все каналы цен временно недоступны. Сообщи пользователю честно: рыночные витрины блокируют серверные IP."
+    return "\n\n".join(out[:20])
+
+
+TOOLS_SPEC = [
+    {"type": "function", "function": {
+        "name": "run_python", "description": "Запустить Python-код и получить вывод. Для вычислений, генерации файлов, проверки логики.",
+        "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}}},
+    {"type": "function", "function": {
+        "name": "web_search", "description": "Поиск в интернете. Возвращает список ссылок с описаниями.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "web_fetch", "description": "Прочитать содержимое веб-страницы по URL.",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "notes", "description": "Личные заметки и задачи: add (text=), list, delete (id=).",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["add", "list", "delete"]},
+            "text": {"type": "string"}, "id": {"type": "integer"}}, "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "github", "description": "Работа с GitHub (если привязан): me, list_repos, read_file (repo=, path=), write_file (repo=, path=, content=), create_repo (name=).",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string"},
+            "repo": {"type": "string"}, "path": {"type": "string"},
+            "content": {"type": "string"}, "name": {"type": "string"},
+            "message": {"type": "string"}, "private": {"type": "boolean"}},
+            "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "calculate", "description": "Точный калькулятор выражений.",
+        "parameters": {"type": "object", "properties": {"expr": {"type": "string"}}, "required": ["expr"]}}},
+    {"type": "function", "function": {
+        "name": "price_compare", "description": "Сверка цен на товар по маркетплейсам (Wildberries, Ozon, Яндекс Маркет): возвращает прямые ссылки на товары и фрагменты цен. Вызывай для задач типа «сверь цены на ВБ, Озон и Маркете».",
+        "parameters": {"type": "object", "properties": {"product": {"type": "string"}}, "required": ["product"]}}},
+    {"type": "function", "function": {
+        "name": "gmail", "description": "Gmail пользователя (если привязан): read (limit=) — последние письма, send (to=, subject=, body=) — отправить, search (query=) — поиск.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string"},
+            "limit": {"type": "integer"}, "to": {"type": "string"},
+            "subject": {"type": "string"}, "body": {"type": "string"},
+            "query": {"type": "string"}},
+            "required": ["action"]}}},
+]
+
+_EXECUTORS = {
+    "run_python": lambda args: _t_run_python(args.get("code", ""), args),
+    "web_search": lambda args: _t_web_search(args.get("query", ""), args),
+    "web_fetch": lambda args: _t_web_fetch(args.get("url", ""), args),
+    "notes": lambda args: _t_notes(args.get("action", "list"), args),
+    "github": lambda args: _t_github(args.get("action", "me"), args),
+    "calculate": lambda args: _t_calc(args.get("expr", ""), args),
+    "gmail": lambda args: _t_gmail(args.get("action", "read"), args),
+    "price_compare": lambda args: _t_price_compare(args.get("product", ""), args),
+}
+
+SYSTEM = (
+    "Ты — ARMANI Agent, автономный исполнитель в Telegram. Твоя цель — доводить "
+    "задачи до конца: писать код, проверять его запуском, искать информацию, "
+    "вести заметки, работать с GitHub и Gmail (если привязаны). Инструменты можно вызывать несколько "
+    "раз подряд, прежде чем отвечать. Планируй: разбей задачу на шаги, выполни, "
+    "проверь результат, при ошибке исправь и повтори. Если инструмент вернул "
+    "недоступность или пустоту — НЕ повторяй его с теми же аргументами, попробуй "
+    "другой инструмент или путь решения. Отвечай на русском, кратко "
+    "по шагам: что сделал, что получилось. Не выдумывай результаты инструментов.\n"
+    "Если задача — сделать сайт/бота/приложение: собери полный код файлами, "
+    "проверь ключевые куски запуском run_python, выдай файлы с именами и полным "
+    "содержимым в ответе."
+)
+
+# ================================================================== ЦИКЛ
+
+_loop: asyncio.AbstractEventLoop | None = None
+_agent_user: int = 0
+_ddg_lock: asyncio.Lock | None = None
+_ddg_last: float = 0.0
+
+
+async def _ddg(url: str) -> str:
+    """DDG через jina с общим лимитером: пауза между вызовами от капчи-лимитов."""
+    global _ddg_last, _ddg_lock
+    if _ddg_lock is None:
+        _ddg_lock = asyncio.Lock()
+    from providers.qwen import _UA
+
+    async with _ddg_lock:
+        gap = 6 - (time.monotonic() - _ddg_last)
+        if gap > 0:
+            await asyncio.sleep(gap)
+        try:
+            async with httpx.AsyncClient(timeout=40, follow_redirects=True) as client:
+                r = await client.get(f"https://r.jina.ai/{url}", headers={"User-Agent": _UA})
+            if r.status_code == 200 and "Please complete the following challenge" not in r.text:
+                return r.text
+        except Exception:
+            pass
+        _ddg_last = time.monotonic()
+        return ""
+
+
+def set_context(loop: asyncio.AbstractEventLoop, user_id: int) -> None:
+    global _loop, _agent_user
+    _loop = loop
+    _agent_user = user_id
+
+
+async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -> tuple[str, list[str]]:
+    """Агентный цикл. Возвращает (финальный ответ, лог шагов для показа)."""
+    set_context(asyncio.get_running_loop(), user_id)
+    messages: list[dict] = (
+        [{"role": "system", "content": SYSTEM}]
+        + (history[-6:] if history else [])
+        + [{"role": "user", "content": prompt}]
+    )
+    steps_log: list[str] = []
+    from providers.qwen import route_for
+
+    base, key, model = route_for(tier)
+    url = f"{base}/chat/completions"
+    deadline = time.monotonic() + 240  # бюджет всего прогона
+
+    async with httpx.AsyncClient(timeout=240) as client:
+        for step in range(MAX_STEPS):
+            if time.monotonic() > deadline and step > 2:
+                break  # время вышло → финальный свод ниже
+            r = await client.post(
+                url, json={"model": model, "messages": messages, "tools": TOOLS_SPEC},
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            )
+            if r.status_code != 200:
+                raise RuntimeError(f"API {r.status_code}: {r.text[:200]}")
+            data = r.json()
+            try:
+                used = (data.get("usage") or {}).get("total_tokens") or 0
+                if used:
+                    db.record_usage(used)
+            except Exception:
+                pass
+            msg = data["choices"][0]["message"]
+            tool_calls = msg.get("tool_calls")
+
+            if not tool_calls:
+                return (msg.get("content") or "(пусто)").strip(), steps_log
+
+            messages.append(msg)
+            for tc in tool_calls[:4]:
+                fn = tc["function"]["name"]
+                try:
+                    args = json.loads(tc["function"].get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                t0 = time.monotonic()
+                executor = _EXECUTORS.get(fn)
+                try:
+                    if executor is None:
+                        result = "Неизвестный инструмент"
+                    else:
+                        res = executor(args)
+                        if asyncio.iscoroutine(res):
+                            res = await res
+                        result = await asyncio.to_thread(lambda: res) if False else res
+                except Exception as e:
+                    result = f"Ошибка инструмента: {type(e).__name__}: {str(e)[:200]}"
+                steps_log.append(f"{fn}({', '.join(f'{k}={str(v)[:40]}' for k, v in list(args.items())[:2])}) → {result[:80]}… ({time.monotonic()-t0:.1f}с)" if result else fn)
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": str(result)[:6000],
+                })
+
+    # лимит шагов: финальный вызов БЕЗ инструментов — модель обязана подвести итог
+    forced_msg = (
+        "Шаги/время исчерпаны. Сформируй финальный ответ из того, что уже выяснил: "
+        "что сделал, какие результаты получил, какие источники недоступны и почему. "
+        "Без вызовов инструментов."
+    )
+    for attempt in range(2):
+        try:
+            payload = {
+                "model": model,
+                "messages": messages[-24:] + [{"role": "user", "content": forced_msg}],
+            }
+            async with httpx.AsyncClient(timeout=120) as client2:
+                r = await client2.post(
+                    url, json=payload,
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                )
+            if r.status_code == 200:
+                final = (r.json()["choices"][0]["message"].get("content") or "").strip()
+                if final:
+                    return final, steps_log
+            log.warning("forced final HTTP %s", r.status_code)
+        except Exception as e:
+            log.warning("forced final error: %s", e)
+        await asyncio.sleep(4)
+    return (
+        "Не смог довести задачу до конца в отведённые шаги (источники данных сейчас "
+        "жёстко лимитируют серверные запросы). Попробуй позже или разбей задачу.",
+        steps_log,
+    )
