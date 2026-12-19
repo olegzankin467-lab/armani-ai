@@ -1150,7 +1150,7 @@ async def adm_invite(message: Message):
         f"<code>https://t.me/ai_gemi_superbot?start={code}</code>\n\n"
         "▸ Сработает для первого, кто её откроет\n"
         "▸ Сгенерируешь новую — эта погаснет (если не использована)\n"
-        "▸ Вечный код (для себя): <code>/start ARMANI</code>"
+        f"▸ Вечный код (для себя): <code>/start {config.INVITE_CODE}</code>"
     )
 
 

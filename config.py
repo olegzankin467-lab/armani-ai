@@ -61,7 +61,7 @@ IMAGE_MODEL: str = os.getenv("IMAGE_MODEL", "qwen-image")
 
 # --- Доступ: open (всем) / private (white-list + код-приглашение) ---
 ACCESS_MODE: str = os.getenv("ACCESS_MODE", "private").strip().lower()
-INVITE_CODE: str = os.getenv("INVITE_CODE", "ARMANI").strip()
+INVITE_CODE: str = os.getenv("INVITE_CODE", "").strip()
 # Тихий режим: чужие не получают НИКАКОГО ответа (бот для них выглядит мёртвым)
 ACCESS_SILENT: bool = os.getenv("ACCESS_SILENT", "true").strip().lower() in ("1", "true", "yes")
 
