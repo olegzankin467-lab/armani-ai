@@ -502,6 +502,89 @@ def _t_gdrive(args: dict) -> str:
     return "Действия: list, upload (name=, content=), read (name= или file_id=)"
 
 
+WORKSPACE = Path("/data/workspace") if Path("/data").is_dir() else Path("workspace")
+
+
+def _ws_path(user_id: int, rel: str) -> Path:
+    """Безопасный путь внутри workspace юзера (без выхода за пределы)."""
+    base = WORKSPACE / str(user_id)
+    rel = (rel or "").strip().lstrip("/")
+    p = (base / rel).resolve()
+    if not str(p).startswith(str(base.resolve())):
+        raise ValueError("путь вне рабочей папки")
+    return p
+
+
+def _t_files(args: dict) -> str:
+    """Файловое рабочее пространство юзера: save/list/read/delete.
+    Файлы персистентны (на volume) и забираются пользователем через /files."""
+    action = args.get("action", "list")
+    rel = args.get("path", "")
+    try:
+        target = _ws_path(_agent_user, rel)
+    except ValueError as e:
+        return f"Запрещённый путь: {e}"
+    try:
+        if action == "save":
+            content = str(args.get("content", ""))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            return f"Сохранено: {rel} ({len(content)} символов)"
+        if action == "append":
+            content = str(args.get("content", ""))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.is_file():
+                return f"Файла нет — сначала save: {rel}"
+            with open(target, "a", encoding="utf-8") as fh:
+                fh.write(content)
+            return f"Дописано: {rel} (+{len(content)} символов, всего {target.stat().st_size})"
+        if action == "list":
+            base = WORKSPACE / str(_agent_user)
+            if not base.exists():
+                return "Рабочая папка пуста."
+            items = sorted(base.rglob("*"))
+            files = [f for f in items if f.is_file()]
+            if not files:
+                return "Рабочая папка пуста."
+            return "\n".join(
+                f"  {str(f.relative_to(base))} ({f.stat().st_size} Б)" for f in files[:25]
+            )
+        if action == "read":
+            if not target.is_file():
+                return f"Файла нет: {rel}. Сначала action=list."
+            return f"=== {rel} ===\n" + target.read_text(encoding="utf-8", errors="replace")[:6000]
+        if action == "delete":
+            if target.is_file():
+                target.unlink()
+                return f"Удалено: {rel}"
+            return f"Файла нет: {rel}"
+    except Exception as e:
+        return f"Ошибка files: {type(e).__name__}: {str(e)[:150]}"
+    return "Действия: save (path=, content=), append (path=, content=), list, read (path=), delete (path=)"
+
+
+def _t_draw_image(args: dict) -> str:
+    """Генерация картинки агентом (через CF-воркер) прямо в рабочую папку."""
+    prompt = (args.get("prompt") or "").strip()[:600]
+    name = (args.get("name") or "image.jpg").strip()
+    if not prompt:
+        return "Нужен prompt."
+    if not any(name.lower().endswith(e) for e in (".jpg", ".jpeg", ".png")):
+        name += ".jpg"
+    from providers.qwen import create_image
+
+    try:
+        fut = asyncio.run_coroutine_threadsafe(create_image(prompt), _loop)
+        img_bytes, model = fut.result(timeout=90)
+        rel = f"img/{name}"
+        target = _ws_path(_agent_user, rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(img_bytes)
+        return f"Картинка готова ({model}): {rel} ({len(img_bytes) // 1024} КБ). Юзер заберёт через /files."
+    except Exception as e:
+        return f"Ошибка draw_image: {type(e).__name__}: {str(e)[:150]}"
+
+
 TOOLS_SPEC = [
     {"type": "function", "function": {
         "name": "run_python", "description": "Запустить Python-код и получить вывод. Для вычислений, генерации файлов, проверки логики.",
@@ -538,6 +621,16 @@ TOOLS_SPEC = [
         "name": "price_compare", "description": "Сверка цен на товар по маркетплейсам (Wildberries, Ozon, Яндекс Маркет): возвращает прямые ссылки на товары и фрагменты цен. Вызывай для задач типа «сверь цены на ВБ, Озон и Маркете».",
         "parameters": {"type": "object", "properties": {"product": {"type": "string"}}, "required": ["product"]}}},
     {"type": "function", "function": {
+        "name": "files", "description": "Файловое рабочее пространство пользователя (персистентное): save (path=, content=) — создать/перезаписать файл проекта (html/css/py/json/...), list — все файлы, read (path=), delete (path=). Для сайтов/ботов создавай полноценную структуру файлов (index.html, style.css...), а не вываливай весь код в чат. Пользователь забирает файлы командой /files.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string"}, "path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "draw_image", "description": "Сгенерировать картинку (логотип, иллюстрацию, фон) и сохранить в рабочую папку: prompt (что нарисовать) + name (имя файла.jpg).",
+        "parameters": {"type": "object", "properties": {
+            "prompt": {"type": "string"}, "name": {"type": "string"}},
+            "required": ["prompt"]}}},
+    {"type": "function", "function": {
         "name": "gmail", "description": "Gmail пользователя (если привязан): read (limit=) — последние письма, send (to=, subject=, body=) — отправить, search (query=) — поиск.",
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string"},
@@ -556,13 +649,15 @@ _EXECUTORS = {
     "calculate": lambda args: _t_calc(args.get("expr", ""), args),
     "gmail": lambda args: _t_gmail(args.get("action", "read"), args),
     "gdrive": lambda args: _t_gdrive(args),
+    "files": lambda args: _t_files(args),
+    "draw_image": lambda args: _t_draw_image(args),
     "price_compare": lambda args: _t_price_compare(args.get("product", ""), args),
 }
 
 SYSTEM = (
     "Ты — ARMANI Agent, автономный исполнитель в Telegram. Твоя цель — доводить "
     "задачи до конца: писать код, проверять его запуском, искать информацию, "
-    "вести заметки, работать с GitHub, Gmail и Google Drive (если привязаны). Инструменты можно вызывать несколько "
+    "вести заметки, работать с GitHub, Gmail и Google Drive (если привязаны). Для сайтов, ботов и приложений СОЗДАЙ ФАЙЛЫ ПРОЕКТА инструментом files (index.html, style.css, app.py и т.д.), а не вываливай код в чат. ВАЖНО: один вызов save/append — не больше ~1200 символов контента; большой файл делай частями (save шапку, затем append по секциям), иначе запрос может оборваться; в конце перечисли созданные файлы — пользователь заберёт их через /files. Картинки и логотипы создавай draw_image, но не более 2-3 на задачу (каждая занимает время), сначала файлы кода, потом картинки. Инструменты можно вызывать несколько "
     "раз подряд, прежде чем отвечать. Планируй: разбей задачу на шаги, выполни, "
     "проверь результат, при ошибке исправь и повтори. Если инструмент вернул "
     "недоступность или пустоту — НЕ повторяй его с теми же аргументами, попробуй "
@@ -614,7 +709,10 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
     set_context(asyncio.get_running_loop(), user_id)
     messages: list[dict] = (
         [{"role": "system", "content": SYSTEM}]
-        + (history[-6:] if history else [])
+        + [
+            {"role": h["role"], "content": (h.get("content") or "")[:800]}
+            for h in (history[-12:] if history else [])
+        ]
         + [{"role": "user", "content": prompt}]
     )
     steps_log: list[str] = []
@@ -628,13 +726,24 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
         for step in range(MAX_STEPS):
             if time.monotonic() > deadline and step > 2:
                 break  # время вышло → финальный свод ниже
-            r = await client.post(
-                url, json={"model": model, "messages": messages, "tools": TOOLS_SPEC},
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            )
-            if r.status_code != 200:
-                raise RuntimeError(f"API {r.status_code}: {r.text[:200]}")
-            data = r.json()
+            data = None
+            for attempt in range(3):  # 424/таймауты шлюза — ретраим
+                try:
+                    r = await client.post(
+                        url, json={"model": model, "messages": messages, "tools": TOOLS_SPEC},
+                        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    )
+                    if r.status_code == 200:
+                        data = r.json()
+                        break
+                    log.warning("API %s (шаг %s, попытка %s): %s", r.status_code, step, attempt, r.text[:90])
+                    if r.status_code not in (424, 429, 500, 502, 503, 504):
+                        break
+                except Exception as e:
+                    log.warning("API exception (шаг %s, попытка %s): %s", step, attempt, e)
+                await asyncio.sleep(6)
+            if data is None:
+                break  # шлюз стабильно болеет → форс-финал с накопленным
             try:
                 used = (data.get("usage") or {}).get("total_tokens") or 0
                 if used:
@@ -645,7 +754,22 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
             tool_calls = msg.get("tool_calls")
 
             if not tool_calls:
-                return (msg.get("content") or "(пусто)").strip(), steps_log
+                content = (msg.get("content") or "").strip()
+                if content:
+                    return content, steps_log
+                # модель вернула пустоту — дожимаем финальным запросом
+                messages.append({"role": "user", "content": (
+                    "Дай финальный текстовый ответ без вызова инструментов: что сделано и результат."
+                )})
+                r2 = await client.post(
+                    url, json={"model": model, "messages": messages[-24:]},
+                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                )
+                if r2.status_code == 200:
+                    c2 = (r2.json()["choices"][0]["message"].get("content") or "").strip()
+                    if c2:
+                        return c2, steps_log
+                return "Не смог сформировать итог — попробуй переформулировать задачу или разбить её.", steps_log
 
             messages.append(msg)
             for tc in tool_calls[:4]:
@@ -678,12 +802,19 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
         "что сделал, какие результаты получил, какие источники недоступны и почему. "
         "Без вызовов инструментов."
     )
+    # чистый дайджест: system + задача + результаты инструментов (без tool-структуры — не упадёт 422)
+    facts = [m["content"][:500] for m in messages if m.get("role") == "tool"][-12:]
+    digest_msgs = [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": (
+            f"Задача: {prompt}\n\nРезультаты выполненных шагов:\n"
+            + "\n---\n".join(facts)
+            + "\n\n" + forced_msg
+        )},
+    ]
     for attempt in range(2):
         try:
-            payload = {
-                "model": model,
-                "messages": messages[-24:] + [{"role": "user", "content": forced_msg}],
-            }
+            payload = {"model": model, "messages": digest_msgs}
             async with httpx.AsyncClient(timeout=120) as client2:
                 r = await client2.post(
                     url, json=payload,

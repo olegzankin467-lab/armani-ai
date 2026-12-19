@@ -497,6 +497,63 @@ async def cmd_new(message: Message, state: FSMContext):
     )
 
 
+# ------------------------------------------------------- файлы агента
+
+def _workspace_files(user_id: int) -> list:
+    from pathlib import Path as _P
+
+    root = _P("/data/workspace") if _P("/data").is_dir() else _P("workspace")
+    base = root / str(user_id)
+    if not base.exists():
+        return []
+    return sorted([f for f in base.rglob("*") if f.is_file()])[:15]
+
+
+@router.message(Command("files"))
+async def cmd_files(message: Message):
+    from pathlib import Path as _P
+
+    root = _P("/data/workspace") if _P("/data").is_dir() else _P("workspace")
+    base = root / str(message.from_user.id)
+    files = _workspace_files(message.from_user.id)
+    if not files:
+        await message.answer(
+            "📁 Папка агента пуста.\n"
+            "Когда агент создаёт файлы (сайты, код, картинки) — они появляются здесь, "
+            "и их можно забрать кнопками."
+        )
+        return
+    total_kb = sum(f.stat().st_size for f in files) // 1024
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"📄 {str(f.relative_to(base))} ({f.stat().st_size // 1024} КБ)",
+            callback_data=f"fl:{str(f.relative_to(base))}",
+        )]
+        for f in files
+    ] + [[InlineKeyboardButton(text="↩️ В меню", callback_data="menu")]])
+    await message.answer(
+        f"📁 <b>Файлы агента</b> ({len(files)} шт., {total_kb} КБ)\n"
+        "Нажми на файл — пришлю его сюда:",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(F.data.startswith("fl:"))
+async def cb_file(cb: CallbackQuery, bot: Bot):
+    from pathlib import Path as _P
+
+    from aiogram.types import FSInputFile
+
+    rel = cb.data[3:]
+    root = _P("/data/workspace") if _P("/data").is_dir() else _P("workspace")
+    f = (root / str(cb.from_user.id) / rel).resolve()
+    if not str(f).startswith(str((root / str(cb.from_user.id)).resolve())) or not f.is_file():
+        await cb.answer("Файл не найден", show_alert=True)
+        return
+    await cb.answer()
+    await cb.message.answer_document(FSInputFile(f), caption=f"📄 {rel}")
+
+
 @router.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext):
     await state.clear()
@@ -939,7 +996,7 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
         if mode == "agent":
             result, steps = await run_with_eta(
                 status,
-                agent_mod.run_agent(prompt, db.get_history(message.from_user.id), tier, message.from_user.id),
+                agent_mod.run_agent(prompt, db.get_history(message.from_user.id, limit=16), tier, message.from_user.id),
                 total=eta_seconds("agent", tier),
                 label=label,
             )
