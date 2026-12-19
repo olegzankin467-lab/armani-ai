@@ -234,7 +234,13 @@ async def site_file(request: web.Request) -> web.StreamResponse:
     root, _uid = _site_root(request.match_info["token"])
     if root is None:
         return _site_404("Ссылка недействительна.")
-    target = (root / request.match_info["path"]).resolve()
+    rel = request.match_info["path"].rstrip("/")
+    if not rel:  # "/site/xxx/" — это главная страница
+        index = root / "index.html"
+        if index.is_file():
+            return web.FileResponse(index, headers={"Cache-Control": "no-store"})
+        return _site_404("У агента пока нет index.html.<br>Попроси: «опубликуй сайт».")
+    target = (root / rel).resolve()
     if not str(target).startswith(str(root)) or not target.is_file():
         return _site_404("Файл не найден.")
     return web.FileResponse(target, headers={"Cache-Control": "no-store"})

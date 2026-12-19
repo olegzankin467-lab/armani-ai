@@ -499,6 +499,27 @@ async def cmd_new(message: Message, state: FSMContext):
 
 # ------------------------------------------------------- файлы агента
 
+def _build_zip_bytes(user_id: int) -> tuple[bytes | None, int, int]:
+    """ZIP всего workspace юзера. (байты|None, кол-во файлов, всего Б)."""
+    import io as _io
+    import zipfile as _zf
+    from pathlib import Path as _P
+
+    root = _P("/data/workspace") if _P("/data").is_dir() else _P("workspace")
+    base = root / str(user_id)
+    if not base.is_dir():
+        return None, 0, 0
+    files = [f for f in base.rglob("*") if f.is_file()]
+    total = sum(f.stat().st_size for f in files)
+    if not files or total > 45_000_000:
+        return None, len(files), total
+    buf = _io.BytesIO()
+    with _zf.ZipFile(buf, "w", _zf.ZIP_DEFLATED) as z:
+        for f in files:
+            z.write(f, str(f.relative_to(base)))
+    return buf.getvalue(), len(files), total
+
+
 def _workspace_files(user_id: int) -> list:
     from pathlib import Path as _P
 
@@ -524,12 +545,14 @@ async def cmd_files(message: Message):
         )
         return
     total_kb = sum(f.stat().st_size for f in files) // 1024
-    rows = []
+    rows = [
+        [InlineKeyboardButton(text="📦 Скачать всё (архив)", callback_data="zipall")],
+    ]
     if (base / "index.html").is_file() and config.PUBLIC_URL:
         tok = db_helpers.ensure_site_token(message.from_user.id)
         rows.append([InlineKeyboardButton(
             text="🌐 Открыть сайт (превью)",
-            url=f"{config.PUBLIC_URL}/site/{tok}/",
+            url=f"{config.PUBLIC_URL}/site/{tok}",
         )])
     rows += [
         [InlineKeyboardButton(
@@ -543,6 +566,21 @@ async def cmd_files(message: Message):
         f"📁 <b>Файлы агента</b> ({len(files)} шт., {total_kb} КБ)\n"
         "Нажми на файл — пришлю его сюда:",
         reply_markup=kb,
+    )
+
+
+@router.callback_query(F.data == "zipall")
+async def cb_zipall(cb: CallbackQuery):
+    data, n, total = await asyncio.to_thread(_build_zip_bytes, cb.from_user.id)
+    if data is None:
+        await cb.answer("Папка пуста" if n == 0 else "Слишком большой архив", show_alert=True)
+        return
+    from aiogram.types import BufferedInputFile
+
+    await cb.answer()
+    await cb.message.answer_document(
+        BufferedInputFile(data, filename="armani-site.zip"),
+        caption=f"📦 Все файлы проекта ({n} шт., {total // 1024} КБ)",
     )
 
 
@@ -1021,11 +1059,12 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
             # сайт в workspace → живое превью по ссылке
             if (agent_mod.WORKSPACE / str(message.from_user.id) / "index.html").is_file():
                 tok = db_helpers.ensure_site_token(message.from_user.id)
-                site_url = f"{config.PUBLIC_URL}/site/{tok}/"
+                site_url = f"{config.PUBLIC_URL}/site/{tok}"
                 await message.answer(
-                    "🌐 <b>Сайт опубликован</b> — открой и поделись ссылкой:",
+                    "📦 <b>Проект готов</b> — забирай как удобно:",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                         InlineKeyboardButton(text="🖥 Открыть сайт", url=site_url),
+                        InlineKeyboardButton(text="📦 Скачать архив", callback_data="zipall"),
                     ]]),
                 )
             await _follow_up(message)
