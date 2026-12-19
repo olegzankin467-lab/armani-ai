@@ -67,6 +67,14 @@ class ServiceEmail(StatesGroup):
     input = State()
 
 
+class ServiceFile(StatesGroup):
+    input = State()
+
+
+class ServiceFolder(StatesGroup):
+    input = State()
+
+
 def _is_admin(user_id: int) -> bool:
     return user_id in config.ADMIN_IDS
 
@@ -1152,6 +1160,7 @@ SERVICE_INFO = {
     "github": {
         "title": "🐙 GitHub",
         "key": "github_pat",
+        "keys": ("github_pat",),
         "desc": (
             "<b>Как получить токен (2 минуты):</b>\n"
             "1. Открой ссылку — страница «Generate new token» откроется уже с нужным "
@@ -1165,6 +1174,7 @@ SERVICE_INFO = {
     "gmail": {
         "title": "📧 Gmail",
         "key": "gmail_app_password",
+        "keys": ("gmail_app_password", "gmail_email"),
         "desc": (
             "<b>Как привязать Gmail (3 шага):</b>\n\n"
             "1️⃣ Включи двухэтапную аутентификацию, если ещё выключена:\n"
@@ -1181,8 +1191,22 @@ SERVICE_INFO = {
     },
     "gdrive": {
         "title": "📁 Google Drive",
-        "key": None,
-        "desc": "Скоро. Сейчас агент работает с Gmail (письма) и GitHub (файлы/репо).",
+        "key": "gdrive_sa_json",
+        "keys": ("gdrive_sa_json", "gdrive_folder"),
+        "desc": (
+            "<b>Как привязать Google Drive (~5 минут, один раз):</b>\n\n"
+            "1️⃣ Создай проект в Google Cloud (бесплатно):\n"
+            "https://console.cloud.google.com/projectcreate\n"
+            "Назови как угодно, например <code>armani-bot</code>.\n\n"
+            "2️⃣ Включи Drive API (кнопка «Включить»):\n"
+            "https://console.cloud.google.com/apis/library/drive.googleapis.com\n\n"
+            "3️⃣ Создай сервисный аккаунт и ключ:\n"
+            "https://console.cloud.google.com/iam-admin/serviceaccounts\n"
+            "→ <b>+ Создать сервисный аккаунт</b> → имя <code>armani</code> → Готово\n"
+            "→ открой его → вкладка <b>Ключи</b> → <b>Добавить ключ</b> → <b>JSON</b> → "
+            "скачается файл <code>.json</code>\n\n"
+            "📎 <b>Пришли мне этот JSON-файл документом</b> (скрепка → Файл) — дальше я всё скажу сам."
+        ),
     },
 }
 
@@ -1193,12 +1217,10 @@ def _services_kb(user_id: int) -> InlineKeyboardMarkup:
     s = db_helpers.list_user_settings(user_id)
     rows = []
     for svc, info in SERVICE_INFO.items():
-        if info["key"] is None:
-            rows.append([InlineKeyboardButton(text=f"{info['title']} — скоро", callback_data="svc:noop")])
-            continue
-        mark = "✓ " if s.get(info["key"]) else ""
+        linked = all(s.get(k) for k in info.get("keys", (info["key"],) if info["key"] else ()))
+        mark = "✓ " if linked else ""
         rows.append([InlineKeyboardButton(
-            text=f"{mark}{info['title']} — {'привязан' if s.get(info['key']) else 'привязать'}",
+            text=f"{mark}{info['title']} — {'привязан' if linked else 'привязать'}",
             callback_data=f"svc:{svc}",
         )])
     rows.append([InlineKeyboardButton(text="↩️ В меню", callback_data="menu")])
@@ -1209,7 +1231,7 @@ def _services_kb(user_id: int) -> InlineKeyboardMarkup:
 async def cmd_services(message: Message, state: FSMContext):
     await state.clear()
     s = db_helpers.list_user_settings(message.from_user.id)
-    linked = [k for k in ("github_pat", "gmail_app_password") if s.get(k)]
+    linked = [svc for svc, i in SERVICE_INFO.items() if all(s.get(k) for k in i.get("keys", ()))]
     text = (
         "🔗 <b>Привязанные сервисы</b>\n\n"
         "Привязанные аккаунты агент использует сам при задачах.\n"
@@ -1234,6 +1256,8 @@ async def cb_svc(cb: CallbackQuery, state: FSMContext):
         return
     if svc == "gmail":
         await state.set_state(ServiceEmail.input)
+    elif svc == "gdrive":
+        await state.set_state(ServiceFile.input)
     else:
         await state.set_state(ServiceToken.input)
     await state.update_data(service=svc)
@@ -1263,6 +1287,116 @@ def _imap_check(email: str, pwd: str) -> str | None:
         return f"Gmail отклонил вход ({msg[:90]})."
     except Exception as e:
         return f"Не удалось связаться с Gmail ({type(e).__name__}). Попробуй ещё раз."
+
+
+def _gdrive_verify(sa_json: str, folder_id: str) -> str | None:
+    """Проверка ключа + доступа к папке. None — успех, иначе текст ошибки."""
+    import json as _json
+    from google.oauth2 import service_account
+    from google.auth.transport.requests import Request
+
+    try:
+        info = _json.loads(sa_json)
+    except Exception:
+        return "Это не JSON-ключ Google. Скачай файл с вкладки «Ключи» сервисного аккаунта."
+    if "client_email" not in info or "private_key" not in info:
+        return "В файле нет client_email/private_key — это не ключ сервисного аккаунта. Скачай JSON с вкладки «Ключи»."
+    try:
+        creds = service_account.Credentials.from_service_account_info(
+            info, scopes=["https://www.googleapis.com/auth/drive"]
+        )
+        creds.refresh(Request())
+    except Exception as e:
+        return f"Ключ не активировался ({type(e).__name__}). Проверь, что Drive API включён."
+    r = httpx.get(
+        f"https://www.googleapis.com/drive/v3/files/{folder_id}",
+        params={"fields": "id,name", "supportsAllDrives": "true"},
+        headers={"Authorization": f"Bearer {creds.token}"},
+        timeout=30,
+    )
+    if r.status_code != 200:
+        return ("Не вижу папку: поделись ею с сервисным аккаунтом (Редактор) и пришли ссылку ещё раз. "
+                f"Проверь адрес: {info['client_email']}")
+    return None
+
+
+def _extract_folder_id(text: str) -> str:
+    import re as _re
+
+    m = _re.search(r"/folders/([\w-]{20,})", text)
+    return m.group(1) if m else text.strip()
+
+
+@router.message(ServiceFolder.input)
+async def on_service_folder(message: Message, state: FSMContext):
+    raw = (message.text or "").strip()
+    fid = _extract_folder_id(raw)
+    data = await state.get_data()
+    sa_json = data.get("gdrive_sa", "")
+    sa_email = data.get("gdrive_sa_email", "")
+    if not sa_json:
+        await state.clear()
+        await message.answer("Контекст потерялся — начни заново: /services → Google Drive.")
+        return
+    thinking = await message.answer("⏳ Проверяю доступ к папке…")
+    err = await asyncio.to_thread(_gdrive_verify, sa_json, fid)
+    try:
+        await thinking.edit_text(f"{'✓ Папка найдена.' if not err else '✕ ' + err}")
+    except TelegramBadRequest:
+        pass
+    if err:
+        return
+    db_helpers.set_user_setting(message.from_user.id, "gdrive_sa_json", sa_json)
+    db_helpers.set_user_setting(message.from_user.id, "gdrive_folder", fid)
+    await state.clear()
+    await message.answer(
+        f"✓ 📁 Google Drive привязан (папка <b>{fid[:20]}…</b>).\n"
+        "Агент теперь умеет: класть файлы в папку (со ссылками), показывать содержимое, читать файлы.",
+        reply_markup=main_menu(),
+    )
+
+
+@router.message(ServiceFile.input)
+async def on_service_file(message: Message, state: FSMContext, bot: Bot):
+    import io as _io
+    import json as _json
+
+    payload = None
+    if message.document:
+        if (message.document.file_size or 0) > 131072:
+            await message.answer("Файл слишком большой — нужен именно ключ JSON (пару КБ).")
+            return
+        f = await bot.get_file(message.document.file_id)
+        buf = _io.BytesIO()
+        await bot.download_file(f.file_path, buf)
+        payload = buf.getvalue().decode("utf-8", errors="replace")
+    elif message.text and message.text.strip().startswith("{"):
+        payload = message.text.strip()
+    else:
+        await message.answer("Пришли JSON-ключ документом (скрепка → Файл) или вставь его текст. /cancel — отмена.")
+        return
+    try:
+        info = _json.loads(payload)
+    except Exception:
+        await message.answer("Это не JSON-ключ. Скачай файл с вкладки «Ключи → Добавить ключ → JSON» и пришли документом.")
+        return
+    if "client_email" not in info or "private_key" not in info:
+        await message.answer("В файле нет client_email/private_key — это не ключ сервисного аккаунта.")
+        return
+    await state.update_data(gdrive_sa=payload, gdrive_sa_email=info["client_email"], service="gdrive")
+    await state.set_state(ServiceFolder.input)
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+    await message.answer(
+        f"✓ Ключ принят, аккаунт: <code>{info['client_email']}</code>\n\n"
+        "<b>Последний шаг — папка:</b>\n"
+        "1. Открой Google Drive → создай папку (например <code>ARMANI</code>)\n"
+        "2. Правой кнопкой по папке → <b>Настроить доступ</b>\n"
+        f"3. Добавь <code>{info['client_email']}</code> как <b>Редактор</b>\n"
+        "4. Пришли мне ссылку на папку (или просто скопируй её ID из адресной строки)"
+    )
 
 
 @router.message(ServiceEmail.input)

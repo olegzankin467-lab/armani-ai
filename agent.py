@@ -390,6 +390,118 @@ async def _t_price_compare(product: str, args: dict) -> str:
     return "\n\n".join(out[:20])
 
 
+_gdrive_creds_cache = None  # (expiry_ts, credentials, folder_id)
+
+
+def _gdrive_creds():
+    """Креды Drive из привязки. Возвращает (credentials, folder_id) или (None, текст_ошибки)."""
+    global _gdrive_creds_cache
+    import time as _t
+    from db_helpers import get_user_setting
+
+    folder = get_user_setting(_agent_user, "gdrive_folder")
+    sa_raw = get_user_setting(_agent_user, "gdrive_sa_json")
+    if not sa_raw or not folder:
+        return None, "Google Drive не привязан: /services -> Google Drive (сервисный аккаунт + папка)."
+    import json as _json
+    cache = _gdrive_creds_cache
+    if cache and cache[2] == folder and cache[0] > _t.time() + 60 and _t.time() < cache[0]:
+        return cache[1], folder
+    try:
+        from google.oauth2 import service_account
+        from google.auth.transport.requests import Request
+
+        info = _json.loads(sa_raw)
+        creds = service_account.Credentials.from_service_account_info(
+            info, scopes=["https://www.googleapis.com/auth/drive"]
+        )
+        creds.refresh(Request())
+        _gdrive_creds_cache = (getattr(creds, "expiry", None).timestamp() if getattr(creds, "expiry", None) else _t.time() + 3000, creds, folder)
+        return creds, folder
+    except Exception as e:
+        return None, f"Ключ Drive не работает ({type(e).__name__}: {str(e)[:120]}). Перепривяжи: /services."
+
+
+def _t_gdrive(args: dict) -> str:
+    """Google Drive: список файлов, загрузка текстовых файлов, чтение."""
+    import json as _json
+
+    creds, folder = _gdrive_creds()
+    if creds is None:
+        return folder  # текст ошибки
+    token = creds.token
+    H = {"Authorization": f"Bearer {token}"}
+    action = args.get("action", "list")
+
+    try:
+        if action == "list":
+            r = httpx.get(
+                "https://www.googleapis.com/drive/v3/files",
+                params={
+                    "q": f"'{folder}' in parents and trashed=false",
+                    "fields": "files(id,name,size,modifiedTime,mimeType)",
+                    "pageSize": 20,
+                    "supportsAllDrives": "true",
+                },
+                headers=H, timeout=30,
+            )
+            if r.status_code != 200:
+                return f"Drive list: HTTP {r.status_code} ({r.text[:120]})"
+            items = r.json().get("files", [])
+            if not items:
+                return "Папка пуста."
+            return "\n".join(
+                f"• {i['name']} ({i.get('mimeType','').split('.')[-1][:20]}, {i.get('size','?')} Б) id={i['id']}"
+                for i in items
+            )
+
+        if action == "upload":
+            name = (args.get("name") or "file.txt").strip()[:100]
+            content = str(args.get("content", ""))
+            meta = {"name": name, "parents": [folder]}
+            r = httpx.post(
+                "https://www.googleapis.com/upload/drive/v3/files",
+                params={"uploadType": "multipart", "fields": "id,name,webViewLink", "supportsAllDrives": "true"},
+                headers=H,
+                files={
+                    "metadata": (None, _json.dumps(meta), "application/json"),
+                    "file": (name, content.encode("utf-8"), "text/plain"),
+                },
+                timeout=60,
+            )
+            if r.status_code not in (200, 201):
+                return f"Drive upload: HTTP {r.status_code} ({r.text[:150]})"
+            j = r.json()
+            return f"Загружено: {j.get('name')} → {j.get('webViewLink', 'https://drive.google.com/file/d/' + j.get('id','') + '/view')}"
+
+        if action == "read":
+            fid = (args.get("file_id") or "").strip()
+            if not fid:
+                # попытка найти по имени
+                r = httpx.get(
+                    "https://www.googleapis.com/drive/v3/files",
+                    params={"q": f"'{folder}' in parents and name='{args.get('name','')[:60]}' and trashed=false",
+                            "fields": "files(id,name)", "pageSize": 1, "supportsAllDrives": "true"},
+                    headers=H, timeout=30,
+                )
+                items = r.json().get("files", [])
+                if not items:
+                    return "Файл не найден. Используй action=list чтобы увидеть id."
+                fid = items[0]["id"]
+            r = httpx.get(
+                f"https://www.googleapis.com/drive/v3/files/{fid}",
+                params={"alt": "media", "supportsAllDrives": "true"},
+                headers=H, timeout=30, follow_redirects=True,
+            )
+            if r.status_code != 200:
+                return f"Drive read: HTTP {r.status_code} ({r.text[:120]})"
+            txt = r.text[:8000]
+            return f"Содержимое (первые {len(txt)} символов):\n{txt}"
+    except Exception as e:
+        return f"Ошибка Drive: {type(e).__name__}: {str(e)[:150]}"
+    return "Действия: list, upload (name=, content=), read (name= или file_id=)"
+
+
 TOOLS_SPEC = [
     {"type": "function", "function": {
         "name": "run_python", "description": "Запустить Python-код и получить вывод. Для вычислений, генерации файлов, проверки логики.",
@@ -417,6 +529,12 @@ TOOLS_SPEC = [
         "name": "calculate", "description": "Точный калькулятор выражений.",
         "parameters": {"type": "object", "properties": {"expr": {"type": "string"}}, "required": ["expr"]}}},
     {"type": "function", "function": {
+        "name": "gdrive", "description": "Google Drive пользователя (если привязан): list — файлы в папке, upload (name=, content=) — сохранить текстовый файл и получить ссылку, read (name= или file_id=) — прочитать текст файла.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string"}, "name": {"type": "string"},
+            "content": {"type": "string"}, "file_id": {"type": "string"}},
+            "required": ["action"]}}},
+    {"type": "function", "function": {
         "name": "price_compare", "description": "Сверка цен на товар по маркетплейсам (Wildberries, Ozon, Яндекс Маркет): возвращает прямые ссылки на товары и фрагменты цен. Вызывай для задач типа «сверь цены на ВБ, Озон и Маркете».",
         "parameters": {"type": "object", "properties": {"product": {"type": "string"}}, "required": ["product"]}}},
     {"type": "function", "function": {
@@ -437,13 +555,14 @@ _EXECUTORS = {
     "github": lambda args: _t_github(args.get("action", "me"), args),
     "calculate": lambda args: _t_calc(args.get("expr", ""), args),
     "gmail": lambda args: _t_gmail(args.get("action", "read"), args),
+    "gdrive": lambda args: _t_gdrive(args),
     "price_compare": lambda args: _t_price_compare(args.get("product", ""), args),
 }
 
 SYSTEM = (
     "Ты — ARMANI Agent, автономный исполнитель в Telegram. Твоя цель — доводить "
     "задачи до конца: писать код, проверять его запуском, искать информацию, "
-    "вести заметки, работать с GitHub и Gmail (если привязаны). Инструменты можно вызывать несколько "
+    "вести заметки, работать с GitHub, Gmail и Google Drive (если привязаны). Инструменты можно вызывать несколько "
     "раз подряд, прежде чем отвечать. Планируй: разбей задачу на шаги, выполни, "
     "проверь результат, при ошибке исправь и повтори. Если инструмент вернул "
     "недоступность или пустоту — НЕ повторяй его с теми же аргументами, попробуй "
@@ -540,11 +659,10 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
                 try:
                     if executor is None:
                         result = "Неизвестный инструмент"
+                    elif asyncio.iscoroutinefunction(executor):
+                        result = await executor(args)
                     else:
-                        res = executor(args)
-                        if asyncio.iscoroutine(res):
-                            res = await res
-                        result = await asyncio.to_thread(lambda: res) if False else res
+                        result = await asyncio.to_thread(executor, args)
                 except Exception as e:
                     result = f"Ошибка инструмента: {type(e).__name__}: {str(e)[:200]}"
                 steps_log.append(f"{fn}({', '.join(f'{k}={str(v)[:40]}' for k, v in list(args.items())[:2])}) → {result[:80]}… ({time.monotonic()-t0:.1f}с)" if result else fn)
