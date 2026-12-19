@@ -1274,7 +1274,9 @@ def _services_kb(user_id: int) -> InlineKeyboardMarkup:
     s = db_helpers.list_user_settings(user_id)
     rows = []
     for svc, info in SERVICE_INFO.items():
-        linked = all(s.get(k) for k in info.get("keys", (info["key"],) if info["key"] else ()))
+        linked = bool(s.get("gdrive_oauth_refresh")) if svc == "gdrive" else all(
+            s.get(k) for k in info.get("keys", (info["key"],) if info["key"] else ())
+        )
         mark = "✓ " if linked else ""
         rows.append([InlineKeyboardButton(
             text=f"{mark}{info['title']} — {'привязан' if linked else 'привязать'}",
@@ -1288,7 +1290,11 @@ def _services_kb(user_id: int) -> InlineKeyboardMarkup:
 async def cmd_services(message: Message, state: FSMContext):
     await state.clear()
     s = db_helpers.list_user_settings(message.from_user.id)
-    linked = [svc for svc, i in SERVICE_INFO.items() if all(s.get(k) for k in i.get("keys", ()))]
+    linked = [
+        svc for svc, i in SERVICE_INFO.items()
+        if bool(s.get("gdrive_oauth_refresh")) and svc == "gdrive"
+        or svc != "gdrive" and all(s.get(k) for k in i.get("keys", ()))
+    ]
     text = (
         "🔗 <b>Привязанные сервисы</b>\n\n"
         "Привязанные аккаунты агент использует сам при задачах.\n"
@@ -1314,7 +1320,27 @@ async def cb_svc(cb: CallbackQuery, state: FSMContext):
     if svc == "gmail":
         await state.set_state(ServiceEmail.input)
     elif svc == "gdrive":
+        if config.GOOGLE_READY:
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(
+                    text="🔗 Войти через Google",
+                    url=f"{config.PUBLIC_URL}/oauth/google/start?uid={cb.from_user.id}",
+                )],
+                [InlineKeyboardButton(text="🛠 Другой способ (сервисный аккаунт)", callback_data="svc:gdrive_sa")],
+                [InlineKeyboardButton(text="↩️ В меню", callback_data="menu")],
+            ])
+            await cb.message.answer(
+                "📁 <b>Google Drive — привязка в один клик:</b>\n"
+                "Жми «Войти через Google» → выбери аккаунт → «Разрешить». Всё.\n\n"
+                "На Диске появится папка <b>ARMANI</b> — туда агент будет класть файлы.",
+                reply_markup=kb,
+            )
+            await cb.answer()
+            return
         await state.set_state(ServiceFile.input)
+    elif svc == "gdrive_sa":
+        await state.set_state(ServiceFile.input)
+        svc = "gdrive"
     else:
         await state.set_state(ServiceToken.input)
     await state.update_data(service=svc)

@@ -5,10 +5,15 @@
 
 import html
 import re
+import secrets
+import time
 
+import httpx
 from aiohttp import web
 
+import config
 import db
+import db_helpers
 
 CODE_RE = re.compile(r"```(\w+)?\n(.*?)```", re.DOTALL)
 
@@ -88,6 +93,105 @@ function fallback(text,ok){
 </script></body></html>"""
 
 
+# ------------------------------------------------- Google OAuth (Drive)
+
+_oauth_states: dict[str, tuple[int, float]] = {}
+
+
+def _oauth_page(title: str, body: str, ok: bool = True) -> web.Response:
+    color = "#31c48d" if ok else "#f97066"
+    return web.Response(
+        text=(
+            "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            f"<title>{html.escape(title)}</title><style>"
+            "body{background:#0d0d0f;color:#e9e9ee;font:16px/1.5 -apple-system,'Segoe UI',Roboto,sans-serif;"
+            "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}"
+            ".c{max-width:420px;padding:32px;border:1px solid #26262c;border-radius:16px;text-align:center}"
+            f"h1{{color:{color};font-size:20px}}p{{color:#9d9da6}}"
+            "</style></head><body><div class=\"c\"><h1>"
+            + html.escape(title) + "</h1><p>" + body + "</p></div></body></html>"
+        ),
+        content_type="text/html", headers={"Cache-Control": "no-store"},
+    )
+
+
+async def oauth_start(request: web.Request) -> web.StreamResponse:
+    if not config.GOOGLE_READY:
+        return _oauth_page("Не настроено", "OAuth Google ещё не подключён к боту.", ok=False)
+    try:
+        uid = int(request.query["uid"])
+    except Exception:
+        return _oauth_page("Ошибка", "Неверная ссылка.", ok=False)
+    state = secrets.token_urlsafe(16)
+    _oauth_states[state] = (uid, time.time())
+    while len(_oauth_states) > 500:  # мусор не копим
+        _oauth_states.pop(next(iter(_oauth_states)))
+    from urllib.parse import urlencode
+
+    q = urlencode({
+        "client_id": config.GOOGLE_CLIENT_ID,
+        "redirect_uri": config.GOOGLE_REDIRECT_URI,
+        "response_type": "code",
+        "scope": "https://www.googleapis.com/auth/drive",
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+    })
+    raise web.HTTPFound(f"https://accounts.google.com/o/oauth2/v2/auth?{q}")
+
+
+async def oauth_callback(request: web.Request) -> web.Response:
+    if request.query.get("error"):
+        return _oauth_page("Отменено", "Ты отклонил доступ. Привязка не выполнена.", ok=False)
+    code = request.query.get("code", "")
+    state = request.query.get("state", "")
+    uid_ts = _oauth_states.pop(state, None)
+    if not code or not uid_ts or time.time() - uid_ts[1] > 600:
+        return _oauth_page("Ссылка устарела", "Открой привязку заново через /services в боте.", ok=False)
+    uid = uid_ts[0]
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.post("https://oauth2.googleapis.com/token", data={
+                "code": code,
+                "client_id": config.GOOGLE_CLIENT_ID,
+                "client_secret": config.GOOGLE_CLIENT_SECRET,
+                "redirect_uri": config.GOOGLE_REDIRECT_URI,
+                "grant_type": "authorization_code",
+            })
+        j = r.json()
+        refresh = j.get("refresh_token", "")
+        if not refresh:
+            return _oauth_page("Не удалось", "Google не вернул ключ сессии. Повтори привязку — в этот раз подтвердй доступ заново.", ok=False)
+        db_helpers.set_user_setting(uid, "gdrive_oauth_refresh", refresh)
+        # папка ARMANI на Диске юзера (если ещё нет)
+        try:
+            async with httpx.AsyncClient(timeout=30) as c:
+                lst = await c.get(
+                    "https://www.googleapis.com/drive/v3/files",
+                    params={"q": "name='ARMANI' and mimeType='application/vnd.google-apps.folder' and trashed=false",
+                            "fields": "files(id)", "pageSize": 1},
+                    headers={"Authorization": f"Bearer {j['access_token']}"},
+                )
+                items = lst.json().get("files", [])
+                if items:
+                    folder_id = items[0]["id"]
+                else:
+                    mk = await c.post(
+                        "https://www.googleapis.com/drive/v3/files",
+                        json={"name": "ARMANI", "mimeType": "application/vnd.google-apps.folder"},
+                        headers={"Authorization": f"Bearer {j['access_token']}"},
+                    )
+                    folder_id = mk.json().get("id", "")
+            if folder_id:
+                db_helpers.set_user_setting(uid, "gdrive_folder", folder_id)
+        except Exception:
+            pass
+        return _oauth_page("✓ Google Drive привязан", "Возвращайся в бот — агент уже умеет работать с твоим Диском. Эту вкладку можно закрыть.")
+    except Exception as e:
+        return _oauth_page("Ошибка", f"{type(e).__name__}. Попробуй ещё раз через /services.", ok=False)
+
+
 async def app_page(request: web.Request) -> web.Response:
     rid = request.match_info["rid"]
     row = db.get_long_answer(rid)
@@ -155,6 +259,8 @@ async def healthz(request: web.Request) -> web.Response:
 
 def build_app() -> web.Application:
     app = web.Application()
+    app.router.add_get("/oauth/google/start", oauth_start)
+    app.router.add_get("/oauth/google/callback", oauth_callback)
     app.router.add_get("/app/{rid}", app_page)
     app.router.add_get("/chat/{token}", chat_page)
     app.router.add_get("/healthz", healthz)

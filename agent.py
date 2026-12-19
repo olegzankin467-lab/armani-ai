@@ -402,7 +402,7 @@ def _gdrive_creds():
     folder = get_user_setting(_agent_user, "gdrive_folder")
     sa_raw = get_user_setting(_agent_user, "gdrive_sa_json")
     if not sa_raw or not folder:
-        return None, "Google Drive не привязан: /services -> Google Drive (сервисный аккаунт + папка)."
+        return None, "Google Drive не привязан: /services -> Google Drive -> «Войти через Google» (один клик)."
     import json as _json
     cache = _gdrive_creds_cache
     if cache and cache[2] == folder and cache[0] > _t.time() + 60 and _t.time() < cache[0]:
@@ -422,14 +422,51 @@ def _gdrive_creds():
         return None, f"Ключ Drive не работает ({type(e).__name__}: {str(e)[:120]}). Перепривяжи: /services."
 
 
+_oauth_tok_cache: dict[int, tuple[float, str]] = {}
+
+
+def _drive_bearer() -> tuple[str | None, str | None]:
+    """Bearer-токен Drive: OAuth-рефреш (приоритет) или сервисный аккаунт."""
+    from db_helpers import get_user_setting
+
+    rt = get_user_setting(_agent_user, "gdrive_oauth_refresh")
+    if rt:
+        cache = _oauth_tok_cache.get(_agent_user)
+        if cache and cache[0] > time.time() + 60:
+            return cache[1], None
+        r = httpx.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": config.GOOGLE_CLIENT_ID,
+                "client_secret": config.GOOGLE_CLIENT_SECRET,
+                "refresh_token": rt,
+                "grant_type": "refresh_token",
+            },
+            timeout=30,
+        )
+        if r.status_code == 200:
+            j = r.json()
+            tok = j.get("access_token", "")
+            if tok:
+                _oauth_tok_cache[_agent_user] = (time.time() + int(j.get("expires_in", 3600)), tok)
+                return tok, None
+        return None, "OAuth Google не обновился (HTTP " + str(r.status_code) + "). Перепривяжи: /services."
+    creds, err = _gdrive_creds()
+    if creds is None:
+        return None, err
+    return creds.token, None
+
+
 def _t_gdrive(args: dict) -> str:
     """Google Drive: список файлов, загрузка текстовых файлов, чтение."""
     import json as _json
 
-    creds, folder = _gdrive_creds()
-    if creds is None:
-        return folder  # текст ошибки
-    token = creds.token
+    token, err = _drive_bearer()
+    if token is None:
+        return err  # текст ошибки
+    from db_helpers import get_user_setting
+
+    folder = get_user_setting(_agent_user, "gdrive_folder") or ""
     H = {"Authorization": f"Bearer {token}"}
     action = args.get("action", "list")
 
@@ -438,7 +475,7 @@ def _t_gdrive(args: dict) -> str:
             r = httpx.get(
                 "https://www.googleapis.com/drive/v3/files",
                 params={
-                    "q": f"'{folder}' in parents and trashed=false",
+                    "q": (f"'{folder}' in parents" if folder else "'root' in parents") + " and trashed=false",
                     "fields": "files(id,name,size,modifiedTime,mimeType)",
                     "pageSize": 20,
                     "supportsAllDrives": "true",
@@ -458,7 +495,7 @@ def _t_gdrive(args: dict) -> str:
         if action == "upload":
             name = (args.get("name") or "file.txt").strip()[:100]
             content = str(args.get("content", ""))
-            meta = {"name": name, "parents": [folder]}
+            meta = {"name": name, **({"parents": [folder]} if folder else {})}
             r = httpx.post(
                 "https://www.googleapis.com/upload/drive/v3/files",
                 params={"uploadType": "multipart", "fields": "id,name,webViewLink", "supportsAllDrives": "true"},
@@ -478,10 +515,12 @@ def _t_gdrive(args: dict) -> str:
             fid = (args.get("file_id") or "").strip()
             if not fid:
                 # попытка найти по имени
+                _q = f"name='{args.get('name','')[:60]}' and trashed=false"
+                if folder:
+                    _q += f" and '{folder}' in parents"
                 r = httpx.get(
                     "https://www.googleapis.com/drive/v3/files",
-                    params={"q": f"'{folder}' in parents and name='{args.get('name','')[:60]}' and trashed=false",
-                            "fields": "files(id,name)", "pageSize": 1, "supportsAllDrives": "true"},
+                    params={"q": _q, "fields": "files(id,name)", "pageSize": 1, "supportsAllDrives": "true"},
                     headers=H, timeout=30,
                 )
                 items = r.json().get("files", [])

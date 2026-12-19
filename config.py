@@ -91,6 +91,15 @@ CF_READY: bool = bool(CF_WORKER_URL)
 # Публичный URL сервиса Railway, например https://armani-ai-....up.railway.app
 PUBLIC_URL: str = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
 WEB_PORT: int = int(os.getenv("PORT", "8080") or "8080")
+
+# Google OAuth (Drive в один клик). Клиент создаёт владелец бота один раз.
+GOOGLE_CLIENT_ID: str = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_CLIENT_SECRET: str = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+GOOGLE_REDIRECT_URI: str = (
+    os.getenv("GOOGLE_REDIRECT_URI", "").strip()
+    or (PUBLIC_URL + "/oauth/google/callback" if PUBLIC_URL else "")
+)
+GOOGLE_READY: bool = bool(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI)
 WEBAPP_READY: bool = bool(PUBLIC_URL)
 
 TEXT_READY: bool = bool(API_KEY)
