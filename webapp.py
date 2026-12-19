@@ -133,7 +133,7 @@ async def oauth_start(request: web.Request) -> web.StreamResponse:
         "client_id": config.GOOGLE_CLIENT_ID,
         "redirect_uri": config.GOOGLE_REDIRECT_URI,
         "response_type": "code",
-        "scope": "https://www.googleapis.com/auth/drive",
+        "scope": "https://www.googleapis.com/auth/drive.file",
         "access_type": "offline",
         "prompt": "consent",
         "state": state,
