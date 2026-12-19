@@ -392,6 +392,33 @@ async def _t_price_compare(product: str, args: dict) -> str:
 
 _gdrive_creds_cache = None  # (expiry_ts, credentials, folder_id)
 
+_SALVAGE_RE = re.compile(r"залей|скопируй|создай файл|инструкция по установке|замени старый", re.IGNORECASE)
+
+
+def _needs_salvage(content: str, prompt: str, user_id: int) -> bool:
+    """Финал содержит большой код текстом или инструкции по установке → нужен спас-заход."""
+    if "```" not in content:
+        return False
+    code_chars = sum(len(m) for m in re.findall(r"```(?:\w+)?\n(.*?)```", content, re.DOTALL))
+    if code_chars < 600 and not _SALVAGE_RE.search(content):
+        return False
+    ws = WORKSPACE / str(user_id)
+    has_ws = ws.is_dir() and any(ws.rglob("*"))
+    low = prompt.lower()
+    projectish = any(w in low for w in (
+        "сайт", "страниц", "лендинг", "проект", "патч", "обнови", "исправ",
+        "примени", "доработ", "перерис", "html", "css",
+    ))
+    return projectish or has_ws
+
+
+_SALVAGE_MSG = (
+    "Ты выдал код текстом — так нельзя. Примени его САМ через files: "
+    "save/append частями по ~1200 символов в нужные файлы (если что-то уже применено — "
+    "только недостающее). Затем верни короткое подтверждение и список файлов. "
+    "БЕЗ кода в ответе и без инструкций пользователю."
+)
+
 
 def _gdrive_creds():
     """Креды Drive из привязки. Возвращает (credentials, folder_id) или (None, текст_ошибки)."""
@@ -760,9 +787,10 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
     base, key, model = route_for(tier)
     url = f"{base}/chat/completions"
     deadline = time.monotonic() + 300  # бюджет всего прогона
+    extra_used = 0  # спас-шаги на случай «код текстом»
 
     async with httpx.AsyncClient(timeout=240) as client:
-        for step in range(MAX_STEPS):
+        for step in range(MAX_STEPS + 4):
             if time.monotonic() > deadline and step > 2:
                 break  # время вышло → финальный свод ниже
             data = None
@@ -795,6 +823,13 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
             if not tool_calls:
                 content = (msg.get("content") or "").strip()
                 if content:
+                    if extra_used < 4 and _needs_salvage(content, prompt, user_id):
+                        extra_used += 4
+                        deadline += 90
+                        messages.append({"role": "assistant", "content": content})
+                        messages.append({"role": "user", "content": _SALVAGE_MSG})
+                        steps_log.append("🛠 код был выдан текстом — применяю через files")
+                        continue
                     return content, steps_log
                 # модель вернула пустоту — дожимаем финальным запросом
                 messages.append({"role": "user", "content": (
