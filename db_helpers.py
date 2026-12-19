@@ -38,3 +38,28 @@ def list_user_settings(user_id: int) -> dict:
             "SELECT key, value FROM admin_config WHERE key LIKE ?", (f"u{user_id}:%",)
         ).fetchall()
     return {r["key"].split(":", 1)[1]: r["value"] for r in rows}
+
+
+def ensure_site_token(user_id: int) -> str:
+    """Постоянный секретный токен публикации сайта юзера."""
+    import secrets
+
+    t = get_user_setting(user_id, "site_token")
+    if not t:
+        t = secrets.token_urlsafe(24)
+        set_user_setting(user_id, "site_token", t)
+    return t
+
+
+def find_user_by_site_token(token: str) -> int | None:
+    with db._lock:
+        row = db._get().execute(
+            "SELECT key FROM admin_config WHERE value = ? AND key LIKE '%:site_token'",
+            (token,),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        return int(row["key"].split(":")[0][1:])
+    except Exception:
+        return None

@@ -524,13 +524,21 @@ async def cmd_files(message: Message):
         )
         return
     total_kb = sum(f.stat().st_size for f in files) // 1024
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    rows = []
+    if (base / "index.html").is_file() and config.PUBLIC_URL:
+        tok = db_helpers.ensure_site_token(message.from_user.id)
+        rows.append([InlineKeyboardButton(
+            text="🌐 Открыть сайт (превью)",
+            url=f"{config.PUBLIC_URL}/site/{tok}/",
+        )])
+    rows += [
         [InlineKeyboardButton(
             text=f"📄 {str(f.relative_to(base))} ({f.stat().st_size // 1024} КБ)",
             callback_data=f"fl:{str(f.relative_to(base))}",
         )]
         for f in files
-    ] + [[InlineKeyboardButton(text="↩️ В меню", callback_data="menu")]])
+    ]
+    kb = InlineKeyboardMarkup(inline_keyboard=rows + [[InlineKeyboardButton(text="↩️ В меню", callback_data="menu")]])
     await message.answer(
         f"📁 <b>Файлы агента</b> ({len(files)} шт., {total_kb} КБ)\n"
         "Нажми на файл — пришлю его сюда:",
@@ -1010,6 +1018,16 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
                 except TelegramBadRequest:
                     pass
             await _deliver_llm(message, status, f"🤖 Агент: {prompt}", result, message.from_user.id)
+            # сайт в workspace → живое превью по ссылке
+            if (agent_mod.WORKSPACE / str(message.from_user.id) / "index.html").is_file():
+                tok = db_helpers.ensure_site_token(message.from_user.id)
+                site_url = f"{config.PUBLIC_URL}/site/{tok}/"
+                await message.answer(
+                    "🌐 <b>Сайт опубликован</b> — открой и поделись ссылкой:",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="🖥 Открыть сайт", url=site_url),
+                    ]]),
+                )
             await _follow_up(message)
             return
 

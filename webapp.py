@@ -192,6 +192,54 @@ async def oauth_callback(request: web.Request) -> web.Response:
         return _oauth_page("Ошибка", f"{type(e).__name__}. Попробуй ещё раз через /services.", ok=False)
 
 
+# ------------------------------------------------- Хостинг сайтов агента
+
+
+def _site_root(token: str):
+    """(путь к workspace юзера, user_id) по токену публикации."""
+    import agent as agent_mod
+
+    uid = db_helpers.find_user_by_site_token(token)
+    if uid is None:
+        return None, None
+    root = (agent_mod.WORKSPACE / str(uid)).resolve()
+    return (root if root.is_dir() else None), uid
+
+
+def _site_404(msg: str) -> web.Response:
+    return web.Response(
+        text=(
+            "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>ARMANI AI</title><style>body{background:#0d0d0f;color:#9d9da6;"
+            "font:16px/1.5 sans-serif;display:flex;align-items:center;justify-content:center;"
+            "min-height:100vh;margin:0}.c{text-align:center}</style></head>"
+            f'<body><div class=\"c\">{msg}</div></body></html>'
+        ),
+        status=404, content_type="text/html", headers={"Cache-Control": "no-store"},
+    )
+
+
+async def site_index(request: web.Request) -> web.StreamResponse:
+    root, _uid = _site_root(request.match_info["token"])
+    if root is None:
+        return _site_404("Ссылка недействительна или сайт ещё не создан.<br>Попроси агента: «сделай сайт».")
+    index = root / "index.html"
+    if not index.is_file():
+        return _site_404("У агента пока нет index.html.<br>Попроси: «опубликуй сайт».")
+    return web.FileResponse(index, headers={"Cache-Control": "no-store"})
+
+
+async def site_file(request: web.Request) -> web.StreamResponse:
+    root, _uid = _site_root(request.match_info["token"])
+    if root is None:
+        return _site_404("Ссылка недействительна.")
+    target = (root / request.match_info["path"]).resolve()
+    if not str(target).startswith(str(root)) or not target.is_file():
+        return _site_404("Файл не найден.")
+    return web.FileResponse(target, headers={"Cache-Control": "no-store"})
+
+
 async def app_page(request: web.Request) -> web.Response:
     rid = request.match_info["rid"]
     row = db.get_long_answer(rid)
@@ -261,6 +309,8 @@ def build_app() -> web.Application:
     app = web.Application()
     app.router.add_get("/oauth/google/start", oauth_start)
     app.router.add_get("/oauth/google/callback", oauth_callback)
+    app.router.add_get("/site/{token}", site_index)
+    app.router.add_get("/site/{token}/{path:.*}", site_file)
     app.router.add_get("/app/{rid}", app_page)
     app.router.add_get("/chat/{token}", chat_page)
     app.router.add_get("/healthz", healthz)
