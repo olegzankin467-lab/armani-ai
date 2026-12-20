@@ -1041,17 +1041,26 @@ def _fmt_steps(steps: list[str]) -> list[str]:
     for s in steps:
         tool = s.split("(", 1)[0].strip()
         low = s.lower()
-        bad = any(w in low for w in (
-            "ошибка", "не удался", "не найден", "403", "422", "424", "429",
-            "timeout", "заблок", "капч", "error", "failed", "⚠", "пусто",
-        ))
         icon = _TOOL_ICON.get(tool, "⚙️")
+        # настоящие сбои (честная «не найдено» — нормальный результат, не сбой)
+        bad = any(w in low for w in (
+            "ошибка инструмента", "не удался", "crash", "403", "422", "424",
+            "429", "timeout", "заблокиров", "капч", "error:", "failed:", "⚠️",
+        ))
         if bad:
             fails.append(tool)
             continue
-        line = re.sub(r"https?://\S+", "", s)
-        line = re.sub(r"\s{2,}", " ", line.replace("→", "→")).strip()
-        line = line.split("(")[0].strip(" →") if tool in ("web_fetch", "web_search") else line
+        m_url = re.search(r"https?://([^/\s)]+)", s)
+        domain = m_url.group(1)[:40] if m_url else ""
+        if tool in ("web_fetch", "web_search", "deep_research"):
+            line = f"{tool} → {domain}" if domain and tool == "web_fetch" else tool
+            if "не найдено" in low or "не наш" in low:
+                line += " → источников не нашёл (честный итог)"
+            elif "источников не найдено" in low:
+                line += " → источников не нашёл (честный итог)"
+        else:
+            line = re.sub(r"https?://\S+", "", s)
+            line = re.sub(r"\s{2,}", " ", line).strip()
         out.append(f"{icon} {line[:80]}")
     if fails:
         uniq = sorted(set(fails))
@@ -1069,17 +1078,17 @@ def _ws_snapshot(uid: int) -> tuple[int, float]:
     return len(files), idx.stat().st_mtime if idx.is_file() else 0.0
 
 
-def _safe_edit(status: Message, text: str, kb=None) -> None:
-    """Редактирование статуса без падений: фолбэк — простое сообщение."""
+async def _safe_edit(status: Message, text: str, kb=None) -> None:
+    """Последовательное редактирование статуса без падений и без гонок."""
     try:
         if kb:
-            asyncio.ensure_future(status.edit_text(text, reply_markup=kb))
+            await status.edit_text(text, reply_markup=kb)
         else:
-            asyncio.ensure_future(status.edit_text(text))
+            await status.edit_text(text)
     except TelegramBadRequest:
         pass
-    except Exception:
-        pass
+    except Exception as e:
+        log.warning("safe_edit fail: %s", e)
 
 
 async def _run_text_task(message: Message, status: Message, prompt: str, mode: str, memory: str, tier: str, label: str, uid: int | None = None):
@@ -1126,6 +1135,7 @@ async def _run_agent_task(message: Message, status: Message, prompt: str, tier: 
     db.add_history(uid, "assistant", result)
     if steps:
         await _safe_edit(status, "🤖 Как работал агент:\n" + "\n".join(f"▸ {s}" for s in _fmt_steps(steps[-12:])))
+        await asyncio.sleep(0.3)  # Telegram применяет правки по порядку
     try:
         await _deliver_llm(message, status, f"🤖 Агент: {prompt}", result, uid)
     except Exception as e:

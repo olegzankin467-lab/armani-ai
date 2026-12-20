@@ -496,7 +496,7 @@ async def web_search(query: str) -> list[dict]:
     async def _via_jina(target: str) -> str:
         for _attempt in range(2):
             try:
-                async with httpx.AsyncClient(timeout=50, follow_redirects=True) as client:
+                async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
                     r = await client.get(
                         f"https://r.jina.ai/{target}", headers={"User-Agent": _UA}
                     )
@@ -585,34 +585,38 @@ async def web_search(query: str) -> list[dict]:
                 break
         return out
 
-    # 4) Википедия API (стабильна, идеальна для «расскажи про X»)
+    # 4-5) Википедия и Google News RSS (стабильны) — сразу, для оценки «лимит или пустота»
+    wiki_res: list[dict] = []
+    gnews_res: list[dict] = []
+    bnews_res: list[dict] = []
+    try:
+        wiki_res = await _wiki_search(query)
+    except Exception:
+        pass
     if not results:
         try:
-            results = await _wiki_search(query)
+            gnews_res = await _news_search(query)
         except Exception:
-            results = []
-
-    # 5) Google News RSS (стабилен, для новостей)
-    if not results:
-        try:
-            results = await _news_search(query)
-        except Exception:
-            results = []
+            pass
+        if not gnews_res:
+            try:
+                bnews_res = await _bing_news_search(query)
+            except Exception:
+                pass
 
     # 4) Википедия и 5) Google News отработали выше; шумные движки
     # (Bing/Brave/Mojeek/Marginalia из облака) убраны — мусор хуже честной пустоты.
 
-    if not results:
-        # лимиты DDG сбрасываются через ~20с — последняя попытка вместо сдачи
-        await asyncio.sleep(22)
+
+    if not results and (wiki_res or gnews_res or bnews_res):
+        # лимиты DDG (другие каналы живы) — короткая последняя попытка
+        await asyncio.sleep(15)
         md = await _via_jina(f"https://lite.duckduckgo.com/lite/?q={q}&kl=ru-ru")
         if md:
             results = _parse_lite(md)
-        if not results:
-            md = await _via_jina(f"https://html.duckduckgo.com/html/?q={q}&kl=ru-ru")
-            if md:
-                results = _parse_html(md)
 
+    if not results:
+        results = (gnews_res or bnews_res or wiki_res or [])
     if not results:
         raise ProviderError(
             "Поисковики временно ограничили запросы — попробуй через минуту"
@@ -749,10 +753,25 @@ async def web_research(query: str, max_sources: int = 5) -> str:
         _safe(_news_search(query)),
         _safe(_bing_news_search(query)),
     )
-    # если DDG в лимите — пауза и вторая попытка (лимиты ~20с)
+    # если DDG пуст — одна быстрая проверка html-версии (без длинных пауз)
     if not ddg:
-        await asyncio.sleep(16)
-        ddg = await _safe(web_search(query))
+        import urllib.parse as _upp
+
+        try:
+            md = await _via_jina(
+                "https://html.duckduckgo.com/html/?q="
+                + _upp.quote_plus(query[:300])
+            )
+            if md and "Markdown Content" in md:
+                import re as _r2
+
+                for m in _r2.finditer(r"\[([^\]]{6,90})\]\(https://duckduckgo\.com/l/\?uddg=([^)&\s]+)", md):
+                    import urllib.parse as _up2
+
+                    ddg = [{"title": m.group(1), "url": _up2.unquote(m.group(2)), "snippet": ""}]
+                    break
+        except Exception:
+            pass
 
     # 2) Слияние + разнообразие доменов
     all_r = (ddg or []) + (bnews or []) + (gnews or []) + (wiki or [])
