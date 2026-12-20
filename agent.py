@@ -391,6 +391,7 @@ async def _t_price_compare(product: str, args: dict) -> str:
 
 
 _gdrive_creds_cache = None  # (expiry_ts, credentials, folder_id)
+_dr_calls = 0  # вызовы deep_research в текущей задаче
 
 _SALVAGE_RE = re.compile(r"залей|скопируй|создай файл|инструкция по установке|замени старый", re.IGNORECASE)
 
@@ -631,14 +632,22 @@ def _t_files(args: dict) -> str:
 
 def _t_deep_research(args: dict) -> str:
     """Перплексити-флоу: мультиканальный поиск + чтение источников + заметка с цитатами."""
+    global _dr_calls
     from providers.qwen import web_research
 
+    _dr_calls += 1
+    if _dr_calls > 2:
+        return "ЛИМИТ: deep_research уже вызывался дважды. Синтезируй финальный ответ из полученных заметок прямо сейчас."
     query = (args.get("query") or "").strip()
     if not query:
         return "Нужен query."
     try:
-        fut = asyncio.run_coroutine_threadsafe(web_research(query, max_sources=int(args.get("max_sources", 5))), _loop)
-        return fut.result(timeout=150)
+        try:
+            max_src = min(max(2, int(args.get("max_sources", 3))), 3)
+        except Exception:
+            max_src = 4
+        fut = asyncio.run_coroutine_threadsafe(web_research(query, max_sources=max_src), _loop)
+        return fut.result(timeout=75)
     except Exception as e:
         return f"deep_research не удался ({type(e).__name__}): попробуй web_search или позже."
 
@@ -767,9 +776,15 @@ SYSTEM = (
     "раз подряд, прежде чем отвечать. Планируй: разбей задачу на шаги, выполни, "
     "проверь результат, при ошибке исправь и повтори. Если инструмент вернул "
     "недоступность или пустоту — НЕ повторяй его с теми же аргументами, попробуй "
-    "другой инструмент или путь решения. ОСОБО про поиск: для любых «найди/что случилось/расскажи про/сравни» используй deep_research — "
-    "он сам ищет по 4 каналам, читает источники и возвращает выжимки с URL; в финальном ответе "
-    "ЦИТИРУЙ источники списком [1] URL, [2] URL по заметке. web_search — только для быстрого списка "
+    "другой инструмент или путь решения. deep_research вызывай НЕ БОЛЕЕ 2 РАЗ за задачу — "
+    "второй вызов только если первый вернул мало; после него СРАЗУ пиши финальный ответ. "
+    "ОСОБО про поиск: для любых «найди/что случилось/расскажи про/сравни» используй deep_research — "
+    "он сам ищет по 4 каналам, читает источники и возвращает выжимки с URL; в финальном ответе ОБЯЗАТЕЛЬНО: приводи ПРЯМЫЕ ЦИТАТЫ из фрагментов (в кавычках, "
+    "дословные куски текста источников) и каждое утверждение отмечай [N]; в конце — список "
+    "«Источники: [N] URL» ТОЛЬКО из тех, чей фрагмент реально содержит текст (пометка ✓). "
+    "Источники с пометкой △ (страница не отдала текст) НЕ цитируй и в список не включай. "
+    "НИКОГДА не придумывай URL — используй только URL из заметки deep_research. "
+    "Ссылок для ручного поиска давай максимум 2-3. web_search — только для быстрого списка "
     "ссылок; НЕ дублируй поиск web_fetch других поисковиков (вернут капчу). Если deep_research вернул «ИСТОЧНИКОВ НЕ НАЙДЕНО» — НЕ повторяй поиск и НЕ брутфорси: "
     "сразу дай честный финальный ответ «в открытых источниках не нашёл» + готовые ссылки для "
     "ручного поиска (ya.ru, google.com с запросом в кавычках). "
@@ -833,12 +848,14 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
         ]
         + [{"role": "user", "content": prompt}]
     )
+    global _dr_calls
+    _dr_calls = 0
     steps_log: list[str] = []
     from providers.qwen import route_for
 
     base, key, model = route_for(tier)
     url = f"{base}/chat/completions"
-    deadline = time.monotonic() + 240  # бюджет всего прогона
+    deadline = time.monotonic() + 150  # бюджет всего прогона (шлюз по вечерам медленный)
     extra_used = 0  # спас-шаги на случай «код текстом»
 
     async with httpx.AsyncClient(timeout=240) as client:
@@ -851,6 +868,7 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
                     r = await client.post(
                         url, json={"model": model, "messages": messages, "tools": TOOLS_SPEC},
                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                        timeout=75,
                     )
                     if r.status_code == 200:
                         data = r.json()
@@ -898,6 +916,19 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
                 return "Не смог сформировать итог — попробуй переформулировать задачу или разбить её.", steps_log
 
             messages.append(msg)
+            if time.monotonic() > deadline - 45:
+                # валидная последовательность: ответ на КАЖДый вызванный инструмент
+                for tc in tool_calls[:4]:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", ""),
+                        "content": "(время задачи истекло — инструмент не выполнен)",
+                    })
+                messages.append({"role": "user", "content": (
+                    "Время задачи истекает — БОЛЬШЕ вызовов инструментов не делай. "
+                    "Дай финальный ответ из того, что уже выяснил (цитаты + источники, если есть)."
+                )})
+                continue
             for tc in tool_calls[:4]:
                 fn = tc["function"]["name"]
                 try:
@@ -930,7 +961,7 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
         "Без вызовов инструментов."
     )
     # чистый дайджест: system + задача + результаты инструментов (без tool-структуры — не упадёт 422)
-    facts = [m["content"][:500] for m in messages if m.get("role") == "tool"][-12:]
+    facts = [m["content"][:400] for m in messages if m.get("role") == "tool"][-8:]
     digest_msgs = [
         {"role": "system", "content": SYSTEM},
         {"role": "user", "content": (

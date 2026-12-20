@@ -694,7 +694,7 @@ def _strip_html(raw: str) -> str:
     return _re.sub(r"\s{2,}", " ", raw).strip()
 
 
-def _keyword_window(text: str, keywords: list[str], limit: int = 2400) -> str:
+def _keyword_window(text: str, keywords: list[str], limit: int = 1500) -> str:
     """Кусок текста вокруг ключевых слов запроса (как Перплексити выжимает)."""
     import re as _re
 
@@ -720,7 +720,7 @@ def _keyword_window(text: str, keywords: list[str], limit: int = 2400) -> str:
             return -1
         return sum(3 for k in keywords if k and k in low)
 
-    best = sorted(paras, key=score, reverse=True)[:3]
+    best = sorted(paras, key=score, reverse=True)[:5]
     picked = " ".join(best)[:limit]
     return picked
 
@@ -753,6 +753,11 @@ async def web_research(query: str, max_sources: int = 5) -> str:
         _safe(_news_search(query)),
         _safe(_bing_news_search(query)),
     )
+    if not bnews:
+        # Bing News капризен к длинным запросам — ретрай первыми 4 словами
+        short = " ".join(query.split()[:4])
+        if short and short.lower() != query.lower().strip():
+            bnews = await _safe(_bing_news_search(short))
     # если DDG пуст — одна быстрая проверка html-версии (без длинных пауз)
     if not ddg:
         import urllib.parse as _upp
@@ -806,7 +811,7 @@ async def web_research(query: str, max_sources: int = 5) -> str:
         real.append(r)
         if len(real) >= max_sources:
             break
-    sources = real + wrappers[: max(0, 3 - len(real))]
+    sources = real + wrappers[: (3 if not real else 1)]
     if not sources:
         _search_cache[key] = (now, "")
         return "ИСТОЧНИКОВ НЕ НАЙДЕНО: поисковые каналы не ответили по этому запросу."
@@ -853,10 +858,18 @@ async def web_research(query: str, max_sources: int = 5) -> str:
             if md and "Markdown Content" in md:
                 text = md.split("Markdown Content:", 1)[1].strip()
         frag = _keyword_window(text, keywords) if text else (src.get("snippet") or "")
+        _bot_marks = ("checking your connection", "reference id", "just a quick check",
+                      "enable javascript", "are you a human", "verify you are",
+                      "нажмите и удерживайте", "подтвердите, что запросы отправляли вы")
+        if any(m in frag.lower()[:400] for m in _bot_marks):
+            frag = ""
         tag = "✓" if len(frag) > 150 else "△"
-        return f"[{tag}] {title}\nURL: {url}\nФрагмент: {frag[:2300] or '(страница не отдала текст)'}"
+        return f"[{tag}] {title}\nURL: {url}\nФрагмент: {frag[:1200] or '(страница не отдала текст)'}"
 
-    notes = await asyncio.gather(*[_read(s) for s in sources[:max_sources]])
+    notes = list(await asyncio.gather(*[_read(s) for s in sources[:max_sources]]))
+    verified = [n for n in notes if n.startswith("[✓]")]
+    if len(verified) >= 2:
+        notes = verified  # только реально прочитанные статьи
     result = "\n\n".join(notes)
     _search_cache[key] = (_t.monotonic(), result)
     return result
