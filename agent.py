@@ -812,7 +812,7 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
 
     base, key, model = route_for(tier)
     url = f"{base}/chat/completions"
-    deadline = time.monotonic() + 300  # бюджет всего прогона
+    deadline = time.monotonic() + 240  # бюджет всего прогона
     extra_used = 0  # спас-шаги на случай «код текстом»
 
     async with httpx.AsyncClient(timeout=240) as client:

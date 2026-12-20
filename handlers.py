@@ -591,7 +591,7 @@ async def cb_runagent(cb: CallbackQuery, state: FSMContext):
     row = db.ensure_user(cb.from_user.id)
     tier = norm_tier(row["model"])
     status: Message = await cb.message.answer(f"🤖 Агент работает… ~{eta_seconds('agent', tier)} с")
-    await _run_agent_task(cb.message, status, prompt, tier, "🤖 Агент работает")
+    await _run_agent_task(cb.message, status, prompt, tier, "🤖 Агент работает", uid=cb.from_user.id)
 
 
 @router.callback_query(F.data == "noauth")
@@ -607,7 +607,7 @@ async def cb_noauth(cb: CallbackQuery, state: FSMContext):
     row = db.ensure_user(cb.from_user.id)
     tier = norm_tier(row["model"])
     status: Message = await cb.message.answer("⏳ Думаю… ~15 с")
-    await _run_text_task(cb.message, status, prompt, "text", row["memory"], tier, "⏳ Думаю")
+    await _run_text_task(cb.message, status, prompt, "text", row["memory"], tier, "⏳ Думаю", uid=cb.from_user.id)
 
 
 @router.callback_query(F.data == "zipall")
@@ -1026,44 +1026,87 @@ async def _send_picture(message: Message, status: Message, img_bytes: bytes, mod
     await message.answer_photo(photo=photo, caption=f"{html.escape(caption[:150])} · {model}")
 
 
-async def _run_text_task(message: Message, status: Message, prompt: str, mode: str, memory: str, tier: str, label: str):
+def _ws_snapshot(uid: int) -> tuple[int, float]:
+    """(кол-во файлов, mtime index.html) до задачи — для честного «Проект готов»."""
+    from pathlib import Path as _P
+
+    base = agent_mod.WORKSPACE / str(uid)
+    files = [f for f in base.rglob("*") if f.is_file()] if base.is_dir() else []
+    idx = base / "index.html"
+    return len(files), idx.stat().st_mtime if idx.is_file() else 0.0
+
+
+def _safe_edit(status: Message, text: str, kb=None) -> None:
+    """Редактирование статуса без падений: фолбэк — простое сообщение."""
+    try:
+        if kb:
+            asyncio.ensure_future(status.edit_text(text, reply_markup=kb))
+        else:
+            asyncio.ensure_future(status.edit_text(text))
+    except TelegramBadRequest:
+        pass
+    except Exception:
+        pass
+
+
+async def _run_text_task(message: Message, status: Message, prompt: str, mode: str, memory: str, tier: str, label: str, uid: int | None = None):
     """Полный текстовый цикл: запрос -> ответ -> история -> доставка."""
+    uid = uid or message.from_user.id
     result = await run_with_eta(
         status,
-        chat(prompt, mode=mode, memory=memory, history=db.get_history(message.from_user.id), tier=tier),
+        chat(prompt, mode=mode, memory=memory, history=db.get_history(uid), tier=tier),
         total=eta_seconds(mode, tier),
         label=label,
     )
-    db.add_history(message.from_user.id, "user", prompt)
-    db.add_history(message.from_user.id, "assistant", result)
-    asyncio.create_task(_autoname_chat(message.from_user.id, prompt))
-    if len(db.get_history(message.from_user.id)) % 6 == 0:
-        asyncio.create_task(_auto_profile(message.from_user.id))
-    await _deliver_llm(message, status, prompt, result, message.from_user.id)
+    db.add_history(uid, "user", prompt)
+    db.add_history(uid, "assistant", result)
+    asyncio.create_task(_autoname_chat(uid, prompt))
+    if len(db.get_history(uid)) % 6 == 0:
+        asyncio.create_task(_auto_profile(uid))
+    try:
+        await _deliver_llm(message, status, prompt, result, uid)
+    except Exception as e:
+        log.warning("deliver fail: %s", e)
+        try:
+            await message.answer(html.escape((result or "Пустой ответ")[:3500]))
+        except Exception:
+            pass
     await _follow_up(message)
 
 
-async def _run_agent_task(message: Message, status: Message, prompt: str, tier: str, label: str):
-    """Полный агентный цикл: задача -> шаги -> финал (+ сайт/архив)."""
-    uid = message.from_user.id
-    result, steps = await run_with_eta(
-        status,
-        agent_mod.run_agent(prompt, db.get_history(uid, limit=16), tier, uid),
-        total=eta_seconds("agent", tier),
-        label=label,
-    )
+async def _run_agent_task(message: Message, status: Message, prompt: str, tier: str, label: str, uid: int | None = None):
+    """Полный агентный цикл: задача -> шаги -> финал. ВСЁ со страховками."""
+    uid = uid or message.from_user.id
+    snap = _ws_snapshot(uid)
+    try:
+        result, steps = await run_with_eta(
+            status,
+            agent_mod.run_agent(prompt, db.get_history(uid, limit=16), tier, uid),
+            total=eta_seconds("agent", tier),
+            label=label,
+        )
+    except Exception as e:
+        log.warning("agent crash: %s", e)
+        result, steps = f"⚠️ Агент упал с ошибкой ({type(e).__name__}). Попробуй ещё раз — задача не потеряна.", []
+    result = result or "⚠️ Агент вернул пустой ответ — попробуй переформулировать."
     db.add_history(uid, "user", f"[агент] {prompt}")
     db.add_history(uid, "assistant", result)
     if steps:
+        await _safe_edit(status, "🤖 Шаги агента:\n" + "\n".join(f"▸ {s}" for s in steps[-8:]))
+    try:
+        await _deliver_llm(message, status, f"🤖 Агент: {prompt}", result, uid)
+    except Exception as e:
+        log.warning("deliver fail: %s", e)
         try:
-            await status.edit_text("🤖 Шаги агента:\n" + "\n".join(f"▸ {s}" for s in steps[-8:]))
-        except TelegramBadRequest:
+            await message.answer(html.escape(result[:3500]))
+        except Exception:
             pass
-    await _deliver_llm(message, status, f"🤖 Агент: {prompt}", result, uid)
-    if (agent_mod.WORKSPACE / str(uid) / "index.html").is_file():
+    # «Проект готов» ТОЛЬКО если файлы реально изменились в этой задаче
+    snap2 = _ws_snapshot(uid)
+    if (snap2[0] > snap[0] or (snap[1] and snap2[1] > snap[1])):
         tok = db_helpers.ensure_site_token(uid)
         await message.answer(
-            "📦 <b>Проект готов</b> — забирай как удобно:",
+            "📦 <b>Проект обновлён</b> — забирай как удобно:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="🖥 Открыть сайт", url=f"{config.PUBLIC_URL}/site/{tok}"),
                 InlineKeyboardButton(text="📦 Скачать архив", callback_data="zipall"),
@@ -1260,56 +1303,11 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
                     ]),
                 )
                 return
-            result = await run_with_eta(
-                status,
-                chat(
-                    prompt,
-                    mode=mode,
-                    memory=row["memory"],
-                    history=db.get_history(message.from_user.id),
-                    tier=tier,
-                ),
-                total=eta_seconds(mode, tier),
-                label=label,
-            )
-            db.add_history(message.from_user.id, "user", prompt)
-            db.add_history(message.from_user.id, "assistant", result)
-            asyncio.create_task(_autoname_chat(message.from_user.id, prompt))
-            if len(db.get_history(message.from_user.id)) % 6 == 0:
-                asyncio.create_task(_auto_profile(message.from_user.id))
-            await _deliver_llm(message, status, prompt, result, message.from_user.id)
-            await _follow_up(message)
+            await _run_text_task(message, status, prompt, mode, row["memory"], tier, label)
             return
 
         if mode == "agent":
-            result, steps = await run_with_eta(
-                status,
-                agent_mod.run_agent(prompt, db.get_history(message.from_user.id, limit=16), tier, message.from_user.id),
-                total=eta_seconds("agent", tier),
-                label=label,
-            )
-            db.add_history(message.from_user.id, "user", f"[агент] {prompt}")
-            db.add_history(message.from_user.id, "assistant", result)
-            if steps:
-                try:
-                    await status.edit_text(
-                        "🤖 Шаги агента:\n" + "\n".join(f"▸ {s}" for s in steps[-8:])
-                    )
-                except TelegramBadRequest:
-                    pass
-            await _deliver_llm(message, status, f"🤖 Агент: {prompt}", result, message.from_user.id)
-            # сайт в workspace → живое превью по ссылке
-            if (agent_mod.WORKSPACE / str(message.from_user.id) / "index.html").is_file():
-                tok = db_helpers.ensure_site_token(message.from_user.id)
-                site_url = f"{config.PUBLIC_URL}/site/{tok}"
-                await message.answer(
-                    "📦 <b>Проект готов</b> — забирай как удобно:",
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                        InlineKeyboardButton(text="🖥 Открыть сайт", url=site_url),
-                        InlineKeyboardButton(text="📦 Скачать архив", callback_data="zipall"),
-                    ]]),
-                )
-            await _follow_up(message)
+            await _run_agent_task(message, status, prompt, tier, label)
             return
 
         if mode == "image":
