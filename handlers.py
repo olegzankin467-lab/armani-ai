@@ -1135,6 +1135,11 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
         await _handle_photo_analysis(message, bot)
         return
 
+    prompt = (message.text or "").strip()
+    if not prompt:
+        await message.answer("Пришли промпт текстом.")
+        return
+
     # «запомни …» — прямая запись в долгосрочную память
     if mode in ("text", "code", "agent") and prompt.lower().startswith("запомни"):
         fact = prompt[7:].strip()
@@ -1143,11 +1148,6 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
             await message.answer(f"🧠 Запомнил: <b>{fact[:200]}</b>\n<i>буду учитывать всегда (/memory — что помню)</i>")
             await _follow_up(message)
             return
-
-    prompt = (message.text or "").strip()
-    if not prompt:
-        await message.answer("Пришли промпт текстом.")
-        return
 
     label = {
         "text": "⏳ Думаю",
