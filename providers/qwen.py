@@ -546,6 +546,42 @@ async def web_search(query: str) -> list[dict]:
         except Exception:
             pass
 
+    def _parse_md_links(md: str, limit: int = 8) -> list[dict]:
+        """Общий парсер markdown-ссылок из поисковых страниц (Bing/Brave/Marginalia)."""
+        out: list[dict] = []
+        for m in _re.finditer(r"\[(\d+\.)?\[?([^\]\n]{6,90})\]?\]\((https?://[^)\s]+)\)", md):
+            title, url = m.group(2).strip(), m.group(3)
+            host = _up.urlparse(url).netloc.lower()
+            if any(x in host for x in ("duckduckgo", "bing.com", "brave.com", "ecosia", "yandex",
+                                       "google.", "mojeek", "marginalia", "startpage", "qwant",
+                                       "microsoft", "msn.com", "live.com", "edge", "windows",
+                                       "go.redirectingat", "out.reddit", "marginaliasearch")):
+                # bing-редиректы: /ck/a?...&u=a1<base64>
+                mm = _re.search(r"u=a1([A-Za-z0-9_\\-]{20,})", url)
+                if mm and "bing.com" in host:
+                    import base64 as _b64
+
+                    try:
+                        url = _b64.urlsafe_b64decode(mm.group(1) + "=" * (-len(mm.group(1)) % 4)).decode(errors="replace")
+                        host = _up.urlparse(url).netloc.lower()
+                    except Exception:
+                        continue
+                else:
+                    continue
+            if not url.startswith("http") or host in ("search.marginalia.nu", "www.bing.com", "search.brave.com"):
+                continue
+            tl = title.lower().strip("•. ")
+            _junk = ("подробнее", "see more", "читать далее", "next page", "следующая",
+                     "конфиденциальность", "условия", "privacy", "terms", "политика",
+                     "cookie", "куки", "помощь", "справка", "feedback", "обратная связь",
+                     "settings", "настройки", "about", "о нас", "learn more", "why am i")
+            if len(tl) < 15 or tl in _junk or any(j in tl for j in _junk) or tl.startswith("http"):
+                continue
+            out.append({"title": _re.sub(r"\*\*", "", title), "url": url, "snippet": ""})
+            if len(out) >= limit:
+                break
+        return out
+
     # 4) Википедия API (стабильна, идеальна для «расскажи про X»)
     if not results:
         try:
@@ -559,6 +595,20 @@ async def web_search(query: str) -> list[dict]:
             results = await _news_search(query)
         except Exception:
             results = []
+
+    # 4) Википедия и 5) Google News отработали выше; шумные движки
+    # (Bing/Brave/Mojeek/Marginalia из облака) убраны — мусор хуже честной пустоты.
+
+    if not results:
+        # лимиты DDG сбрасываются через ~20с — последняя попытка вместо сдачи
+        await asyncio.sleep(22)
+        md = await _via_jina(f"https://lite.duckduckgo.com/lite/?q={q}&kl=ru-ru")
+        if md:
+            results = _parse_lite(md)
+        if not results:
+            md = await _via_jina(f"https://html.duckduckgo.com/html/?q={q}&kl=ru-ru")
+            if md:
+                results = _parse_html(md)
 
     if not results:
         raise ProviderError(

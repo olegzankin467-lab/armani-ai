@@ -1026,6 +1026,38 @@ async def _send_picture(message: Message, status: Message, img_bytes: bytes, mod
     await message.answer_photo(photo=photo, caption=f"{html.escape(caption[:150])} · {model}")
 
 
+_TOOL_ICON = {
+    "web_search": "🔍", "web_fetch": "🌐", "run_python": "🐍", "files": "📁",
+    "notes": "🗒", "docs": "📄", "gdrive": "📦", "github": "🐙", "gmail": "📧",
+    "calculate": "🧮", "draw_image": "🎨", "price_compare": "🏷",
+}
+
+
+def _fmt_steps(steps: list[str]) -> list[str]:
+    """Шаги агента → компактный читаемый лог без сырых URL и каш."""
+    out: list[str] = []
+    fails: list[str] = []
+    for s in steps:
+        tool = s.split("(", 1)[0].strip()
+        low = s.lower()
+        bad = any(w in low for w in (
+            "ошибка", "не удался", "не найден", "403", "422", "424", "429",
+            "timeout", "заблок", "капч", "error", "failed", "⚠", "пусто",
+        ))
+        icon = _TOOL_ICON.get(tool, "⚙️")
+        if bad:
+            fails.append(tool)
+            continue
+        line = re.sub(r"https?://\S+", "", s)
+        line = re.sub(r"\s{2,}", " ", line.replace("→", "→")).strip()
+        line = line.split("(")[0].strip(" →") if tool in ("web_fetch", "web_search") else line
+        out.append(f"{icon} {line[:80]}")
+    if fails:
+        uniq = sorted(set(fails))
+        out.append("⚠️ " + ", ".join(uniq) + " — часть источников не ответила, но работа продолжена")
+    return out[-6:]
+
+
 def _ws_snapshot(uid: int) -> tuple[int, float]:
     """(кол-во файлов, mtime index.html) до задачи — для честного «Проект готов»."""
     from pathlib import Path as _P
@@ -1092,7 +1124,7 @@ async def _run_agent_task(message: Message, status: Message, prompt: str, tier: 
     db.add_history(uid, "user", f"[агент] {prompt}")
     db.add_history(uid, "assistant", result)
     if steps:
-        await _safe_edit(status, "🤖 Шаги агента:\n" + "\n".join(f"▸ {s}" for s in steps[-8:]))
+        await _safe_edit(status, "🤖 Как работал агент:\n" + "\n".join(f"▸ {s}" for s in _fmt_steps(steps[-12:])))
     try:
         await _deliver_llm(message, status, f"🤖 Агент: {prompt}", result, uid)
     except Exception as e:
