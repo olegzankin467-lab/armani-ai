@@ -153,6 +153,7 @@ def return_kb() -> InlineKeyboardMarkup:
 
 
 def main_menu() -> InlineKeyboardMarkup:
+    """Главное меню в витринном стиле: 2 колонки, эмодзи-иконки."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -166,6 +167,13 @@ def main_menu() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(text="⚡ Модель", callback_data="models"),
                 InlineKeyboardButton(text="📜 История", callback_data="history"),
+            ],
+            [
+                InlineKeyboardButton(text="🧠 Память", callback_data="meminfo"),
+                InlineKeyboardButton(text="📁 Файлы", callback_data="filesui"),
+            ],
+            [
+                InlineKeyboardButton(text="🔗 Сервисы", callback_data="svcopen"),
             ],
         ]
     )
@@ -485,8 +493,15 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject)
             return
     row = db.ensure_user(uid)
     await message.answer(
-        f"<b>ARMANI AI</b> · привет, {html.escape(message.from_user.first_name or '')}\n"
-        f"{status_line(row)}\n\nВыбери режим:",
+        "🏷 <b>Добро пожаловать в ARMANI AI</b>!\n"
+        + f"Привет, {html.escape(message.from_user.first_name or '')} — твой ИИ-ассистент и автономный агент.\n\n"
+        + "› 📝 <b>Текст и код</b> — ответы, код, понимание опечаток\n"
+        + "› 🖼 <b>Картинки</b> — генерация и перерисовка фото\n"
+        + "› 🤖 <b>Агент</b> — сайты, поиск с цитатами, файлы, документы\n"
+        + "› 🧠 <b>Память</b> — помнит тебя между чатами\n"
+        + "› 🔗 <b>Сервисы</b> — GitHub, Gmail, Google Drive\n\n"
+        + f"⚡ Работает 24/7 в облаке · {status_line(row)}\n\n"
+        + "<i>Выбери режим или просто напиши запрос:</i>",
         reply_markup=main_menu(),
     )
 
@@ -1635,13 +1650,46 @@ async def cmd_services(message: Message, state: FSMContext):
         if bool(s.get("gdrive_oauth_refresh")) and svc == "gdrive"
         or svc != "gdrive" and all(s.get(k) for k in i.get("keys", ()))
     ]
-    text = (
+    await message.answer(
         "🔗 <b>Привязанные сервисы</b>\n\n"
-        "Привязанные аккаунты агент использует сам при задачах.\n"
+        "Аккаунты агент использует сам при задачах.\n"
         f"Сейчас привязано: <b>{len(linked)}</b>\n\n"
-        "Выбери сервис:"
+        "› 🐙 GitHub — репозитории, файлы, коммиты\n"
+        "› 📧 Gmail — чтение, поиск, отправка писем\n"
+        "› 📁 Google Drive — файлы в твою папку\n\n"
+        "<i>Выбери сервис:</i>",
+        reply_markup=_services_kb(message.from_user.id),
     )
-    await message.answer(text, reply_markup=_services_kb(message.from_user.id))
+
+
+@router.callback_query(F.data == "meminfo")
+async def cb_meminfo(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    mem = db.get_memory(cb.from_user.id)
+    body = (
+        "🧠 <b>Долгосрочная память</b>\n\n"
+        + (mem if mem else "Пока пусто — бот запоминает важное сам по ходу общения.")
+        + "\n\n› «запомни я живу в Казани» — добавить факт\n"
+        + "› /memory — что помню\n› /forget — забыть всё"
+    )
+    await cb.answer()
+    try:
+        await cb.message.edit_text(body, reply_markup=return_kb())
+    except TelegramBadRequest:
+        await cb.message.answer(body, reply_markup=return_kb())
+
+
+@router.callback_query(F.data == "filesui")
+async def cb_filesui(cb: CallbackQuery):
+    await cb.answer()
+    await cmd_files(cb.message)
+
+
+@router.callback_query(F.data == "svcopen")
+async def cb_svcopen(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await cb.answer()
+    await cmd_services(cb.message)
 
 
 @router.callback_query(F.data == "svc:noop")
