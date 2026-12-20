@@ -221,6 +221,15 @@ def memory_keyboard(has_memory: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+_SEARCH_INTENT_RE = re.compile(
+    r"(погугли|поищи|поиск(ом|ать)?\s|"
+    r"найди[^.\n]{0,30}(инете|интернет|стать|ссылк|информ|новост|цен|источник|где\s+купить)|"
+    r"в\s+инете|в\s+интернете|"
+    r"сверь\s+цен|сколько\s+стоит|цена\s+на|почём|"
+    r"новости\s+(про|о)\b|последние\s+новости|актуальн|свеж(ие|ая)\s+(новости|данные|ссылки))",
+    re.IGNORECASE,
+)
+
 MODE_INFO = {
     "text": "📝 Текст\n\nПришли вопрос — отвечу с учётом памяти и контекста чата.",
     "code": "💻 Код\n\nПришли задачу — напишу код.",
@@ -567,6 +576,38 @@ async def cmd_files(message: Message):
         "Нажми на файл — пришлю его сюда:",
         reply_markup=kb,
     )
+
+
+@router.callback_query(F.data == "runagent")
+async def cb_runagent(cb: CallbackQuery, state: FSMContext):
+    prompt = db_helpers.get_user_setting(cb.from_user.id, "pending_agent_prompt")
+    db_helpers.delete_user_setting(cb.from_user.id, "pending_agent_prompt")
+    if not prompt:
+        await cb.answer("Задача не найдена — напиши её заново", show_alert=True)
+        return
+    await cb.answer()
+    await state.set_state(Wait.prompt)
+    await state.update_data(mode="text")
+    row = db.ensure_user(cb.from_user.id)
+    tier = norm_tier(row["model"])
+    status: Message = await cb.message.answer(f"🤖 Агент работает… ~{eta_seconds('agent', tier)} с")
+    await _run_agent_task(cb.message, status, prompt, tier, "🤖 Агент работает")
+
+
+@router.callback_query(F.data == "noauth")
+async def cb_noauth(cb: CallbackQuery, state: FSMContext):
+    prompt = db_helpers.get_user_setting(cb.from_user.id, "pending_agent_prompt")
+    db_helpers.delete_user_setting(cb.from_user.id, "pending_agent_prompt")
+    if not prompt:
+        await cb.answer("Задача не найдена — напиши её заново", show_alert=True)
+        return
+    await cb.answer()
+    await state.set_state(Wait.prompt)
+    await state.update_data(mode="text")
+    row = db.ensure_user(cb.from_user.id)
+    tier = norm_tier(row["model"])
+    status: Message = await cb.message.answer("⏳ Думаю… ~15 с")
+    await _run_text_task(cb.message, status, prompt, "text", row["memory"], tier, "⏳ Думаю")
 
 
 @router.callback_query(F.data == "zipall")
@@ -985,6 +1026,52 @@ async def _send_picture(message: Message, status: Message, img_bytes: bytes, mod
     await message.answer_photo(photo=photo, caption=f"{html.escape(caption[:150])} · {model}")
 
 
+async def _run_text_task(message: Message, status: Message, prompt: str, mode: str, memory: str, tier: str, label: str):
+    """Полный текстовый цикл: запрос -> ответ -> история -> доставка."""
+    result = await run_with_eta(
+        status,
+        chat(prompt, mode=mode, memory=memory, history=db.get_history(message.from_user.id), tier=tier),
+        total=eta_seconds(mode, tier),
+        label=label,
+    )
+    db.add_history(message.from_user.id, "user", prompt)
+    db.add_history(message.from_user.id, "assistant", result)
+    asyncio.create_task(_autoname_chat(message.from_user.id, prompt))
+    if len(db.get_history(message.from_user.id)) % 6 == 0:
+        asyncio.create_task(_auto_profile(message.from_user.id))
+    await _deliver_llm(message, status, prompt, result, message.from_user.id)
+    await _follow_up(message)
+
+
+async def _run_agent_task(message: Message, status: Message, prompt: str, tier: str, label: str):
+    """Полный агентный цикл: задача -> шаги -> финал (+ сайт/архив)."""
+    uid = message.from_user.id
+    result, steps = await run_with_eta(
+        status,
+        agent_mod.run_agent(prompt, db.get_history(uid, limit=16), tier, uid),
+        total=eta_seconds("agent", tier),
+        label=label,
+    )
+    db.add_history(uid, "user", f"[агент] {prompt}")
+    db.add_history(uid, "assistant", result)
+    if steps:
+        try:
+            await status.edit_text("🤖 Шаги агента:\n" + "\n".join(f"▸ {s}" for s in steps[-8:]))
+        except TelegramBadRequest:
+            pass
+    await _deliver_llm(message, status, f"🤖 Агент: {prompt}", result, uid)
+    if (agent_mod.WORKSPACE / str(uid) / "index.html").is_file():
+        tok = db_helpers.ensure_site_token(uid)
+        await message.answer(
+            "📦 <b>Проект готов</b> — забирай как удобно:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="🖥 Открыть сайт", url=f"{config.PUBLIC_URL}/site/{tok}"),
+                InlineKeyboardButton(text="📦 Скачать архив", callback_data="zipall"),
+            ]]),
+        )
+    await _follow_up(message)
+
+
 async def _auto_profile(user_id: int):
     """Фоновое извлечение постоянных фактов о юзере из свежего диалога (flash, дёшево)."""
     try:
@@ -1159,6 +1246,20 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
 
     try:
         if mode in ("text", "code"):
+            # запрос явно про интернет -> мостик к агенту (у Текста сети нет)
+            if mode == "text" and _SEARCH_INTENT_RE.search(prompt):
+                db_helpers.set_user_setting(message.from_user.id, "pending_agent_prompt", prompt[:4000])
+                await status.edit_text(
+                    "🔍 Это запрос в интернет.\n"
+                    "У обычного Текста доступа к сети нет — честно признаю, вместо выдумок.\n"
+                    "Интернет умеет 🤖 Агент: поищет, откроет источники, даст ссылки.",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="🤖 Передать агенту", callback_data="runagent")],
+                        [InlineKeyboardButton(text="✏️ Ответить без интернета", callback_data="noauth")],
+                        [InlineKeyboardButton(text="↩️ В меню", callback_data="menu")],
+                    ]),
+                )
+                return
             result = await run_with_eta(
                 status,
                 chat(
