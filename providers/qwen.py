@@ -7,6 +7,9 @@
 
 import asyncio
 import base64
+import html as _html
+import re as _re
+import urllib.parse as _up
 
 import httpx
 
@@ -633,6 +636,211 @@ def _wiki_query(query: str) -> str:
         if w not in _WIKI_STOPWORDS and len(w) > 2
     ]
     return " ".join(words[:5]) or query[:100]
+
+
+_search_cache: dict[str, tuple[float, list[dict]]] = {}
+
+
+async def _fetch_page_md(url: str, timeout: int = 55) -> str:
+    """Страница через jina-рендер (JS включён). Возвращает markdown или ''. """
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            r = await client.get(f"https://r.jina.ai/{url}", headers={"User-Agent": _UA})
+        if r.status_code == 200 and "Warning: Target URL returned error" not in r.text:
+            return r.text
+    except Exception:
+        pass
+    return ""
+
+
+async def _bing_news_search(query: str) -> list[dict]:
+    """Bing News RSS — стабилен, второй новостной канал."""
+    import re as _re
+    import urllib.parse as _up
+
+    q = _up.quote(query[:300])
+    url = f"https://www.bing.com/news/search?q={q}&format=RSS"
+    async with httpx.AsyncClient(timeout=25, follow_redirects=True) as client:
+        r = await client.get(url, headers={"User-Agent": _UA})
+    if r.status_code != 200:
+        return []
+    out: list[dict] = []
+    for item in r.text.split("<item>")[1:8]:
+        m_t = _re.search(r"<title>(.*?)</title>", item, _re.S)
+        m_l = _re.search(r"<link>(.*?)</link>", item, _re.S)
+        m_d = _re.search(r"<description>(.*?)</description>", item, _re.S)
+        if not (m_t and m_l):
+            continue
+        snip = _re.sub(r"<[^>]+>", "", m_d.group(1)).strip()[:300] if m_d else ""
+        out.append({"title": m_t.group(1).strip(), "url": m_l.group(1).strip(), "snippet": snip})
+    return out
+
+
+def _strip_html(raw: str) -> str:
+    """HTML → читаемый текст (грубая, но надёжная чистка)."""
+    import re as _re
+    import html as _html
+
+    raw = _re.sub(r"<(script|style|nav|footer|header|aside|noscript|form)[^>]*>.*?</\1>", " ", raw, flags=_re.S | _re.I)
+    raw = _re.sub(r"<[^>]+>", " ", raw)
+    raw = _html.unescape(raw)
+    raw = _re.sub(r"\{[^{}]{0,400}\}", " ", raw)          # JS-блоки
+    raw = _re.sub(r"[a-z-]+=\"[^\"]{0,120}\"", " ", raw)   # атрибутная каша
+    raw = _re.sub(r"(\w+)\(\s*err\s*\)", " ", raw)          # колбэки
+    return _re.sub(r"\s{2,}", " ", raw).strip()
+
+
+def _keyword_window(text: str, keywords: list[str], limit: int = 2400) -> str:
+    """Кусок текста вокруг ключевых слов запроса (как Перплексити выжимает)."""
+    import re as _re
+
+    text = _re.sub(r"\[(!?\[[^\]]*\])?([^\]]*)\]\([^)\s]*\)", r"\2", text)  # md-ссылки → текст
+    text = _re.sub(r"!\[[^\]]*\]\([^)\s]*\)", " ", text)
+    # отрезаем шапку сайта (меню/подписки) — тело статьи дальше
+    for marker in ("Click for next article", "Skip to main content", "Skip to content"):
+        i = text.find(marker)
+        if 0 <= i < 4500:
+            text = text[i + len(marker):]
+            break
+    paras = [pp.strip() for pp in _re.split(r"(?<=[.!?])\s+", text) if len(pp.strip()) > 60]
+    if not paras:
+        return text[:limit]
+
+    boiler = ("skip to main content", "join our community", "subscribe", "newsletter",
+              "log in", "sign up", "read more", "share this", "advertisement", "cookie")
+    def score(pp: str) -> int:
+        low = pp.lower()
+        if low.count("=") > 2 or "{" in pp or "}" in pp:
+            return -1  # JS-мусор
+        if any(b in low for b in boiler) and sum(1 for k in keywords if k in low) < 2:
+            return -1
+        return sum(3 for k in keywords if k and k in low)
+
+    best = sorted(paras, key=score, reverse=True)[:3]
+    picked = " ".join(best)[:limit]
+    return picked
+
+
+async def web_research(query: str, max_sources: int = 5) -> str:
+    """Перплексити-флоу: 4 канала поиска → чтение топ-источников → заметка с цитатами.
+
+    Возвращает текст вида "[1] Заголовок — URL\nвыжимка..." для синтеза агентом.
+    """
+    import time as _t
+    import urllib.parse as _up
+
+    key = query.lower().strip()[:200]
+    now = _t.monotonic()
+    if key in _search_cache and now - _search_cache[key][0] < 600:
+        cached = _search_cache[key][1]
+        if cached:
+            return cached
+
+    # 1) МУЛЬТИКАНАЛЬНЫЙ ПОИСК одновременно: DDG + Википедия + Google News + Bing News
+    async def _safe(coro):
+        try:
+            return await coro
+        except Exception:
+            return []
+
+    ddg, wiki, gnews, bnews = await asyncio.gather(
+        _safe(web_search(query)),
+        _safe(_wiki_search(query)),
+        _safe(_news_search(query)),
+        _safe(_bing_news_search(query)),
+    )
+    # если DDG в лимите — пауза и вторая попытка (лимиты ~20с)
+    if not ddg:
+        await asyncio.sleep(16)
+        ddg = await _safe(web_search(query))
+
+    # 2) Слияние + разнообразие доменов
+    all_r = (ddg or []) + (bnews or []) + (gnews or []) + (wiki or [])
+    real: list[dict] = []
+    wrappers: list[dict] = []
+    seen_urls: set[str] = set()
+    seen_hosts: set[str] = set()
+    wiki_used = 0
+    for r in all_r:
+        u = (r.get("url") or "").strip()
+        if not u.startswith("http") or u in seen_urls:
+            continue
+        host = _up.urlparse(u).netloc.lower()
+        if not host:
+            continue
+        if any(x in host for x in ("duckduckgo.com", "searx", "jina.ai", "marginalia", "t.co",
+                                    "apiclick.aspx")):
+            continue
+        r = dict(r)
+        r["host"] = host
+        if "news.google" in host:
+            wrappers.append(r)  # обёртки — в конец (не всегда раскрываются)
+            continue
+        if "wikipedia.org" in host:
+            if wiki_used >= 1:
+                continue
+            wiki_used += 1
+        if host in seen_hosts and len(real) >= 3:
+            continue
+        seen_urls.add(u)
+        seen_hosts.add(host)
+        real.append(r)
+        if len(real) >= max_sources:
+            break
+    sources = real + wrappers[: max(0, 3 - len(real))]
+    if not sources:
+        _search_cache[key] = (now, "")
+        return "ИСТОЧНИКОВ НЕ НАЙДЕНО: поисковые каналы не ответили по этому запросу."
+
+    # 3) ЧТЕНИЕ топ-источников одновременно (наша суперсила)
+    keywords = [w.lower() for w in _up.unquote(query).split() if len(w) > 3][:8]
+
+    async def _read(src: dict) -> str:
+        url = src["url"]
+        text = ""
+        title = src.get("title", "")[:110]
+        host = _up.urlparse(url).netloc.lower()
+        # новостные обёртки → раскрываем до конечной статьи
+        if "news.google" in host:
+            md = await _fetch_page_md(url)
+            if md and "Markdown Content" in md:
+                text = md.split("Markdown Content:", 1)[1].strip()
+                m_src = _re.search(r"URL Source:\s*(\S+)", md)
+                if m_src:
+                    url = m_src.group(1)
+        elif "bing.com" in host:
+            # apiclick содержит настоящий URL в параметре url=
+            import html as _html
+
+            try:
+                m_u = _re.search(r"[?&]url=([^&\s]+)", _html.unescape(url))
+                if m_u:
+                    url = _up.unquote(m_u.group(1))
+            except Exception:
+                pass
+        if len(text) < 300:
+            try:
+                async with httpx.AsyncClient(timeout=18, follow_redirects=True) as client:
+                    rr = await client.get(url, headers={"User-Agent": _UA})
+                ct = rr.headers.get("content-type", "")
+                if rr.status_code == 200 and "html" in ct:
+                    text = _strip_html(rr.text)
+                elif rr.status_code == 200 and ("json" in ct or "text/plain" in ct or "xml" in ct):
+                    text = rr.text[:4000]
+            except Exception:
+                text = ""
+        if len(text) < 300:
+            md = await _fetch_page_md(url)
+            if md and "Markdown Content" in md:
+                text = md.split("Markdown Content:", 1)[1].strip()
+        frag = _keyword_window(text, keywords) if text else (src.get("snippet") or "")
+        tag = "✓" if len(frag) > 150 else "△"
+        return f"[{tag}] {title}\nURL: {url}\nФрагмент: {frag[:2300] or '(страница не отдала текст)'}"
+
+    notes = await asyncio.gather(*[_read(s) for s in sources[:max_sources]])
+    result = "\n\n".join(notes)
+    _search_cache[key] = (_t.monotonic(), result)
+    return result
 
 
 async def _wiki_search(query: str) -> list[dict]:

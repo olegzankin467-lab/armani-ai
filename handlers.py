@@ -1028,6 +1028,7 @@ async def _send_picture(message: Message, status: Message, img_bytes: bytes, mod
 
 _TOOL_ICON = {
     "web_search": "🔍", "web_fetch": "🌐", "run_python": "🐍", "files": "📁",
+    "deep_research": "🔎",
     "notes": "🗒", "docs": "📄", "gdrive": "📦", "github": "🐙", "gmail": "📧",
     "calculate": "🧮", "draw_image": "🎨", "price_compare": "🏷",
 }

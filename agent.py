@@ -629,6 +629,20 @@ def _t_files(args: dict) -> str:
     return "Действия: save (path=, content=), append (path=, content=), list, read (path=), delete (path=)"
 
 
+def _t_deep_research(args: dict) -> str:
+    """Перплексити-флоу: мультиканальный поиск + чтение источников + заметка с цитатами."""
+    from providers.qwen import web_research
+
+    query = (args.get("query") or "").strip()
+    if not query:
+        return "Нужен query."
+    try:
+        fut = asyncio.run_coroutine_threadsafe(web_research(query, max_sources=int(args.get("max_sources", 5))), _loop)
+        return fut.result(timeout=150)
+    except Exception as e:
+        return f"deep_research не удался ({type(e).__name__}): попробуй web_search или позже."
+
+
 def _t_docs(args: dict) -> str:
     """Документы пользователя (загруженные в чат): list / read."""
     action = args.get("action", "list")
@@ -706,6 +720,11 @@ TOOLS_SPEC = [
             "action": {"type": "string"}, "path": {"type": "string"}, "content": {"type": "string"}},
             "required": ["action"]}}},
     {"type": "function", "function": {
+        "name": "deep_research", "description": "ГЛУБОКИЙ ПОИСК по типу Перплексити (используй ПЕРВЫМ для задач «найди/расскажи/что случилось/сравни по интернету»): сам ищет по 4 каналам (веб/википедия/новости), читает топ-источники целиком и возвращает выжимки с URL для цитирования в ответе [1]..[N].",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string"}, "max_sources": {"type": "integer"}},
+            "required": ["query"]}}},
+    {"type": "function", "function": {
         "name": "docs", "description": "Документы пользователя, загруженные им в чат (PDF/DOCX/TXT): list — список с id, read (doc_id= или name=) — текст документа. Используй для задач по файлам пользователя: договоры, отчёты, резюме, код.",
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string"}, "doc_id": {"type": "integer"}, "name": {"type": "string"}},
@@ -736,6 +755,7 @@ _EXECUTORS = {
     "gdrive": lambda args: _t_gdrive(args),
     "files": lambda args: _t_files(args),
     "docs": lambda args: _t_docs(args),
+    "deep_research": lambda args: _t_deep_research(args),
     "draw_image": lambda args: _t_draw_image(args),
     "price_compare": lambda args: _t_price_compare(args.get("product", ""), args),
 }
@@ -747,12 +767,11 @@ SYSTEM = (
     "раз подряд, прежде чем отвечать. Планируй: разбей задачу на шаги, выполни, "
     "проверь результат, при ошибке исправь и повтори. Если инструмент вернул "
     "недоступность или пустоту — НЕ повторяй его с теми же аргументами, попробуй "
-    "другой инструмент или путь решения. ОСОБО про поиск: web_search сам перебирает "
-    "8 источников — НЕ пытайся дублировать его через web_fetch других поисковиков "
-    "(Bing/Yandex/Brave/Mojeek — они блокируют серверы и вернут мусор/капчу). "
-    "Если web_search упал дважды — подожди 20с через run_python(time.sleep(20)) и "
-    "сделай последнюю попытку; после этого честно скажи, что нашёл/не нашёл, и дай "
-    "пользователю готовые ссылки для ручного поиска (ya.ru, google.com). "
+    "другой инструмент или путь решения. ОСОБО про поиск: для любых «найди/что случилось/расскажи про/сравни» используй deep_research — "
+    "он сам ищет по 4 каналам, читает источники и возвращает выжимки с URL; в финальном ответе "
+    "ЦИТИРУЙ источники списком [1] URL, [2] URL по заметке. web_search — только для быстрого списка "
+    "ссылок; НЕ дублируй поиск web_fetch других поисковиков (вернут капчу). Если deep_research и "
+    "web_search не дали ничего — честно скажи «не нашёл» и дай готовые ссылки для ручного поиска. "
     "Отвечай на русском, кратко "
     "по шагам: что сделал, что получилось. Не выдумывай результаты инструментов.\n"
     "Если задача — сделать сайт/бота/приложение: собери полный код файлами, "
