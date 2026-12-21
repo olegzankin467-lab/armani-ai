@@ -117,6 +117,9 @@ def _system(mode: str, memory: str) -> str:
         "воспроизводи ДОСЛОВНО, слово в слово: не переставляй слова, не меняй строки, "
         "не «улучшай» и не сокращай. Если не уверен в точной формулировке — честно "
         "скажи об этом и предложи проверить через Агента (режим 🤖).\n"
+        "6. ТОЧНОСТЬ ФАКТОВ — приоритет №1: не выдумывай имена, числа, даты, названия и ссылки. "
+        "Если не уверен в ответе — прямо скажи «не уверен» одной фразой и дай лучший известный ответ. "
+        "Лучше честное «не знаю» с планом проверки, чем уверенная ошибка.\n"
     )
     if memory:
         base += f"\n\nПостоянные инструкции пользователя (учитывай всегда): {memory}"
@@ -180,12 +183,16 @@ def provider_chain(tier: str) -> list[tuple[str, str, str, str]]:
         if base and key and model and label and label not in seen:
             out.append((base, key, model, label))
             seen.add(label)
-    if config.GEMINI_READY and "gemini" not in seen:
-        out.append((config.GEMINI_BASE, config.GEMINI_API_KEY, t["gemini"], "gemini"))
-    if config.GROQ_READY and "groq" not in seen:
-        out.append((config.GROQ_BASE, config.GROQ_API_KEY, t["groq"], "groq"))
-    if config.TEXT_READY and "cheapdev" not in seen:
-        out.append((config.TEXT_API_BASE, effective_text_key(), t["qwen"], "cheapdev"))
+    builtin: dict[str, tuple[str, str, str]] = {}
+    if config.GEMINI_READY:
+        builtin["gemini"] = (config.GEMINI_BASE, config.GEMINI_API_KEY, t["gemini"])
+    if config.GROQ_READY:
+        builtin["groq"] = (config.GROQ_BASE, config.GROQ_API_KEY, t["groq"])
+    if config.TEXT_READY:
+        builtin["cheapdev"] = (config.TEXT_API_BASE, effective_text_key(), t["qwen"])
+    for lbl in t.get("pool") or ("gemini", "groq", "cheapdev"):
+        if lbl in builtin and lbl not in seen:
+            out.append(builtin[lbl] + (lbl,))
     return out
 
 
@@ -282,7 +289,7 @@ def prov_track(label: str, model: str = "", ok: bool = True, err: str = "") -> N
 _GEMINI_FREE = {  # порядок важен: flash-lite проверяется ДО flash
     "flash-lite": "15 зап/мин · 1500 зап/сутки",
     "flash": "10 зап/мин · 250 зап/сутки",
-    "pro": "5 зап/мин · 100 зап/сутки",
+    "pro": "5 зап/мин · 100 зап/сутки (на твоём ключе квота почти нулевая — бонус-слот)",
 }
 
 
