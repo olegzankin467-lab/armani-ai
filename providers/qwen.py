@@ -936,6 +936,25 @@ def _wiki_query(query: str) -> str:
 _search_cache: dict[str, tuple[float, list[dict]]] = {}
 
 
+async def _via_jina(target: str, timeout: int = 30) -> str:
+    """Чтение страницы через r.jina.ai (модульный вариант — доступен везде)."""
+    for _attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+                r = await client.get(
+                    f"https://r.jina.ai/{target}", headers={"User-Agent": _UA}
+                )
+            if r.status_code == 200 and "Warning: Target URL returned error" not in r.text:
+                return r.text
+            if r.status_code == 429:
+                await asyncio.sleep(4)
+                continue
+            break
+        except Exception:
+            break
+    return ""
+
+
 async def _fetch_page_md(url: str, timeout: int = 55) -> str:
     """Страница через jina-рендер (JS включён). Возвращает markdown или ''. """
     try:
@@ -1249,7 +1268,7 @@ async def _fetch_page_text(url: str, limit: int = 2800) -> str:
             t = r.text
             t = _re.sub(r"(?is)<(script|style|noscript|header|footer|nav)[^>]*>.*?</\1>", " ", t)
             t = _re.sub(r"(?s)<[^>]+>", " ", t)
-            t = html.unescape(_re.sub(r"\s+", " ", t)).strip()
+            t = _html.unescape(_re.sub(r"\s+", " ", t)).strip()
             if len(t) >= 400:
                 return t[:limit]
         # страница пустая/JS-тяжёлая — читаем через ридер
