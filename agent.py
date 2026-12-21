@@ -851,7 +851,7 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
     global _dr_calls
     _dr_calls = 0
     steps_log: list[str] = []
-    from providers.qwen import healthy_chain, prov_fail, prov_ok
+    from providers.qwen import healthy_chain, note_ratelimit, prov_fail, prov_ok, prov_track
 
     chain = healthy_chain(tier)
     if not chain:
@@ -876,6 +876,7 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
                     )
                     if r.status_code == 200:
                         data = r.json()
+                        note_ratelimit(dict(r.headers))
                         break
                     log.warning("API %s (шаг %s, попытка %s): %s", r.status_code, step, attempt, r.text[:90])
                     if r.status_code not in (424, 429, 500, 502, 503, 504):
@@ -886,6 +887,7 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
             if data is None:
                 # шлюз стабильно болеет → переключаемся на следующий провайдер пула
                 prov_fail(prov_label)
+                prov_track(prov_label, model, ok=False, err="3 попытки без ответа")
                 nxt = [r for r in healthy_chain(tier) if r[3] != prov_label]
                 if nxt and time.monotonic() < deadline - 20:
                     base, key, model, prov_label = nxt[0]
@@ -894,6 +896,7 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
                     continue
                 break  # резервов нет или время вышло → форс-финал с накопленным
             prov_ok(prov_label)
+            prov_track(prov_label, model, ok=True)
             try:
                 used = (data.get("usage") or {}).get("total_tokens") or 0
                 if used:

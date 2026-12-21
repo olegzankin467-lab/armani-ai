@@ -47,6 +47,7 @@ async def _post_chat(base: str, key: str, payload: dict) -> dict:
                 await asyncio.sleep(5)
                 continue
             raise ProviderError(last)
+        note_ratelimit(dict(r.headers))
         if r.status_code == 200:
             data = r.json()
             try:
@@ -238,6 +239,128 @@ def pool_status() -> str:
     return "\n".join(lines)
 
 
+# ------------------------------------------------------------------ учёт лимитов
+_LAST_RL: dict[str, str] = {}   # последние x-ratelimit-заголовки ответа (Groq и др.)
+_COUNTS: dict[str, dict] = {}   # label → расход и ошибки с момента запуска бота
+
+
+def note_ratelimit(headers: dict) -> None:
+    """Запоминаем живые заголовки лимитов из ответа провайдера."""
+    _LAST_RL.clear()
+    for k, v in (headers or {}).items():
+        lk = str(k).lower()
+        if lk.startswith("x-ratelimit"):
+            _LAST_RL[lk] = str(v)
+
+
+def _cnt(label: str) -> dict:
+    return _COUNTS.setdefault(label, {"min": [], "day": [], "ok": 0, "fail": 0, "err": "", "model": "", "ts": 0.0})
+
+
+def prov_track(label: str, model: str = "", ok: bool = True, err: str = "") -> None:
+    """Отметка одного запроса к провайдеру (расход минута/сутки + статистика сбоев)."""
+    c = _cnt(label)
+    now = time.monotonic()
+    c["min"] = [t for t in c["min"] if now - t < 60]
+    c["day"] = [t for t in c["day"] if now - t < 86400]
+    c["min"].append(now)
+    c["day"].append(now)
+    if model:
+        c["model"] = model
+    c["ts"] = time.time()
+    if ok:
+        c["ok"] += 1
+    else:
+        c["fail"] += 1
+        c["err"] = err[:140]
+
+
+_GEMINI_FREE = {"flash-latest": "10 зап/мин · 250 зап/сутки", "pro-latest": "5 зап/мин · 100 зап/сутки"}
+
+
+def _rl_line(label: str) -> str:
+    """Человеко-читаемая строка остатка лимита конкретного провайдера."""
+    c = _COUNTS.get(label, {})
+    if label == "groq" and _LAST_RL.get("x-ratelimit-remaining-requests"):
+        s = (f"осталось запросов: {_LAST_RL['x-ratelimit-remaining-requests']} из "
+             f"{_LAST_RL.get('x-ratelimit-limit-requests', '?')} (сброс {_LAST_RL.get('x-ratelimit-reset-requests', '?')})")
+        if _LAST_RL.get("x-ratelimit-remaining-tokens"):
+            s += (f"; токенов окна: {_LAST_RL['x-ratelimit-remaining-tokens']}/{_LAST_RL.get('x-ratelimit-limit-tokens', '?')} "
+                  f"(сброс {_LAST_RL.get('x-ratelimit-reset-tokens', '?')})")
+        if c.get("ts"):
+            age = int(time.time() - c["ts"])
+            s += f" · данные {age // 60} мин назад" if age >= 60 else " · данные только что"
+        return s
+    if label == "gemini":
+        model = c.get("model", "")
+        lim = next((v for k, v in _GEMINI_FREE.items() if k in model), "см. тариф Google")
+        return f"наш расход: {len(c.get('min', []))} зап/мин · {len(c.get('day', []))} зап/сутки (тариф: {lim})"
+    if label == "cheapdev":
+        try:
+            import db
+
+            used, pack = db.tokens_used_total(), db.TOKEN_PACK
+            left = db.tokens_remaining()
+            pct = round(used / pack * 100) if pack else 0
+            return f"пак токенов: ~{left:,} осталось ({pct}% израсходовано)".replace(",", " ")
+        except Exception:
+            return "остаток пакa: /tokens"
+    return f"наш расход: {len(c.get('min', []))} зап/мин · {len(c.get('day', []))} зап/сутки"
+
+
+def tiers_quota_text() -> str:
+    """Команда 1: лимиты в разрезе уровней Flash/Neon/Carbon."""
+    import html as _h
+
+    out = ["📊 <b>Лимиты по уровням</b>"]
+    for tid, t in config.TIERS.items():
+        chain = provider_chain(tid)
+        act = healthy_chain(tid)
+        active = act[0][3] if act else "—"
+        out.append(f"\n<b>{t['emoji']} {t['label']}</b> ({t['mult']}) — сейчас отвечает: <b>{_h.escape(active)}</b>")
+        for base, key, model, label in chain:
+            mark = "▸" if label == active else "·"
+            pause = " ⏳пауза" if _PROV_COOLDOWN.get(label, 0) > time.monotonic() else ""
+            out.append(f"{mark} {_h.escape(label)} · <code>{_h.escape(model)}</code>{pause}")
+            out.append(f"   {_rl_line(label)}")
+    return "\n".join(out)
+
+
+def keys_quota_text() -> str:
+    """Команда 2: лимиты в разрезе каждого ключа."""
+    import html as _h
+
+    seen: dict[str, tuple[str, str, dict]] = {}
+    for tid, t in config.TIERS.items():
+        for base, key, model, label in provider_chain(tid):
+            if label not in seen:
+                seen[label] = (base, key, {})
+            seen[label][2][tid] = model
+    out = ["🔑 <b>Лимиты по ключам</b>"]
+
+    def _mask(k: str) -> str:
+        return f"{_h.escape(k[:6])}…{_h.escape(k[-4:])}" if k and len(k) > 12 else "—"
+
+    for label, (base, key, models) in seen.items():
+        c = _COUNTS.get(label, {})
+        out.append(f"\n<b>{_h.escape(label)}</b> · ключ <code>{_mask(key)}</code>")
+        out.append("   " + ", ".join(f"{config.TIERS[tid]['emoji']} <code>{_h.escape(m)}</code>" for tid, m in models.items()))
+        out.append(f"   {_rl_line(label)}")
+        extra = []
+        if c.get("ok"):
+            extra.append(f"успешных за сутки: {c['ok']}")
+        if c.get("fail"):
+            extra.append(f"сбоев: {c['fail']}" + (f", последний: «{_h.escape(c['err'])}»" if c.get("err") else ""))
+        if _PROV_COOLDOWN.get(label, 0) > time.monotonic():
+            extra.append("⏳ на паузе после сбоя")
+        if extra:
+            out.append("   " + " · ".join(extra))
+    out.append("\nGroq — живые заголовки API (обновляются с каждым ответом); Google остаток не отдаёт — наш расход; "
+               "cheapdev — учёт пакa токенов бота.")
+    return "\n".join(out)
+
+
+
 
 async def chat(
     prompt: str,
@@ -261,10 +384,12 @@ async def chat(
         try:
             data = await _post_chat(base, key, {"model": model, "messages": messages})
             prov_ok(label)
+            prov_track(label, model, ok=True)
             return data["choices"][0]["message"]["content"]
         except (ProviderError, ProviderNotConfigured) as e:
             last_err = e
             prov_fail(label)
+            prov_track(label, model, ok=False, err=str(e))
             logging.warning("провайдер %s (tier=%s) упал: %s — пробую следующий", label, tier, e)
             continue
     raise last_err or ProviderError("Все провайдеры пула недоступны")
@@ -320,10 +445,12 @@ async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
         try:
             out = await _vision((base, key, model), instruction, image_bytes, memory, history=history)
             prov_ok(label)
+            prov_track(label, model, ok=True)
             return out
         except (ProviderError, ProviderNotConfigured) as e:
             last_err = e
             prov_fail(label)
+            prov_track(label, model, ok=False, err=str(e))
             logging.warning("vision: провайдер %s упал: %s — следующий", label, e)
             continue
     raise last_err or ProviderError("Все провайдеры пула недоступны")

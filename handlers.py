@@ -1541,6 +1541,24 @@ async def adm_settokens(message: Message):
     )
 
 
+@router.message(Command("tiers"))
+async def adm_tiers(message: Message):
+    """Команда 1: сколько осталось на Flash/Neon/Carbon (кто отвечает и его лимит)."""
+    if not _admin(message):
+        return
+    from providers.qwen import tiers_quota_text
+    await message.answer(tiers_quota_text())
+
+
+@router.message(Command("keys"))
+async def adm_keys(message: Message):
+    """Команда 2: остаток лимита отдельно по каждому ключу."""
+    if not _admin(message):
+        return
+    from providers.qwen import keys_quota_text
+    await message.answer(keys_quota_text())
+
+
 @router.message(Command("apis"))
 async def adm_apis(message: Message):
     if not _admin(message):
