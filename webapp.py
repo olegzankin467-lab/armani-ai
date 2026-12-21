@@ -254,7 +254,17 @@ async def oauth_start(request: web.Request) -> web.StreamResponse:
 
 
 async def oauth_callback(request: web.Request) -> web.Response:
-    if request.query.get("error"):
+    err = request.query.get("error")
+    if err == "access_denied":
+        return _oauth_page(
+            "Доступ заблокирован Google",
+            "Приложение в режиме «Testing», а твой аккаунт не в списке тестировщиков.<br><br>"
+            "Фикс за 1 минуту: Google Cloud Console → «Экран согласия OAuth» → "
+            "кнопка <b>PUBLISH APP</b> (Опубликовать приложение).<br><br>"
+            "Затем вернись в бот и жми «Войти через Google» ещё раз.",
+            ok=False,
+        )
+    if err:
         return _oauth_page("Отменено", "Ты отклонил доступ. Привязка не выполнена.", ok=False)
     code = request.query.get("code", "")
     state = request.query.get("state", "")
