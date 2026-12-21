@@ -7,6 +7,8 @@
 
 import asyncio
 import base64
+import logging
+import time
 import html as _html
 import re as _re
 import urllib.parse as _up
@@ -138,12 +140,98 @@ def effective_text_key() -> str:
     return config.API_KEY
 
 
-def route_for(tier: str) -> tuple[str, str, str]:
-    """(base_url, api_key, model) для уровня flash/neon/carbon."""
+_PROV_COOLDOWN: dict[str, float] = {}  # label -> до какого момента провайдер на паузе
+
+
+def _db_extra_providers() -> list[dict]:
+    """Провайдеры, добавленные админом через /addapi (JSON в настройках бота)."""
+    try:
+        import json as _json
+
+        import db
+
+        raw = db.admin_get_setting("extra_providers")
+        data = _json.loads(raw) if raw else []
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_extra_providers(items: list[dict]) -> None:
+    import json as _json
+
+    import db
+
+    db.admin_set_setting("extra_providers", _json.dumps(items, ensure_ascii=False))
+
+
+def provider_chain(tier: str) -> list[tuple[str, str, str, str]]:
+    """Пул (base, key, model, label) для уровня: /addapi-провайдеры → Gemini → cheapdev.
+    Один API может обслуживать несколько уровней; у каждого уровня своё имя модели."""
     t = config.TIERS.get(tier) or config.TIERS[config.DEFAULT_TIER]
-    if config.GEMINI_READY:
-        return config.GEMINI_BASE, config.GEMINI_API_KEY, t["gemini"]
-    return config.TEXT_API_BASE, effective_text_key(), t["qwen"]
+    out: list[tuple[str, str, str, str]] = []
+    seen: set[str] = set()
+    for p in _db_extra_providers():
+        base, key, label = (p.get("base") or "").rstrip("/"), p.get("key") or "", p.get("label") or ""
+        model = (p.get("models") or {}).get(tier)
+        if base and key and model and label and label not in seen:
+            out.append((base, key, model, label))
+            seen.add(label)
+    if config.GEMINI_READY and "gemini" not in seen:
+        out.append((config.GEMINI_BASE, config.GEMINI_API_KEY, t["gemini"], "gemini"))
+    if config.TEXT_READY and "cheapdev" not in seen:
+        out.append((config.TEXT_API_BASE, effective_text_key(), t["qwen"], "cheapdev"))
+    return out
+
+
+def healthy_chain(tier: str) -> list[tuple[str, str, str, str]]:
+    """Цепочка без провайдеров на кулдауне; если на паузе все — вернуть всю (последняя надежда)."""
+    chain = provider_chain(tier)
+    alive = [r for r in chain if _PROV_COOLDOWN.get(r[3], 0) <= time.monotonic()]
+    return alive or chain
+
+
+def route_for(tier: str) -> tuple[str, str, str]:
+    """Первый живой провайдер уровня: (base, api_key, model)."""
+    chain = healthy_chain(tier)
+    if not chain:
+        raise ProviderNotConfigured()
+    return chain[0][0], chain[0][1], chain[0][2]
+
+
+def prov_fail(label: str) -> None:
+    """Провайдер упал — пауза 90с, трафик уходит к следующему."""
+    _PROV_COOLDOWN[label] = time.monotonic() + 90
+
+
+def prov_ok(label: str) -> None:
+    _PROV_COOLDOWN.pop(label, None)
+
+
+def pool_status() -> str:
+    """Человеко-читаемый статус пула для /apis."""
+    import html as _html
+
+    now = time.monotonic()
+    extras = _db_extra_providers()
+    lines = ["🔗 <b>Пул нейросетей</b> (автопереключение при сбоях)\n"]
+    order = [p["label"] for p in extras] + (["gemini"] if config.GEMINI_READY else []) + (["cheapdev"] if config.TEXT_READY else [])
+    for tier_id, t in config.TIERS.items():
+        rows = []
+        for lbl in order:
+            cd = _PROV_COOLDOWN.get(lbl, 0)
+            mark = "⏳" if cd > now else "✓"
+            if lbl == "gemini":
+                model = t["gemini"]
+            elif lbl == "cheapdev":
+                model = t["qwen"]
+            else:
+                model = (next(p for p in extras if p["label"] == lbl)["models"] or {}).get(tier_id) or "—"
+            rows.append(f"  {mark} {_html.escape(lbl)} · <code>{_html.escape(str(model))}</code>")
+        lines.append(f"\n<b>{t['emoji']} {t['label']}</b> ({t['mult']}):\n" + "\n".join(rows))
+    lines.append("\nПриоритет: сверху вниз → при сбое запрос уходит ниже автоматически.")
+    return "\n".join(lines)
+
 
 
 async def chat(
@@ -154,22 +242,27 @@ async def chat(
     tier: str = "flash",
 ) -> str:
     """Диалог с учётом памяти (инструкций), истории и выбранного уровня модели."""
-    if not config.TEXT_READY and not config.GEMINI_READY:
+    chain = healthy_chain(tier)
+    if not chain:
         raise ProviderNotConfigured()
 
-    base, key, model = route_for(tier)
     messages: list[dict] = [{"role": "system", "content": _system(mode, memory)}]
     if history:
         messages.extend(history)
     messages.append({"role": "user", "content": prompt})
 
-    url = f"{base}/chat/completions"
-    payload = {"model": model, "messages": messages}
-    data = await _post_chat(base, key, payload)
-    try:
-        return data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError) as e:
-        raise ProviderError(f"Неожиданный ответ модели: {data}") from e
+    last_err: Exception | None = None
+    for base, key, model, label in chain:
+        try:
+            data = await _post_chat(base, key, {"model": model, "messages": messages})
+            prov_ok(label)
+            return data["choices"][0]["message"]["content"]
+        except (ProviderError, ProviderNotConfigured) as e:
+            last_err = e
+            prov_fail(label)
+            logging.warning("провайдер %s (tier=%s) упал: %s — пробую следующий", label, tier, e)
+            continue
+    raise last_err or ProviderError("Все провайдеры пула недоступны")
 
 
 async def _vision(
@@ -206,6 +299,26 @@ async def _vision(
         raise ProviderError(f"Неожиданный ответ модели: {data}") from e
 
 
+async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
+                       tier: str = "flash", history: list[dict] | None = None) -> str:
+    """Vision через пул: провайдер упал → пробуем следующий."""
+    chain = healthy_chain(tier)
+    if not chain:
+        raise ProviderNotConfigured()
+    last_err: Exception | None = None
+    for base, key, model, label in chain:
+        try:
+            out = await _vision((base, key, model), instruction, image_bytes, memory, history=history)
+            prov_ok(label)
+            return out
+        except (ProviderError, ProviderNotConfigured) as e:
+            last_err = e
+            prov_fail(label)
+            logging.warning("vision: провайдер %s упал: %s — следующий", label, e)
+            continue
+    raise last_err or ProviderError("Все провайдеры пула недоступны")
+
+
 async def analyze_photo(
     image_bytes: bytes,
     question: str,
@@ -215,7 +328,7 @@ async def analyze_photo(
 ) -> str:
     """Анализ фото (vision) С КОНТЕКСТОМ диалога: подпись интерпретируется
     с учётом последних сообщений, а не в вакууме."""
-    if not config.TEXT_READY and not config.GEMINI_READY:
+    if not provider_chain("flash"):
         raise ProviderNotConfigured()
     if history:
         ctx_note = (
@@ -225,13 +338,13 @@ async def analyze_photo(
             "Не угадывай «что хотел спросить» — отвечай по делу в контексте.\n\n"
         )
         question = ctx_note + (question or "Опиши, что на изображении.")
-    return await _vision(route_for(tier), question, image_bytes, memory, history=history)
+    return await _vision_pool(image_bytes, question, memory, tier, history)
 
 
 async def transform_prompt(image_bytes: bytes, instruction: str, memory: str = "") -> str:
     """Vision превращает фото + инструкцию в детальный АНГЛИЙСКИЙ промпт (как на сайте:
     текстовая модель — «промпт-режиссёр»: переводит на EN и разворачивает детали)."""
-    if not config.TEXT_READY and not config.GEMINI_READY:
+    if not provider_chain("flash"):
         raise ProviderNotConfigured()
     instruction = (
         f"The user sent a photo and an instruction in Russian: «{instruction}».\n\n"
@@ -241,7 +354,7 @@ async def transform_prompt(image_bytes: bytes, instruction: str, memory: str = "
         "the instruction to this scene, preserving the subject's identity and key details. "
         "Reply with the prompt only, no introductions, no quotes."
     )
-    return await _vision(route_for("flash"), instruction, image_bytes, memory)
+    return await _vision_pool(image_bytes, instruction, memory, "flash")
 
 
 # ------------------------------------------------------- общее для async-задач
@@ -402,7 +515,7 @@ async def refine_image_prompt(prompt: str, history: list[dict], memory: str = ""
     его в самостоятельный детальный промпт с учётом последних сообщений диалога."""
     if not history:
         return prompt
-    if not config.TEXT_READY and not config.GEMINI_READY:
+    if not provider_chain("flash"):
         return prompt
     ctx = "\n".join(f"[{m['role']}] {m['content'][:200]}" for m in history[-6:])
     try:
@@ -976,7 +1089,7 @@ async def search_answer(query: str, memory: str = "", tier: str = "flash") -> tu
 
     Возвращает (ответ, использованные_источники).
     """
-    if not config.TEXT_READY and not config.GEMINI_READY:
+    if not provider_chain("flash"):
         raise ProviderNotConfigured()
 
     results = await web_search(query)

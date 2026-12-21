@@ -851,9 +851,13 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
     global _dr_calls
     _dr_calls = 0
     steps_log: list[str] = []
-    from providers.qwen import route_for
+    from providers.qwen import healthy_chain, prov_fail, prov_ok
 
-    base, key, model = route_for(tier)
+    chain = healthy_chain(tier)
+    if not chain:
+        from providers.qwen import ProviderNotConfigured
+        raise ProviderNotConfigured()
+    base, key, model, prov_label = chain[0]
     url = f"{base}/chat/completions"
     deadline = time.monotonic() + 150  # бюджет всего прогона (шлюз по вечерам медленный)
     extra_used = 0  # спас-шаги на случай «код текстом»
@@ -880,7 +884,16 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
                     log.warning("API exception (шаг %s, попытка %s): %s", step, attempt, e)
                 await asyncio.sleep(6)
             if data is None:
-                break  # шлюз стабильно болеет → форс-финал с накопленным
+                # шлюз стабильно болеет → переключаемся на следующий провайдер пула
+                prov_fail(prov_label)
+                nxt = [r for r in healthy_chain(tier) if r[3] != prov_label]
+                if nxt and time.monotonic() < deadline - 20:
+                    base, key, model, prov_label = nxt[0]
+                    url = f"{base}/chat/completions"
+                    steps_log.append(f"🔀 провайдер {prov_label} заболел — переключился на резервный")
+                    continue
+                break  # резервов нет или время вышло → форс-финал с накопленным
+            prov_ok(prov_label)
             try:
                 used = (data.get("usage") or {}).get("total_tokens") or 0
                 if used:

@@ -1541,6 +1541,115 @@ async def adm_settokens(message: Message):
     )
 
 
+@router.message(Command("apis"))
+async def adm_apis(message: Message):
+    if not _admin(message):
+        return
+    from providers.qwen import pool_status
+    await message.answer(pool_status())
+
+
+@router.message(Command("addapi"))
+async def adm_addapi(message: Message):
+    """Добавить провайдера в пул: /addapi <base> <ключ> <модель> [имя].
+    Модель ставится на все уровни; уточнить: /setmodel имя tier модель."""
+    if not _admin(message):
+        return
+    import json as _json
+    import httpx as _httpx
+    from urllib.parse import urlparse as _urlparse
+    from providers.qwen import _db_extra_providers, _save_extra_providers, healthy_chain
+
+    parts = (message.text or "").split()
+    if len(parts) not in (4, 5):
+        await message.answer(
+            "Формат: <code>/addapi base ключ модель [имя]</code>\n\n"
+            "Примеры:\n"
+            "<code>/addapi https://generativelanguage.googleapis.com/v1beta/openai AIza… gemini-3.8-flash</code>\n"
+            "<code>/addapi https://api.x.ai/v1 xai-… grok-4-fast grok</code>\n\n"
+            "▸ Провайдер встаёт ПЕРВЫМ в пул на всех уровнях (Flash/Neon/Carbon)\n"
+            "▸ Модель на конкретный уровень: <code>/setmodel имя tier модель</code>\n"
+            "▸ Список пула: /apis · удалить: <code>/delapi имя</code>"
+        )
+        return
+    base, key, model = parts[1].rstrip("/"), parts[2], parts[3]
+    label = parts[4] if len(parts) == 5 else _urlparse(base).netloc.split(".")[0]
+    if not base.startswith("http"):
+        await message.answer("✕ base должен начинаться с http(s)://")
+        return
+    status: Message = await message.answer("⏳ Проверяю провайдера тестовым запросом…")
+    try:
+        async with _httpx.AsyncClient(timeout=30) as c:
+            r = await c.post(
+                f"{base}/chat/completions",
+                json={"model": model, "messages": [{"role": "user", "content": "пинг"}], "max_tokens": 16},
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            )
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:120]}")
+        answer = (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
+    except Exception as e:
+        await status.edit_text(f"✕ Провайдер не отвечает: {html.escape(str(e)[:180])}")
+        return
+    extras = [p_ for p_ in _db_extra_providers() if p_["label"] != label]
+    extras.insert(0, {"label": label, "base": base, "key": key,
+                      "models": {"flash": model, "neon": model, "carbon": model}})
+    _save_extra_providers(extras)
+    tiers_now = {t: healthy_chain(t)[0][3] for t in ("flash", "neon", "carbon")}
+    await status.edit_text(
+        f"✓ Провайдер <b>{html.escape(label)}</b> добавлен и отвечает «{html.escape(str(answer)[:40])}»\n"
+        f"▸ Модель <code>{html.escape(model)}</code> на всех уровнях (уточнить: /setmodel)\n"
+        f"▸ Сейчас первый в цепочке: {', '.join(f'{t}→{l}' for t, l in tiers_now.items())}"
+    )
+
+
+@router.message(Command("setmodel"))
+async def adm_setmodel(message: Message):
+    """Уточнить модель провайдера на уровне: /setmodel <имя> <flash|neon|carbon> <модель>."""
+    if not _admin(message):
+        return
+    from providers.qwen import _db_extra_providers, _save_extra_providers
+
+    parts = (message.text or "").split()
+    if len(parts) != 4:
+        await message.answer("Формат: <code>/setmodel имя tier модель</code> (tier: flash/neon/carbon)")
+        return
+    label, tier, model = parts[1], parts[2], parts[3]
+    if tier not in ("flash", "neon", "carbon"):
+        await message.answer("✕ tier должен быть flash, neon или carbon")
+        return
+    extras = _db_extra_providers()
+    for p_ in extras:
+        if p_["label"] == label:
+            p_.setdefault("models", {})[tier] = model
+            _save_extra_providers(extras)
+            await message.answer(
+                f"✓ {html.escape(label)} · {tier} → <code>{html.escape(model)}</code>\n"
+                f"Модели уровня: {html.escape(str(p_['models']))}"
+            )
+            return
+    await message.answer(f"✕ Провайдер «{html.escape(label)}» не найден. Список: /apis")
+
+
+@router.message(Command("delapi"))
+async def adm_delapi(message: Message):
+    if not _admin(message):
+        return
+    from providers.qwen import _db_extra_providers, _save_extra_providers
+
+    parts = (message.text or "").split()
+    if len(parts) != 2:
+        await message.answer("Формат: <code>/delapi имя</code> (список имён: /apis)")
+        return
+    extras = _db_extra_providers()
+    left = [p_ for p_ in extras if p_["label"] != parts[1]]
+    if len(left) == len(extras):
+        await message.answer(f"✕ «{html.escape(parts[1])}» не найден. Список: /apis")
+        return
+    _save_extra_providers(left)
+    await message.answer(f"✓ Провайдер «{html.escape(parts[1])}» удалён из пула")
+
+
 @router.message(Command("invite"))
 async def adm_invite(message: Message):
     """Одноразовая ссылка: при новом /invite прежняя (неиспользованная) гаснет."""
