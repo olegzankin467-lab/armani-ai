@@ -126,9 +126,7 @@ def _describe_error(payload: dict) -> str:
 # ------------------------------------------------------------------ текст/код
 
 def effective_text_key() -> str:
-    """Действующий ключ текстовой нейросети (с учётом замены через /addkey)."""
-    if config.GEMINI_READY:
-        return config.GEMINI_API_KEY
+    """Ключ cheapdev (с учётом замены через /addkey). Gemini/Groq берутся из env отдельно."""
     try:
         import db
 
@@ -179,6 +177,8 @@ def provider_chain(tier: str) -> list[tuple[str, str, str, str]]:
             seen.add(label)
     if config.GEMINI_READY and "gemini" not in seen:
         out.append((config.GEMINI_BASE, config.GEMINI_API_KEY, t["gemini"], "gemini"))
+    if config.GROQ_READY and "groq" not in seen:
+        out.append((config.GROQ_BASE, config.GROQ_API_KEY, t["groq"], "groq"))
     if config.TEXT_READY and "cheapdev" not in seen:
         out.append((config.TEXT_API_BASE, effective_text_key(), t["qwen"], "cheapdev"))
     return out
@@ -215,7 +215,10 @@ def pool_status() -> str:
     now = time.monotonic()
     extras = _db_extra_providers()
     lines = ["🔗 <b>Пул нейросетей</b> (автопереключение при сбоях)\n"]
-    order = [p["label"] for p in extras] + (["gemini"] if config.GEMINI_READY else []) + (["cheapdev"] if config.TEXT_READY else [])
+    order = ([p["label"] for p in extras]
+             + (["gemini"] if config.GEMINI_READY else [])
+             + (["groq"] if config.GROQ_READY else [])
+             + (["cheapdev"] if config.TEXT_READY else []))
     for tier_id, t in config.TIERS.items():
         rows = []
         for lbl in order:
@@ -223,6 +226,8 @@ def pool_status() -> str:
             mark = "⏳" if cd > now else "✓"
             if lbl == "gemini":
                 model = t["gemini"]
+            elif lbl == "groq":
+                model = t["groq"]
             elif lbl == "cheapdev":
                 model = t["qwen"]
             else:
@@ -299,10 +304,15 @@ async def _vision(
         raise ProviderError(f"Неожиданный ответ модели: {data}") from e
 
 
+_VISION_LABELS = {"gemini", "cheapdev"}  # у groq нет vision-моделей
+
+
 async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
                        tier: str = "flash", history: list[dict] | None = None) -> str:
     """Vision через пул: провайдер упал → пробуем следующий."""
-    chain = healthy_chain(tier)
+    chain = [r for r in healthy_chain(tier) if r[3] in _VISION_LABELS]
+    if not chain:
+        chain = healthy_chain(tier)  # совсем без vision-провайдеров — пробуем всех
     if not chain:
         raise ProviderNotConfigured()
     last_err: Exception | None = None

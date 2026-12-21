@@ -19,6 +19,9 @@ TEXT_MODEL: str = os.getenv("TEXT_MODEL", "qwen3.8-flash")
 # --- Gemini (опционально): если задан ключ — уровни моделей идут через Gemini ---
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_BASE: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_READY: bool = bool(GROQ_API_KEY)
+GROQ_BASE: str = "https://api.groq.com/openai/v1"
 GEMINI_READY: bool = bool(GEMINI_API_KEY)
 
 # --- Уровни моделей (пользователь сам выбирает, сколько токенов потратить) ---
@@ -29,7 +32,8 @@ TIERS: dict = {
         "desc": "быстрый и экономный — для повседневных вопросов",
         "mult": "×1",
         "qwen": "qwen3.8-flash",
-        "gemini": "gemini-3.8-flash",
+        "gemini": "gemini-flash-latest",
+        "groq": "qwen/qwen3.8-27b",
     },
     "neon": {
         "label": "Neon",
@@ -37,7 +41,8 @@ TIERS: dict = {
         "desc": "умнее и креативнее — для сложных задач",
         "mult": "×2",
         "qwen": "qwen3.8-max",
-        "gemini": "gemini-4-neon",
+        "gemini": "gemini-flash-latest",
+        "groq": "qwen/qwen3.8-27b",
     },
     "carbon": {
         "label": "Carbon",
@@ -45,7 +50,8 @@ TIERS: dict = {
         "desc": "максимальное качество и глубокие рассуждения",
         "mult": "×9",
         "qwen": "qwen4-max",
-        "gemini": "gemini-4-carbon",
+        "gemini": "gemini-pro-latest",
+        "groq": "openai/gpt-oss-120b",
     },
 }
 DEFAULT_TIER: str = "flash"
