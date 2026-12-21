@@ -493,15 +493,8 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject)
             return
     row = db.ensure_user(uid)
     await message.answer(
-        "🏷 <b>Добро пожаловать в ARMANI AI</b>!\n"
-        + f"Привет, {html.escape(message.from_user.first_name or '')} — твой ИИ-ассистент и автономный агент.\n\n"
-        + "› 📝 <b>Текст и код</b> — ответы, код, понимание опечаток\n"
-        + "› 🖼 <b>Картинки</b> — генерация и перерисовка фото\n"
-        + "› 🤖 <b>Агент</b> — сайты, поиск с цитатами, файлы, документы\n"
-        + "› 🧠 <b>Память</b> — помнит тебя между чатами\n"
-        + "› 🔗 <b>Сервисы</b> — GitHub, Gmail, Google Drive\n\n"
-        + f"⚡ Работает 24/7 в облаке · {status_line(row)}\n\n"
-        + "<i>Выбери режим или просто напиши запрос:</i>",
+        f"<b>ARMANI AI</b> · привет, {html.escape(message.from_user.first_name or '')}\n"
+        f"{status_line(row)}\n\nВыбери режим:",
         reply_markup=main_menu(),
     )
 
@@ -1689,7 +1682,20 @@ async def cb_filesui(cb: CallbackQuery):
 async def cb_svcopen(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await cb.answer()
-    await cmd_services(cb.message)
+    try:
+        await cb.message.edit_text(
+            "🔗 <b>Привязанные сервисы</b>\n\n"
+            "Аккаунты агент использует сам при задачах.\n\n"
+            "› 🐙 GitHub — репозитории, файлы, коммиты\n"
+            "› 📧 Gmail — чтение, поиск, отправка писем\n"
+            "› 📁 Google Drive — файлы в твою папку",
+            reply_markup=_services_kb(cb.from_user.id),
+        )
+    except TelegramBadRequest:
+        await cb.message.answer(
+            "🔗 <b>Привязанные сервисы</b>",
+            reply_markup=_services_kb(cb.from_user.id),
+        )
 
 
 @router.callback_query(F.data == "svc:noop")
