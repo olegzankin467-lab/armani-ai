@@ -35,16 +35,16 @@ async def _post_chat(base: str, key: str, payload: dict) -> dict:
             async with httpx.AsyncClient(timeout=240) as client:
                 r = await client.post(url, json=payload, headers=_headers(key))
         except httpx.TimeoutException as e:
-            # зависший запрос — повтор (частая временная вялость реселлера)
+            # зависший запрос — один быстрый повтор, дальше каскад уведёт к резерву
             last = f"Тайм-аут запроса к нейросети ({type(e).__name__})"
-            if attempt < 2:
-                await asyncio.sleep(5)
+            if attempt < 1:
+                await asyncio.sleep(3)
                 continue
             raise ProviderError(last)
         except httpx.HTTPError as e:
             last = f"Сетевая ошибка ({type(e).__name__})"
-            if attempt < 2:
-                await asyncio.sleep(5)
+            if attempt < 1:
+                await asyncio.sleep(3)
                 continue
             raise ProviderError(last)
         note_ratelimit(dict(r.headers))
@@ -63,8 +63,12 @@ async def _post_chat(base: str, key: str, payload: dict) -> dict:
                 pass
             return data
         last = f"HTTP {r.status_code}: {r.text[:250]}"
-        if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-            await asyncio.sleep(6)
+        if r.status_code == 429:
+            # квота окна исчерпана — ретраи бессмысленны (сброс через минуты),
+            # каскад мгновенно уводит запрос к следующему провайдеру
+            raise ProviderError(last)
+        if r.status_code in (500, 502, 503, 504) and attempt < 1:
+            await asyncio.sleep(3)
             continue
         raise ProviderError(last)
     raise ProviderError(last)
@@ -275,7 +279,11 @@ def prov_track(label: str, model: str = "", ok: bool = True, err: str = "") -> N
         c["err"] = err[:140]
 
 
-_GEMINI_FREE = {"flash-latest": "10 зап/мин · 250 зап/сутки", "pro-latest": "5 зап/мин · 100 зап/сутки"}
+_GEMINI_FREE = {  # порядок важен: flash-lite проверяется ДО flash
+    "flash-lite": "15 зап/мин · 1500 зап/сутки",
+    "flash": "10 зап/мин · 250 зап/сутки",
+    "pro": "5 зап/мин · 100 зап/сутки",
+}
 
 
 def _rl_line(label: str) -> str:

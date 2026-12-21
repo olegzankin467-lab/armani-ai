@@ -6,6 +6,7 @@
 """
 
 import asyncio
+import logging
 import html
 import re
 import time
@@ -1260,12 +1261,16 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext):
         await _send_picture(message, status, img_bytes, model, instr)
         await state.clear()
     except ProviderError as e:
+        logging.warning("Каскад картинок исчерпан: %s", e)
         await status.edit_text(
-            f"✕ Не получилось:\n<code>{html.escape(str(e)[:400])}</code>"
+            "🎨 Все генераторы картинок сейчас перегружены.\n"
+            "Попробуй ещё раз через пару минут — обычно это помогает."
         )
     except Exception as e:
+        logging.warning("Сбой в режиме картинки: %s", e)
         await status.edit_text(
-            f"✕ Что-то сломалось: <code>{html.escape(str(e)[:300])}</code>"
+            "🎨 Что-то пошло не так при рисовании. Попробуй ещё раз — "
+            "если повторится, нажми 🆕 Новый чат и отправь запрос заново."
         )
 
 
@@ -1293,12 +1298,15 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None):
             await _send_html(message, p)
         await _follow_up(message)
     except ProviderError as e:
+        logging.warning("Vision-каскад исчерпан: %s", e)
         await status.edit_text(
-            f"✕ Не удалось проанализировать фото:\n<code>{html.escape(str(e)[:400])}</code>"
+            "🔍 Нейросети сейчас перегружены, не получилось рассмотреть фото.\n"
+            "Отправь его ещё раз через минуту."
         )
     except Exception as e:
+        logging.warning("Сбой анализа фото: %s", e)
         await status.edit_text(
-            f"✕ Что-то сломалось: <code>{html.escape(str(e)[:300])}</code>"
+            "🔍 Что-то пошло не так с фото. Попробуй отправить его ещё раз."
         )
 
 
@@ -1382,12 +1390,16 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
     except ProviderNotConfigured:
         await status.edit_text("⚙️ Нейросеть ещё не подключена: админ не добавил API-ключ.")
     except ProviderError as e:
+        logging.warning("Пул исчерпан: %s", e)
         await status.edit_text(
-            f"✕ Ошибка генерации:\n<code>{html.escape(str(e)[:500])}</code>"
+            "⏳ Все нейросети сейчас перегружены.\n"
+            "Отправь запрос ещё раз через минуту — отвечу как обычно."
         )
     except Exception as e:
+        logging.warning("Сбой обработки запроса: %s", e)
         await status.edit_text(
-            f"✕ Что-то сломалось: <code>{html.escape(str(e)[:300])}</code>"
+            "⏳ Секунда тишины — сервис задумался.\n"
+            "Попробуй отправить сообщение ещё раз."
         )
 
 

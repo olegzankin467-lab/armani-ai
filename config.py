@@ -32,7 +32,7 @@ TIERS: dict = {
         "desc": "быстрый и экономный — для повседневных вопросов",
         "mult": "×1",
         "qwen": "qwen3.8-flash",
-        "gemini": "gemini-flash-latest",
+        "gemini": "gemini-flash-lite-latest",
         "groq": "qwen/qwen3.8-27b",
     },
     "neon": {
