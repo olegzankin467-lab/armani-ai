@@ -42,6 +42,7 @@ from providers import (
     chat,
     create_image,
     refine_image_prompt,
+    transcribe_voice,
     transform_prompt,
 )
 
@@ -1404,6 +1405,43 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
 
 
 # ------------------------------------------------- фото вне режимов = анализ
+
+@router.message(F.voice | F.audio)
+async def on_voice(message: Message, state: FSMContext, bot: Bot):
+    """Голосовые и аудио → whisper распознаёт → работает как обычный текстовый запрос."""
+    row = db.ensure_user(message.from_user.id)
+    status: Message = await message.answer("🎙 Слушаю…")
+    try:
+        f = message.voice or message.audio
+        tg_file = await bot.get_file(f.file_id)
+        buf = await bot.download_file(tg_file.file_path)
+        raw = buf.read()
+        data = await raw if asyncio.iscoroutine(raw) else raw
+        mime = getattr(f, "mime_type", None) or "audio/ogg"
+        txt = await run_with_eta(
+            status,
+            transcribe_voice(data, mime),
+            total=25,
+            label="🎙 Распознаю речь",
+        )
+        if not (txt or "").strip().strip(".,!?—-… «»\"'"):
+            await status.edit_text("🎙 Не разобрал речь — скажи ещё раз, чуть ближе к микрофону.")
+            return
+        await status.edit_text(f"🎙 Ты сказал: «{html.escape(txt[:180])}»")
+        msg2 = message.model_copy(update={"text": txt, "voice": None, "audio": None})
+        await state.set_state(Wait.prompt)
+        await state.update_data(mode="text")
+        db.set_mode(message.from_user.id, "text")
+        await on_prompt(msg2, state, bot)
+    except ProviderNotConfigured:
+        await status.edit_text("🎙 Распознавание речи недоступно — напиши запрос текстом.")
+    except ProviderError as e:
+        logging.warning("STT каскад исчерпан: %s", e)
+        await status.edit_text("🎙 Не получилось разобрать речь. Попробуй ещё раз или напиши текстом.")
+    except Exception as e:
+        logging.warning("Сбой обработки голосового: %s", e)
+        await status.edit_text("🎙 Что-то пошло не так с голосовым. Напиши запрос текстом — отвечу как обычно.")
+
 
 @router.message(F.photo)
 async def on_photo(message: Message, state: FSMContext, bot: Bot):

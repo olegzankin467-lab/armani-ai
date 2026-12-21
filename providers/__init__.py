@@ -8,6 +8,7 @@ from .qwen import (
     create_image,
     effective_text_key,
     refine_image_prompt,
+    transcribe_voice,
     search_answer,
     transform_prompt,
 )

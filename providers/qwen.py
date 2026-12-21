@@ -718,6 +718,25 @@ async def create_image(prompt: str, ref_image: bytes | None = None) -> tuple[byt
 
 # ----------------------------------------------------------------------- видео
 
+# ------------------------------------------------------------------ голос → текст (STT)
+
+async def transcribe_voice(data: bytes, mime: str = "audio/ogg") -> str:
+    """Распознавание речи: Groq whisper-large-v3 (бесплатный тариф). Возвращает текст."""
+    if not config.GROQ_READY:
+        raise ProviderNotConfigured()
+    import io
+
+    async with httpx.AsyncClient(timeout=90) as c:
+        r = await c.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {config.GROQ_API_KEY}"},
+            files={"file": ("voice.ogg", io.BytesIO(data), mime)},
+            data={"model": "whisper-large-v3", "response_format": "json", "temperature": "0"},
+        )
+    if r.status_code != 200:
+        raise ProviderError(f"STT HTTP {r.status_code}: {r.text[:150]}")
+    return (r.json().get("text") or "").strip()
+
 # ------------------------------------------------------------------ поиск в интернете
 
 async def web_search(query: str) -> list[dict]:
