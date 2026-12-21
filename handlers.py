@@ -1304,7 +1304,7 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None):
 
 # ------------------------------------------------------------------ генерация
 
-@router.message(Wait.prompt)
+@router.message(Wait.prompt, ~F.text.startswith("/"))
 async def on_prompt(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     mode = data.get("mode", "text")
