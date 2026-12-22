@@ -458,7 +458,17 @@ def chats_token_uid(token: str) -> int | None:
     return ent[0]
 
 
-def _chats_body(uid: int, view_id: int | None = None) -> tuple[str, int, int, int]:
+def _tabs_html(uid: int, view_id: int) -> str:
+    chats = db.list_chats(uid, limit=10)
+    tabs = []
+    for c in chats:
+        t = html.escape(str(c["title"])[:22])
+        sel = " sel" if c["id"] == view_id else ""
+        tabs.append(f"<div class='tab{sel}' data-id='{c['id']}' onclick='openChat(this)'>{t}</div>")
+    return "".join(tabs)
+
+
+def _chats_body(uid: int, view_id: int | None = None) -> tuple[str, str, int, int, int]:
     chats = db.list_chats(uid, limit=10)
     current = db.get_current_chat(uid)
     if view_id is None:
@@ -481,7 +491,8 @@ def _chats_body(uid: int, view_id: int | None = None) -> tuple[str, int, int, in
             f"<div class='time'>{html.escape(m['time'])}</div></div>"
         )
     body = "".join(blocks) or "<div class='msg'><div class='txt'>Чат пуст — напиши боту.</div></div>"
-    return "".join(tabs), body, int(view_id), int(current)
+    last_id = max((m.get("id") or 0 for m in msgs), default=0)
+    return "".join(tabs), body, int(view_id), int(current), int(last_id)
 
 
 _UID_TOKENS: dict[int, tuple[str, float]] = {}
@@ -575,13 +586,14 @@ async def chats_page(request: web.Request) -> web.Response:
             view_id = qv
     except Exception:
         view_id = None
-    tabs, body, vid, cur = _chats_body(uid, view_id)
+    tabs, body, vid, cur, last_id = _chats_body(uid, view_id)
     page = (
         CHATS_PAGE.replace("__TABS__", tabs)
         .replace("__BODY__", body)
         .replace("__TOKEN__", request.match_info["token"])
         .replace("__VIEW__", str(vid))
         .replace("__CUR__", str(cur))
+        .replace("__LASTID__", str(last_id))
     )
     return web.Response(text=page, content_type="text/html", headers={"Cache-Control": "no-store"})
 
@@ -708,7 +720,7 @@ pre{background:#121218;border:1px solid #26262c;border-radius:10px;padding:10px;
 <div id="toast"></div>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script>
-const TOKEN="__TOKEN__";let viewId=__VIEW__,curIdNow=__CUR__;
+const TOKEN="__TOKEN__";let viewId=__VIEW__,curIdNow=__CUR__,lastId=__LASTID__;
 function toast(t){const el=document.getElementById('toast');el.textContent=t;el.style.display='block';setTimeout(()=>el.style.display='none',1800)}
 async function openChat(el){
   document.querySelectorAll('.tab').forEach(t=>t.classList.remove('sel'));
@@ -756,6 +768,7 @@ async function sendMsg(){
       if(sel&&d.title)sel.textContent=d.title;
     }
   }catch(e){pend.querySelector('.txt').textContent='⚠ Сеть: попробуй ещё раз';}
+  if(typeof d!=="undefined"&&d&&d.ids){lastId=Math.max(lastId,d.ids.assistant||0)}
   inp.disabled=false;inp.focus();
   window.scrollTo(0,document.body.scrollHeight);
 }
@@ -804,6 +817,23 @@ async function shareChat(){
   if(!d||!d.link){toast('Ссылка недоступна');return}
   try{navigator.clipboard.writeText(d.link);toast('Ссылка скопирована')}catch(e){toast(d.link)}
 }
+setInterval(async()=>{
+  if(document.visibilityState!=="visible"||viewId==null)return;
+  try{
+    const r=await fetch('/chats/'+TOKEN+'/poll?chat_id='+viewId+'&view='+viewId+'&after='+lastId);
+    if(!r.ok)return;
+    const d=await r.json();
+    const tb=document.getElementById('tabs');
+    if(tb.innerHTML!==d.tabs)tb.innerHTML=d.tabs;
+    if(d.cur!==curIdNow){curIdNow=d.cur;paintSwitch()}
+    if(d.messages&&d.messages.length){
+      const body=document.getElementById('body');
+      const near=window.innerHeight+window.scrollY>=document.body.scrollHeight-180;
+      d.messages.forEach(m=>{body.insertAdjacentHTML('beforeend',m.html);lastId=Math.max(lastId,m.id)});
+      if(near)window.scrollTo(0,document.body.scrollHeight);
+    }
+  }catch(e){}
+},3000);
 paintSwitch();
 function copyEl(b){navigator.clipboard.writeText(b.closest('.codebox').querySelector('code').innerText);b.textContent='✓';setTimeout(()=>b.textContent='копировать',1200)}
 </script></body></html>"""
@@ -872,8 +902,8 @@ async def chats_send(request: web.Request) -> web.Response:
 
             full_prompt = await refine_image_prompt(text, history, memory)
             img, model = await create_image(full_prompt)
-            db.add_history(uid, "user", text)
-            db.add_history(uid, "assistant", f"[картинка] {text}")
+            _u1 = db.add_history(uid, "user", text)
+            _a1 = db.add_history(uid, "assistant", f"[картинка] {text}")
             import base64 as _b64
 
             answer_html = (
@@ -888,8 +918,8 @@ async def chats_send(request: web.Request) -> web.Response:
                 text, mode="text", memory=memory, history=history,
                 tier=norm_tier(row["model"]),
             )
-            db.add_history(uid, "user", text)
-            db.add_history(uid, "assistant", answer)
+            _u2 = db.add_history(uid, "user", text)
+            _a2 = db.add_history(uid, "assistant", answer)
             answer_html = (
                 "<div class='msg'><div class='who'>ARMANI AI</div>"
                 f"<div class='txt'>{_answer_html(answer)}</div>"
@@ -915,6 +945,7 @@ async def chats_send(request: web.Request) -> web.Response:
         "title": str(chat["title"])[:22],
         "user_html": user_html,
         "answer_html": answer_html,
+        "ids": {"user": int(_u1 if is_image else _u2), "assistant": int(_a1 if is_image else _a2)},
     })
 
 
@@ -1030,6 +1061,40 @@ async def chats_share(request: web.Request) -> web.Response:
     return web.json_response({"ok": 1, "link": link, "title": chat["title"]})
 
 
+async def chats_poll(request: web.Request) -> web.Response:
+    """Живая синхронизация: новые реплики чата (пишешь в боте → появляются в панели)."""
+    uid = chats_token_uid(request.match_info["token"])
+    if not uid:
+        return web.json_response({"error": "expired"}, status=404)
+    try:
+        chat_id = int(request.query["chat_id"])
+        after = int(request.query.get("after", "0"))
+        view = int(request.query.get("view", chat_id))
+    except Exception:
+        return web.json_response({"error": "bad"}, status=400)
+    chat = db.get_chat(chat_id)
+    if not chat or chat["user_id"] != uid:
+        return web.json_response({"error": "not found"}, status=404)
+    msgs = db.chat_messages_after(chat_id, after)
+    out = []
+    for m in msgs:
+        inner = html.escape(m["content"]) if m["role"] == "user" else _answer_html(m["content"])
+        who = "Пользователь" if m["role"] == "user" else "ARMANI AI"
+        cls = "msg user" if m["role"] == "user" else "msg"
+        out.append({
+            "id": m["id"], "role": m["role"],
+            "html": (f"<div class='{cls}'><div class='who'>{who}</div>"
+                     f"<div class='txt'>{inner}</div>"
+                     f"<div class='time'>{html.escape(m['time'])}</div></div>"),
+        })
+    return web.json_response({
+        "messages": out,
+        "tabs": _tabs_html(uid, view),
+        "cur": db.get_current_chat(uid),
+        "title": chat["title"],
+    })
+
+
 async def healthz(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "service": "armani-webapp"})
 
@@ -1046,6 +1111,7 @@ def build_app() -> web.Application:
     app.router.add_post("/chats/{token}/rename", chats_rename)
     app.router.add_post("/chats/{token}/delete", chats_delete)
     app.router.add_post("/chats/{token}/share", chats_share)
+    app.router.add_get("/chats/{token}/poll", chats_poll)
 
     app.router.add_get("/oauth/google/start", oauth_start)
     app.router.add_get("/oauth/google/callback", oauth_callback)

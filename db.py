@@ -277,13 +277,27 @@ def delete_chat(user_id: int, chat_id: int) -> None:
 def chat_messages(chat_id: int, limit: int = 100) -> list[dict]:
     with _lock:
         rows = _get().execute(
-            "SELECT role, content, created_at FROM ("
+            "SELECT id, role, content, created_at FROM ("
             "SELECT id, role, content, created_at FROM chat_history "
             "WHERE chat_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
             (chat_id, limit),
         ).fetchall()
         return [
-            {"role": r["role"], "content": r["content"], "time": r["created_at"]}
+            {"id": r["id"], "role": r["role"], "content": r["content"], "time": r["created_at"]}
+            for r in rows
+        ]
+
+
+def chat_messages_after(chat_id: int, after_id: int, limit: int = 50) -> list[dict]:
+    """Реплики чата с id больше after_id (живая синхронизация мини-апа)."""
+    with _lock:
+        rows = _get().execute(
+            "SELECT id, role, content, created_at FROM chat_history "
+            "WHERE chat_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+            (chat_id, after_id, limit),
+        ).fetchall()
+        return [
+            {"id": r["id"], "role": r["role"], "content": r["content"], "time": r["created_at"]}
             for r in rows
         ]
 
@@ -339,8 +353,8 @@ def get_long_answer(rid: str) -> sqlite3.Row | None:
         ).fetchone()
 
 
-def add_history(user_id: int, role: str, content: str) -> None:
-    """Реплика в текущий чат (максимум 10 последних на чат)."""
+def add_history(user_id: int, role: str, content: str) -> int:
+    """Реплика в текущий чат (максимум 10 последних на чат). Возвращает id реплики."""
     ensure_user(user_id)
     with _lock:
         conn = _get()
@@ -348,10 +362,11 @@ def add_history(user_id: int, role: str, content: str) -> None:
             "SELECT current_chat FROM users WHERE user_id = ?", (user_id,)
         ).fetchone()
         chat_id = int(row["current_chat"])
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO chat_history (user_id, role, content, chat_id) VALUES (?, ?, ?, ?)",
             (user_id, role, content, chat_id),
         )
+        new_id = cur.lastrowid
         conn.execute(
             "DELETE FROM chat_history WHERE user_id = ? AND chat_id = ? AND id NOT IN ("
             "SELECT id FROM chat_history WHERE user_id = ? AND chat_id = ? "
@@ -359,6 +374,7 @@ def add_history(user_id: int, role: str, content: str) -> None:
             (user_id, chat_id, user_id, chat_id),
         )
         conn.commit()
+        return int(new_id)
 
 
 def get_history(user_id: int, limit: int = 8) -> list[dict]:
