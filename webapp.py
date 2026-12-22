@@ -568,6 +568,11 @@ body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Ro
 .txt{white-space:pre-wrap;word-wrap:break-word}
 .txt p{margin:0 0 10px}
 .time{font-size:11px;color:#8b8b94;margin-top:6px;text-align:right}
+#body{padding-bottom:80px}
+#sendrow{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;padding:10px 12px;background:#0d0d0f;border-top:1px solid #26262c;z-index:6}
+#sendinput{flex:1;background:#16161a;border:1px solid #26262c;border-radius:12px;color:#e9e9ee;padding:11px 14px;font:15px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;outline:none}
+#sendinput:focus{border-color:#b8a6ff}
+#sendbtn{background:#fff;color:#000;border:0;border-radius:12px;padding:0 18px;font-size:18px;font-weight:800;cursor:pointer}
 code{background:#23232b;border:1px solid #30303a;border-radius:6px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:#b8a6ff}
 pre{background:#121218;border:1px solid #26262c;border-radius:10px;padding:10px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0}
 .frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}
@@ -581,6 +586,7 @@ pre{background:#121218;border:1px solid #26262c;border-radius:10px;padding:10px;
 <div class="tabs" id="tabs">__TABS__</div>
 <div id="switchrow"><button id="switch" onclick="makeCurrent()"></button></div>
 <div id="body">__BODY__</div>
+<div id="sendrow"><input id="sendinput" placeholder="Написать в этот чат…" maxlength="2000"><button id="sendbtn" onclick="sendMsg()">➤</button></div>
 <div id="toast"></div>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script>
@@ -609,9 +615,192 @@ async function makeCurrent(){
   const d=await r.json();curIdNow=viewId;toast('Бот теперь в чате: '+d.title);
   paintSwitch();
 }
+async function sendMsg(){
+  const inp=document.getElementById('sendinput');
+  const text=inp.value.trim();if(!text)return;
+  inp.value='';inp.disabled=true;
+  const body=document.getElementById('body');
+  const now=new Date().toTimeString().slice(0,5);
+  body.insertAdjacentHTML('beforeend',`<div class='msg user'><div class='who'>Пользователь</div><div class='txt'></div><div class='time'>${now}</div></div>`);
+  body.lastElementChild.querySelector('.txt').textContent=text;
+  const wantsImg=/нарисуй|сгенерируй|картинк/i.test(text);
+  const pend=document.createElement('div');pend.className='msg';
+  pend.innerHTML=`<div class='who'>ARMANI AI</div><div class='txt'>⏳ ${wantsImg?'Рисую — до минуты…':'Думаю…'}</div>`;
+  body.appendChild(pend);window.scrollTo(0,document.body.scrollHeight);
+  try{
+    const r=await fetch('/chats/'+TOKEN+'/send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:viewId,text})});
+    const d=await r.json();
+    if(!r.ok||d.error){pend.querySelector('.txt').textContent='⚠ '+(d.error||'Не вышло');}
+    else{
+      pend.outerHTML=d.answer_html;
+      curIdNow=viewId;paintSwitch();
+      const sel=document.querySelector('.tab.sel');
+      if(sel&&d.title)sel.textContent=d.title;
+    }
+  }catch(e){pend.querySelector('.txt').textContent='⚠ Сеть: попробуй ещё раз';}
+  inp.disabled=false;inp.focus();
+  window.scrollTo(0,document.body.scrollHeight);
+}
+document.getElementById('sendinput').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMsg()}});
 paintSwitch();
 function copyEl(b){navigator.clipboard.writeText(b.closest('.codebox').querySelector('code').innerText);b.textContent='✓';setTimeout(()=>b.textContent='копировать',1200)}
 </script></body></html>"""
+
+
+# ------------------------------------------------------------- отправка из панели
+
+_TG_BOT = None
+_SEND_LAST: dict[str, float] = {}
+
+
+def _tg():
+    global _TG_BOT
+    try:
+        if _TG_BOT is None:
+            from aiogram import Bot
+
+            _TG_BOT = Bot(config.BOT_TOKEN)
+        return _TG_BOT
+    except Exception:
+        return None
+
+
+async def chats_send(request: web.Request) -> web.Response:
+    """Панель: юзер пишет в конкретный чат → бот отвечает; всё синхронно с Telegram."""
+    uid = chats_token_uid(request.match_info["token"])
+    if not uid:
+        return web.json_response({"error": "expired"}, status=404)
+    now = time.monotonic()
+    if now - _SEND_LAST.get(request.match_info["token"], 0) < 1.5:
+        return web.json_response({"error": "Слишком быстро — секунду."}, status=429)
+    try:
+        data = await request.json()
+        chat_id = int(data["chat_id"])
+        text = str(data.get("text", "")).strip()
+    except Exception:
+        return web.json_response({"error": "bad request"}, status=400)
+    if not text:
+        return web.json_response({"error": "пусто"}, status=400)
+    if len(text) > 2000:
+        text = text[:2000]
+    chat = db.get_chat(chat_id)
+    if not chat or chat["user_id"] != uid:
+        return web.json_response({"error": "not found"}, status=404)
+    _SEND_LAST[request.match_info["token"]] = now
+
+    # продолжаем ИМЕННО этот чат
+    db.set_current_chat(uid, chat_id)
+    row = db.ensure_user(uid)
+    memory = row["memory"] if "memory" in row.keys() else ""
+    history = db.get_history(uid, limit=8)
+
+    from handlers import _IMAGE_INTENT_RE, norm_tier, split_llm_answer
+    from providers.qwen import ProviderError, chat as qchat
+
+    is_image = bool(_IMAGE_INTENT_RE.search(text))
+    now_str = time.strftime("%H:%M")
+    user_html = (
+        "<div class='msg user'><div class='who'>Пользователь</div>"
+        f"<div class='txt'>{html.escape(text)}</div>"
+        f"<div class='time'>{now_str}</div></div>"
+    )
+    try:
+        if is_image:
+            from providers.qwen import create_image, refine_image_prompt
+
+            full_prompt = await refine_image_prompt(text, history, memory)
+            img, model = await create_image(full_prompt)
+            db.add_history(uid, "user", text)
+            db.add_history(uid, "assistant", f"[картинка] {text}")
+            import base64 as _b64
+
+            answer_html = (
+                "<div class='msg'><div class='who'>ARMANI AI</div><div class='txt'>"
+                f"<img src='data:image/jpeg;base64,{_b64.b64encode(img).decode()}' "
+                "style='max-width:100%;border-radius:10px' alt='картинка'>"
+                f"<div class='time'>🖼 {html.escape(model)}</div></div></div>"
+            )
+            _mirror_photo(uid, img, text)
+        else:
+            answer = await qchat(
+                text, mode="text", memory=memory, history=history,
+                tier=norm_tier(row["model"]),
+            )
+            db.add_history(uid, "user", text)
+            db.add_history(uid, "assistant", answer)
+            answer_html = (
+                "<div class='msg'><div class='who'>ARMANI AI</div>"
+                f"<div class='txt'>{_answer_html(answer)}</div>"
+                f"<div class='time'>{now_str}</div></div>"
+            )
+            _mirror_text(uid, text, answer, split_llm_answer)
+    except ProviderError:
+        return web.json_response({"error": "Нейросети перегружены, попробуй через минуту."}, status=503)
+    except Exception as e:
+        return web.json_response({"error": f"Не вышло: {str(e)[:100]}"}, status=500)
+    try:
+        import asyncio as _aio
+
+        import handlers as _h
+
+        _aio.get_running_loop().create_task(_h._autoname_chat(uid, text[:120]))
+    except Exception:
+        pass
+    _SEND_LAST[request.match_info["token"]] = time.monotonic()  # окно до конца обработки
+    chat = db.get_chat(chat_id)
+    return web.json_response({
+        "ok": 1,
+        "title": str(chat["title"])[:22],
+        "user_html": user_html,
+        "answer_html": answer_html,
+    })
+
+
+def _mirror_text(uid: int, question: str, answer: str, splitter) -> None:
+    """Дублируем обмен в ленту Telegram, чтобы история бота была полной."""
+    b = _tg()
+    if b is None:
+        return
+
+    async def _go():
+        try:
+            await b.send_message(uid, f"❓ {question[:500]}", parse_mode=None)
+            for part in splitter(answer)[:4]:
+                try:
+                    await b.send_message(uid, part, parse_mode="HTML", disable_web_page_preview=True)
+                except Exception:
+                    await b.send_message(uid, part[:4000], parse_mode=None)
+        except Exception:
+            pass
+
+    import asyncio as _aio
+
+    try:
+        _aio.get_running_loop().create_task(_go())
+    except Exception:
+        pass
+
+
+def _mirror_photo(uid: int, img: bytes, caption: str) -> None:
+    b = _tg()
+    if b is None:
+        return
+
+    async def _go():
+        try:
+            from aiogram.types import BufferedInputFile
+
+            await b.send_photo(uid, photo=BufferedInputFile(img, filename="armani.jpg"),
+                               caption=f"🖼 {caption[:180]}")
+        except Exception:
+            pass
+
+    import asyncio as _aio
+
+    try:
+        _aio.get_running_loop().create_task(_go())
+    except Exception:
+        pass
 
 
 async def healthz(request: web.Request) -> web.Response:
@@ -623,6 +812,7 @@ def build_app() -> web.Application:
     app.router.add_get("/chats/{token}", chats_page)
     app.router.add_get("/chats/{token}/messages", chats_messages)
     app.router.add_post("/chats/{token}/switch", chats_switch)
+    app.router.add_post("/chats/{token}/send", chats_send)
 
     app.router.add_get("/oauth/google/start", oauth_start)
     app.router.add_get("/oauth/google/callback", oauth_callback)
