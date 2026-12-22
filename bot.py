@@ -33,21 +33,45 @@ async def main():
     dp.update.outer_middleware(AccessGate())  # приватный режим: white-list
     dp.include_router(router)
 
-    # Шапка бота: кнопка мини-апа «🗂 Чаты» (вкладки всех чатов + ввод).
-    # Telegram в шапке показывает ТОЛЬКО её — это максимум платформы.
-    if config.WEBAPP_READY:
-        from aiogram.types import MenuButtonWebApp, WebAppInfo
+    # Шапка бота: список команд (MenuButtonWebApp прятал его — решено вернуть команды).
+    # Панель чатов открывается кнопкой «📜 История» в главном меню.
+    from aiogram.types import (
+        BotCommand,
+        BotCommandScopeAllPrivateChats,
+        BotCommandScopeChat,
+        MenuButtonDefault,
+    )
 
-        try:
-            await bot.set_chat_menu_button(
-                menu_button=MenuButtonWebApp(
-                    text="🗂 Чаты",
-                    web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp"),
-                )
-            )
-            logging.info("Шапка бота: кнопка 🗂 Чаты → /chatsapp")
-        except Exception as e:
-            logging.warning("set_chat_menu_button не удался: %s", e)
+    try:
+        await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+    except Exception as e:
+        logging.warning("set_chat_menu_button(default) не удался: %s", e)
+
+    base_cmds = [
+        BotCommand(command="start", description="🚀 Запуск / главное меню"),
+        BotCommand(command="new", description="🆕 Новый чат"),
+        BotCommand(command="cancel", description="✕ Отменить действие"),
+        BotCommand(command="files", description="📁 Файлы"),
+        BotCommand(command="memory", description="🧠 Память"),
+        BotCommand(command="export", description="📤 Экспорт чата"),
+    ]
+    admin_cmds = base_cmds + [
+        BotCommand(command="services", description="🔗 Сервисы"),
+        BotCommand(command="stats", description="📊 Статистика"),
+        BotCommand(command="tokens", description="🎟 Остаток токенов"),
+        BotCommand(command="apis", description="🔗 Пул нейросетей"),
+        BotCommand(command="keys", description="🔑 Лимиты по ключам"),
+        BotCommand(command="tiers", description="📊 Лимиты по уровням"),
+        BotCommand(command="sys", description="🖥 Системный статус"),
+        BotCommand(command="invite", description="✉️ Пригласить"),
+    ]
+    try:
+        await bot.set_my_commands(base_cmds, scope=BotCommandScopeAllPrivateChats())
+        for aid in config.ADMIN_IDS:
+            await bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(chat_id=aid))
+        logging.info("Список команд зарегистрирован (default + admin)")
+    except Exception as e:
+        logging.warning("set_my_commands не удался: %s", e)
 
     # Мини-приложение: HTTP-сервер на PORT (если задан PUBLIC_URL)
     runner = None
