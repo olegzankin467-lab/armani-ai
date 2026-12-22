@@ -172,7 +172,10 @@ def main_menu() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="⚡ Модель", callback_data="models"),
-                InlineKeyboardButton(text="📜 История", callback_data="history"),
+                InlineKeyboardButton(
+                    text="📜 История",
+                    web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp"),
+                ) if config.WEBAPP_READY and config.PUBLIC_URL else InlineKeyboardButton(text="📜 История", callback_data="history"),
             ],
             [
                 InlineKeyboardButton(text="🧠 Память", callback_data="meminfo"),
@@ -199,35 +202,18 @@ def models_keyboard(current: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _kb_with_url_row(url_row: list, kb: InlineKeyboardMarkup) -> InlineKeyboardMarkup:
-    if not url_row:
-        return kb
-    return InlineKeyboardMarkup(inline_keyboard=[url_row] + kb.inline_keyboard)
-
-
 def history_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    chats = db.list_chats(user_id)
-    current = db.get_current_chat(user_id)
-    rows = []
-    for c in chats:
-        mark = "▸ " if c["id"] == current else ""
-        rows.append([
+    """Единственный вход к чатам: мини-ап с вкладками (весь менеджмент там)."""
+    if config.WEBAPP_READY and config.PUBLIC_URL:
+        return InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(
-                text=f"{mark}{c['title']} ({c['msgs']})",
-                callback_data=f"chatopen:{c['id']}",
+                text="🗂 История чатов",
+                web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp"),
             )
-        ])
-        rows.append([
-            InlineKeyboardButton(text="✏️", callback_data=f"chatren:{c['id']}"),
-            InlineKeyboardButton(text="🗑", callback_data=f"chatdel:{c['id']}"),
-            InlineKeyboardButton(text="📤 Поделиться", callback_data=f"chatshare:{c['id']}"),
-        ])
-    rows.append([
-        InlineKeyboardButton(text="🆕 Новый чат", callback_data="chatnew"),
-        InlineKeyboardButton(text="🧠 Память", callback_data="memory"),
-    ])
-    rows.append([InlineKeyboardButton(text="↩︎ В меню", callback_data="menu")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+        ]])
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🗂 Чаты недоступны (нет мини-апа)", callback_data="noop")
+    ]])
 
 
 def memory_keyboard(has_memory: bool) -> InlineKeyboardMarkup:
@@ -236,7 +222,10 @@ def memory_keyboard(has_memory: bool) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton(text="🗑 Очистить", callback_data="memory_clear")])
     rows.append([
         InlineKeyboardButton(text="↩️ В меню", callback_data="menu"),
-        InlineKeyboardButton(text="📜 История", callback_data="history"),
+        InlineKeyboardButton(
+            text="📜 История",
+            web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp"),
+        ) if config.WEBAPP_READY and config.PUBLIC_URL else InlineKeyboardButton(text="📜 История", callback_data="history"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -406,87 +395,11 @@ def _preview_html(result: str, limit: int = 800) -> str:
     return split_llm_answer(cut, max_parts=1)[0]
 
 
-def _chat_tabs_rk(user_id: int) -> ReplyKeyboardMarkup:
-    """Постоянные вкладки чатов над полем ввода: тап = мгновенный переход.
-    Это максимум «всегда висящих вкладок», который даёт Telegram."""
-    chats = db.list_chats(user_id)
-    current = db.get_current_chat(user_id)
-    row: list[KeyboardButton] = []
-    for i, c in enumerate(chats[:4], 1):
-        t = str(c["title"])
-        if len(t) > 11:
-            t = t[:10] + "…"
-        mark = "•" if c["id"] == current else ""
-        row.append(KeyboardButton(text=f"🗂{i}{mark}|{t}"))
-    rows = [row] if row else []
-    rows.append([KeyboardButton(text="🗂 Все чаты"), KeyboardButton(text="🆕 Новый чат")])
-    return ReplyKeyboardMarkup(
-        keyboard=rows,
-        resize_keyboard=True,
-        is_persistent=True,
-        input_field_placeholder="Сообщение…",
-    )
-
-
-async def _send_tabs(message: Message, note: str = "") -> None:
-    kw: dict = {"reply_markup": _chat_tabs_rk(message.from_user.id)}
-    if note:
-        kw["text"] = note
-    try:
-        await message.answer(**kw)
-    except TelegramBadRequest:
-        pass
-
-
-@router.message(F.text.startswith("🗂"))
-async def on_chat_tab(message: Message, state: FSMContext):
-    """Вкладки-кнопки: 🗂N|имя → переключить чат; 🗂 Все чаты → история."""
-    await state.clear()
-    if message.text == "🗂 Все чаты":
-        await state.set_state(Wait.prompt)
-        await state.update_data(mode="text")
-        db.set_mode(message.from_user.id, "text")
-        await message.answer(
-            "📜 Чаты · тапни чат — открыть и продолжить.",
-            reply_markup=history_keyboard(message.from_user.id),
-        )
-        return
-    if message.text == "🆕 Новый чат":
-        cid = db.create_chat(message.from_user.id)
-        db.set_mode(message.from_user.id, "text")
-        await state.set_state(Wait.prompt)
-        await state.update_data(mode="text")
-        chat = db.get_chat(cid)
-        await message.answer(
-            f"🆕 Новый чат: <b>{html.escape(chat['title'])}</b> — текущий.",
-            reply_markup=_chat_tabs_rk(message.from_user.id),
-        )
-        return
-    m = re.match(r"^🗂(\d+)•?\|", message.text or "")
-    if not m:
-        return
-    n = int(m.group(1))
-    chats = db.list_chats(message.from_user.id)
-    if not (1 <= n <= len(chats)):
-        await _send_tabs(message, "Чат не найден — вкладки обновлены.")
-        return
-    chat = chats[n - 1]
-    db.set_current_chat(message.from_user.id, chat["id"])
-    db.set_mode(message.from_user.id, "text")
-    await state.set_state(Wait.prompt)
-    await state.update_data(mode="text")
-    await message.answer(
-        f"✓ Ты в чате <b>{html.escape(str(chat['title']))}</b> — пишешь сюда.",
-        reply_markup=_chat_tabs_rk(message.from_user.id),
-    )
-
-
 async def _follow_up(message: Message):
     """После ответа — выбор: продолжить / новый чат / панель чатов / меню."""
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="💬 Продолжить", callback_data="follow:stay"),
         InlineKeyboardButton(text="🆕 Новый чат", callback_data="follow:new"),
-        InlineKeyboardButton(text="🗂 Чаты", callback_data="chatstab"),
         InlineKeyboardButton(text="📋 Меню", callback_data="menu"),
     ]])
     try:
@@ -602,7 +515,6 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject)
         f"{status_line(row)}\n\nВыбери режим:",
         reply_markup=main_menu(),
     )
-    await _send_tabs(message)
 
 
 
@@ -896,7 +808,6 @@ async def cb_follow_new(cb: CallbackQuery, state: FSMContext):
         await cb.message.edit_text("🆕 Новый чат создан — пиши вопрос.")
     except TelegramBadRequest:
         pass
-    await cb.message.answer("Вкладки обновлены:", reply_markup=_chat_tabs_rk(cb.from_user.id))
 
 
 @router.callback_query(F.data == "chatstab")
@@ -994,10 +905,7 @@ async def cb_chatnew(cb: CallbackQuery, state: FSMContext):
         )
     except TelegramBadRequest:
         pass
-    await cb.message.answer("Вкладки обновлены:", reply_markup=_chat_tabs_rk(cb.from_user.id))
 
-
-@router.callback_query(F.data.startswith("chatopen:"))
 async def cb_chatopen(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     chat_id = int(cb.data.split(":", 1)[1])
@@ -1010,29 +918,13 @@ async def cb_chatopen(cb: CallbackQuery, state: FSMContext):
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
     await cb.answer(f"Открыт: {chat['title']}")
-    # изолированный вид: мини-ап открывается сразу на этом чате
-    url_row: list[InlineKeyboardButton] = []
-    if config.WEBAPP_READY:
-        import webapp as _wa
-
-        token = _wa.chats_token_create(cb.from_user.id)
-        t = str(chat["title"])[:18]
-        url_row = [InlineKeyboardButton(
-            text=f"🗂 Открыть «{t}» отдельно",
-            url=f"{config.PUBLIC_URL}/chats/{token}?chat={chat_id}",
-        )]
     try:
         await cb.message.edit_text(
-            f"📜 Чат <b>{html.escape(chat['title'])}</b> — текущий, контекст только его.\n"
-            "Пиши сюда — попадёт именно сюда. Ниже — остальные чаты.",
-            reply_markup=_kb_with_url_row(url_row, history_keyboard(cb.from_user.id)),
+            f"✓ Ты в чате <b>{html.escape(chat['title'])}</b> — пишешь сюда.",
+            reply_markup=history_keyboard(cb.from_user.id),
         )
     except TelegramBadRequest:
         pass
-    await cb.message.answer(
-        f"✓ Ты в чате <b>{html.escape(chat['title'])}</b>",
-        reply_markup=_chat_tabs_rk(cb.from_user.id),
-    )
 
 
 @router.callback_query(F.data.startswith("chatren:"))

@@ -652,6 +652,16 @@ body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Ro
 #sendinput{flex:1;background:#16161a;border:1px solid #26262c;border-radius:12px;color:#e9e9ee;padding:11px 14px;font:15px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;outline:none}
 #sendinput:focus{border-color:#b8a6ff}
 #sendbtn{background:#fff;color:#000;border:0;border-radius:12px;padding:0 18px;font-size:18px;font-weight:800;cursor:pointer}
+#chatbar{display:flex;gap:8px;padding:0 12px 6px}
+#chatbar button{flex:1;background:#16161a;border:1px solid #26262c;border-radius:10px;color:#c9c9d4;padding:9px 0;font-size:16px;cursor:pointer}
+#chatbar button:active{background:#23232b}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:20;display:flex;align-items:center;justify-content:center}
+#modalbox{background:#16161a;border:1px solid #26262c;border-radius:14px;padding:16px;width:min(90vw,340px)}
+#modaltitle{font-weight:700;margin-bottom:10px}
+#modalinput{width:100%;background:#0d0d0f;border:1px solid #26262c;border-radius:10px;color:#e9e9ee;padding:10px 12px;font-size:15px;outline:none}
+#modalbtns{display:flex;gap:8px;margin-top:12px}
+#modalbtns button{flex:1;background:#23232b;border:1px solid #30303a;border-radius:10px;color:#e9e9ee;padding:9px 0;cursor:pointer}
+#modalbtns #modalok{background:#fff;color:#000;border-color:#fff;font-weight:700}
 code{background:#23232b;border:1px solid #30303a;border-radius:6px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:#b8a6ff}
 pre{background:#121218;border:1px solid #26262c;border-radius:10px;padding:10px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0}
 .frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}
@@ -664,6 +674,22 @@ pre{background:#121218;border:1px solid #26262c;border-radius:10px;padding:10px;
 </style></head><body>
 <div class="tabs" id="tabs">__TABS__</div>
 <div id="switchrow"><button id="switch" onclick="makeCurrent()"></button></div>
+<div id="chatbar">
+  <button onclick="newChat()" title="Новый чат">🆕</button>
+  <button onclick="renStart()" title="Переименовать">✏️</button>
+  <button onclick="delChat()" title="Удалить">🗑</button>
+  <button onclick="shareChat()" title="Поделиться">📤</button>
+</div>
+<div id="modal" style="display:none">
+  <div id="modalbox">
+    <div id="modaltitle">Переименовать чат</div>
+    <input id="modalinput" maxlength="60">
+    <div id="modalbtns">
+      <button onclick="modalClose()">Отмена</button>
+      <button id="modalok" onclick="renSave()">Сохранить</button>
+    </div>
+  </div>
+</div>
 <div id="body">__BODY__</div>
 <div id="sendrow"><input id="sendinput" placeholder="Написать в этот чат…" maxlength="2000"><button id="sendbtn" onclick="sendMsg()">➤</button></div>
 <div id="toast"></div>
@@ -721,6 +747,50 @@ async function sendMsg(){
   window.scrollTo(0,document.body.scrollHeight);
 }
 document.getElementById('sendinput').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMsg()}});
+let renId=null;
+function modalOpen(title,val){document.getElementById('modaltitle').textContent=title;const i=document.getElementById('modalinput');i.value=val||'';document.getElementById('modal').style.display='flex';setTimeout(()=>i.focus(),50)}
+function modalClose(){document.getElementById('modal').style.display='none'}
+async function post(path,payload){
+  const r=await fetch('/chats/'+TOKEN+'/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok){toast(d.error||'Ошибка');return null}
+  return d;
+}
+async function newChat(){
+  const d=await post('new',{});
+  if(!d)return;
+  toast('Создан: '+d.title);
+  const tabs=document.getElementById('tabs');
+  tabs.insertAdjacentHTML('beforeend',`<div class='tab' data-id='${d.id}' onclick='openChat(this)'>${d.title.replace(/</g,'&lt;')}</div>`);
+  const all=tabs.querySelectorAll('.tab');all.forEach(t=>t.classList.remove('sel'));
+  tabs.lastElementChild.classList.add('sel');viewId=d.id;curIdNow=d.id;
+  document.getElementById('body').innerHTML="<div class='msg'><div class='txt'>Чат пуст — напиши боту.</div></div>";
+  paintSwitch();
+}
+function renStart(){if(viewId==null)return;const sel=document.querySelector('.tab.sel');modalOpen('Переименовать чат',sel?sel.textContent.replace(/^•\\s*/,''):'');}
+async function renSave(){
+  const t=document.getElementById('modalinput').value.trim();
+  if(!t){modalClose();return}
+  const d=await post('rename',{chat_id:viewId,title:t});
+  if(d){const sel=document.querySelector('.tab.sel');if(sel)sel.textContent=t;toast('Переименовано')}
+  modalClose();
+}
+async function delChat(){
+  if(viewId==null)return;
+  const ok=window.Telegram&&window.Telegram.WebApp?await new Promise(res=>window.Telegram.WebApp.showConfirm('Удалить чат со всей историей?',res)):confirm('Удалить чат?');
+  if(!ok)return;
+  const d=await post('delete',{chat_id:viewId});
+  if(!d)return;
+  toast('Чат удалён');
+  document.querySelectorAll('.tab').forEach(t=>{if(+t.dataset.id===viewId)t.remove()});
+  const first=document.querySelector('.tab');
+  if(first){openChat(first)}else{location.reload()}
+}
+async function shareChat(){
+  const d=await post('share',{chat_id:viewId});
+  if(!d||!d.link){toast('Ссылка недоступна');return}
+  try{navigator.clipboard.writeText(d.link);toast('Ссылка скопирована')}catch(e){toast(d.link)}
+}
 paintSwitch();
 function copyEl(b){navigator.clipboard.writeText(b.closest('.codebox').querySelector('code').innerText);b.textContent='✓';setTimeout(()=>b.textContent='копировать',1200)}
 </script></body></html>"""
@@ -882,6 +952,71 @@ def _mirror_photo(uid: int, img: bytes, caption: str) -> None:
         pass
 
 
+async def chats_new(request: web.Request) -> web.Response:
+    uid = chats_token_uid(request.match_info["token"])
+    if not uid:
+        return web.json_response({"error": "expired"}, status=404)
+    cid = db.create_chat(uid)
+    db.set_current_chat(uid, cid)
+    db.set_mode(uid, "text")
+    return web.json_response({"ok": 1, "id": cid, "title": db.get_chat(cid)["title"]})
+
+
+async def chats_rename(request: web.Request) -> web.Response:
+    uid = chats_token_uid(request.match_info["token"])
+    if not uid:
+        return web.json_response({"error": "expired"}, status=404)
+    try:
+        data = await request.json()
+        chat_id, title = int(data["chat_id"]), str(data["title"]).strip()[:60]
+    except Exception:
+        return web.json_response({"error": "bad"}, status=400)
+    if not title:
+        return web.json_response({"error": "пусто"}, status=400)
+    chat = db.get_chat(chat_id)
+    if not chat or chat["user_id"] != uid:
+        return web.json_response({"error": "not found"}, status=404)
+    db.rename_chat(uid, chat_id, title)
+    return web.json_response({"ok": 1, "title": title})
+
+
+async def chats_delete(request: web.Request) -> web.Response:
+    uid = chats_token_uid(request.match_info["token"])
+    if not uid:
+        return web.json_response({"error": "expired"}, status=404)
+    try:
+        data = await request.json()
+        chat_id = int(data["chat_id"])
+    except Exception:
+        return web.json_response({"error": "bad"}, status=400)
+    chat = db.get_chat(chat_id)
+    if not chat or chat["user_id"] != uid:
+        return web.json_response({"error": "not found"}, status=404)
+    chats = db.list_chats(uid)
+    if len(chats) <= 1:
+        return web.json_response({"error": "Последний чат удалить нельзя."}, status=400)
+    db.delete_chat(uid, chat_id)
+    if db.get_current_chat(uid) == chat_id:
+        db.set_current_chat(uid, chats[0]["id"])
+    return web.json_response({"ok": 1})
+
+
+async def chats_share(request: web.Request) -> web.Response:
+    uid = chats_token_uid(request.match_info["token"])
+    if not uid:
+        return web.json_response({"error": "expired"}, status=404)
+    try:
+        data = await request.json()
+        chat_id = int(data["chat_id"])
+    except Exception:
+        return web.json_response({"error": "bad"}, status=400)
+    chat = db.get_chat(chat_id)
+    if not chat or chat["user_id"] != uid:
+        return web.json_response({"error": "not found"}, status=404)
+    link = f"{config.PUBLIC_URL}/chat/{chat['share_token']}" if config.PUBLIC_URL else ""
+    return web.json_response({"ok": 1, "link": link, "title": chat["title"]})
+
+
 async def healthz(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "service": "armani-webapp"})
 
@@ -894,6 +1029,10 @@ def build_app() -> web.Application:
     app.router.add_get("/chats/{token}/messages", chats_messages)
     app.router.add_post("/chats/{token}/switch", chats_switch)
     app.router.add_post("/chats/{token}/send", chats_send)
+    app.router.add_post("/chats/{token}/new", chats_new)
+    app.router.add_post("/chats/{token}/rename", chats_rename)
+    app.router.add_post("/chats/{token}/delete", chats_delete)
+    app.router.add_post("/chats/{token}/share", chats_share)
 
     app.router.add_get("/oauth/google/start", oauth_start)
     app.router.add_get("/oauth/google/callback", oauth_callback)
