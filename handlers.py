@@ -197,6 +197,12 @@ def models_keyboard(current: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _kb_with_url_row(url_row: list, kb: InlineKeyboardMarkup) -> InlineKeyboardMarkup:
+    if not url_row:
+        return kb
+    return InlineKeyboardMarkup(inline_keyboard=[url_row] + kb.inline_keyboard)
+
+
 def history_keyboard(user_id: int) -> InlineKeyboardMarkup:
     chats = db.list_chats(user_id)
     current = db.get_current_chat(user_id)
@@ -924,11 +930,22 @@ async def cb_chatopen(cb: CallbackQuery, state: FSMContext):
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
     await cb.answer(f"Открыт: {chat['title']}")
+    # изолированный вид: мини-ап открывается сразу на этом чате
+    url_row: list[InlineKeyboardButton] = []
+    if config.WEBAPP_READY:
+        import webapp as _wa
+
+        token = _wa.chats_token_create(cb.from_user.id)
+        t = str(chat["title"])[:18]
+        url_row = [InlineKeyboardButton(
+            text=f"🗂 Открыть «{t}» отдельно",
+            url=f"{config.PUBLIC_URL}/chats/{token}?chat={chat_id}",
+        )]
     try:
         await cb.message.edit_text(
-            f"📜 Открыт чат <b>{html.escape(chat['title'])}</b> — контекст подгружен.\n\n"
-            "Просто пиши — я в режиме текста. Или выбери режим в меню.",
-            reply_markup=history_keyboard(cb.from_user.id),
+            f"📜 Чат <b>{html.escape(chat['title'])}</b> — текущий, контекст только его.\n"
+            "Пиши сюда — попадёт именно сюда. Ниже — остальные чаты.",
+            reply_markup=_kb_with_url_row(url_row, history_keyboard(cb.from_user.id)),
         )
     except TelegramBadRequest:
         pass

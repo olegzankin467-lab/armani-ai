@@ -458,15 +458,19 @@ def chats_token_uid(token: str) -> int | None:
     return ent[0]
 
 
-def _chats_body(uid: int) -> tuple[str, int]:
+def _chats_body(uid: int, view_id: int | None = None) -> tuple[str, int, int, int]:
     chats = db.list_chats(uid, limit=10)
     current = db.get_current_chat(uid)
+    if view_id is None:
+        view_id = current
+    if not any(c["id"] == view_id for c in chats):
+        view_id = current
     tabs = []
     for c in chats:
         t = html.escape(str(c["title"])[:22])
-        sel = " sel" if c["id"] == current else ""
+        sel = " sel" if c["id"] == view_id else ""
         tabs.append(f"<div class='tab{sel}' data-id='{c['id']}' onclick='openChat(this)'>{t}</div>")
-    msgs = db.chat_messages(current, limit=60)
+    msgs = db.chat_messages(view_id, limit=60)
     blocks = []
     for m in msgs:
         who = "Пользователь" if m["role"] == "user" else "ARMANI AI"
@@ -477,18 +481,28 @@ def _chats_body(uid: int) -> tuple[str, int]:
             f"<div class='time'>{html.escape(m['time'])}</div></div>"
         )
     body = "".join(blocks) or "<div class='msg'><div class='txt'>Чат пуст — напиши боту.</div></div>"
-    return "".join(tabs), body
+    return "".join(tabs), body, int(view_id), int(current)
 
 
 async def chats_page(request: web.Request) -> web.Response:
     uid = chats_token_uid(request.match_info["token"])
     if not uid:
         return web.Response(text="Ссылка устарела. Открой 🗂 Чаты в боте заново.", status=404)
-    tabs, body = _chats_body(uid)
+    view_id = None
+    try:
+        qv = int(request.query["chat"])
+        chat = db.get_chat(qv)
+        if chat and chat["user_id"] == uid:
+            view_id = qv
+    except Exception:
+        view_id = None
+    tabs, body, vid, cur = _chats_body(uid, view_id)
     page = (
         CHATS_PAGE.replace("__TABS__", tabs)
         .replace("__BODY__", body)
         .replace("__TOKEN__", request.match_info["token"])
+        .replace("__VIEW__", str(vid))
+        .replace("__CUR__", str(cur))
     )
     return web.Response(text=page, content_type="text/html", headers={"Cache-Control": "no-store"})
 
@@ -565,12 +579,12 @@ pre{background:#121218;border:1px solid #26262c;border-radius:10px;padding:10px;
 #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#fff;color:#000;padding:8px 16px;border-radius:10px;font-weight:700;display:none}
 </style></head><body>
 <div class="tabs" id="tabs">__TABS__</div>
-<div id="switchrow"><button id="switch" onclick="makeCurrent()">📌 Сделать текущим</button></div>
+<div id="switchrow"><button id="switch" onclick="makeCurrent()"></button></div>
 <div id="body">__BODY__</div>
 <div id="toast"></div>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script>
-const TOKEN="__TOKEN__";let viewId=null,curId=null;
+const TOKEN="__TOKEN__";let viewId=__VIEW__,curIdNow=__CUR__;
 function toast(t){const el=document.getElementById('toast');el.textContent=t;el.style.display='block';setTimeout(()=>el.style.display='none',1800)}
 async function openChat(el){
   document.querySelectorAll('.tab').forEach(t=>t.classList.remove('sel'));
@@ -580,14 +594,22 @@ async function openChat(el){
   const d=await r.json();
   document.getElementById('body').innerHTML=d.html;
   document.getElementById('switchrow').style.display='block';
+  paintSwitch();
+}
+
+function paintSwitch(){
+  const b=document.getElementById('switch');
+  if(viewId===curIdNow){b.textContent='✓ Это текущий чат бота';b.disabled=true}
+  else{b.textContent='📌 Сделать текущим';b.disabled=false}
 }
 async function makeCurrent(){
   if(viewId==null)return;
   const r=await fetch('/chats/'+TOKEN+'/switch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:viewId})});
   if(!r.ok){toast('Ошибка');return}
-  const d=await r.json();toast('Текущий чат: '+d.title);
-  document.querySelectorAll('.tab').forEach(t=>{t.classList.toggle('sel',+t.dataset.id===viewId)});
+  const d=await r.json();curIdNow=viewId;toast('Бот теперь в чате: '+d.title);
+  paintSwitch();
 }
+paintSwitch();
 function copyEl(b){navigator.clipboard.writeText(b.closest('.codebox').querySelector('code').innerText);b.textContent='✓';setTimeout(()=>b.textContent='копировать',1200)}
 </script></body></html>"""
 
