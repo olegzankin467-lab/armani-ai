@@ -689,6 +689,33 @@ async def download_image(url: str) -> bytes:
     )
 
 
+async def _director_chat(user_content: str, system: str) -> str:
+    """Вызов промпт-режиссёра: ПЛАТНЫЙ qwen3.8-max первым (лучше всех понимает
+    сленг и нюансы), бесплатные модели — тихим резервом, чтобы картинки
+    не ломались при вечерних болях шлюза."""
+    chain = provider_chain("neon")
+    ordered = [r for r in chain if r[3] == "cheapdev"] + [r for r in chain if r[3] != "cheapdev"]
+    if not ordered:
+        raise ProviderNotConfigured()
+    last_err: Exception | None = None
+    for base, key, model, label in ordered:
+        try:
+            data = await _post_chat(base, key, {"model": model, "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_content},
+            ]})
+            prov_ok(label)
+            prov_track(label, model, ok=True)
+            return data["choices"][0]["message"]["content"]
+        except (ProviderError, ProviderNotConfigured) as e:
+            last_err = e
+            prov_fail(label)
+            prov_track(label, model, ok=False, err=str(e))
+            logging.warning("режиссёр: провайдер %s упал (%s) — следующий", label, e)
+            continue
+    raise last_err or ProviderError("режиссёр: все провайдеры недоступны")
+
+
 async def refine_image_prompt(prompt: str, history: list[dict], memory: str = "") -> str:
     """Промпт-режиссёр: запрос пользователя (даже с опечатками, по-русски) → детальный
     АНГЛИЙСКИЙ промпт для генератора изображений. Продолжения («а теперь ночью»)
@@ -698,12 +725,11 @@ async def refine_image_prompt(prompt: str, history: list[dict], memory: str = ""
         return prompt
     ctx = "\n".join(f"[{m['role']}] {(m.get('content') or '')[:160]}" for m in history[-6:])
     try:
-        out = await chat(
+        out = await _director_chat(
             (f"ПРЕДПОЧТЕНИЯ ПОЛЬЗОВАТЕЛЯ (вплети, если относятся к картинке): {memory[:300]}\n\n" if memory else "")
             + (f"ИСТОРИЯ:\n{ctx}\n\n" if history else "")
             + f"ЗАПРОС: {prompt[:400]}",
-            mode="text", memory="", history=None, tier="neon",
-            system_override=(
+            system=(
                 "You are an image-generation prompt director. Write ONE detailed ENGLISH "
                 "prompt (60-90 words) for an image generator based on the user's request.\n"
                 "Rules:\n"
@@ -725,9 +751,9 @@ async def refine_image_prompt(prompt: str, history: list[dict], memory: str = ""
                 "6. Reply with ONLY the English prompt: one coherent description, no "
                 "explanations, no quotes, no lists. You are inside the image pipeline — "
                 "never say you cannot draw, never ask to resend."
-            ),
+            ).strip(),
         )
-        return out.strip() or prompt
+        return out or prompt
     except Exception:
         return prompt
 
