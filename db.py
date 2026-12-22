@@ -194,7 +194,9 @@ def list_chats(user_id: int, limit: int = 6) -> list[dict]:
         conn = _get()
         rows = conn.execute(
             "SELECT c.id, c.title, c.share_token, COUNT(m.id) AS msgs, "
-            "COALESCE(MAX(m.id), 0) AS last_msg, c.id * 0 AS _o "
+            "COALESCE(MAX(m.id), 0) AS last_msg, c.id * 0 AS _o, "
+            "COALESCE((SELECT content FROM chat_history m2 WHERE m2.chat_id = c.id "
+            "ORDER BY m2.id DESC LIMIT 1), '') AS last_text "
             "FROM chats c LEFT JOIN chat_history m ON m.chat_id = c.id "
             "WHERE c.user_id = ? "
             "GROUP BY c.id ORDER BY MAX(m.id) DESC, c.id DESC LIMIT ?",
@@ -203,6 +205,7 @@ def list_chats(user_id: int, limit: int = 6) -> list[dict]:
         return [
             {
                 "id": r["id"],
+                "last_text": (r["last_text"] or "") if "last_text" in r.keys() else "",
                 "title": r["title"],
                 "share_token": r["share_token"],
                 "msgs": r["msgs"],

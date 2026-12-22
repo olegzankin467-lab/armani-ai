@@ -203,9 +203,18 @@ def history_keyboard(user_id: int) -> InlineKeyboardMarkup:
     rows = []
     for c in chats:
         mark = "▸ " if c["id"] == current else ""
+        _snip = " ".join((c.get("last_text") or "").split())
+        for _pref in ("[картинка] ", "[агент] ", "[фото] ", "[код] "):
+            if _snip.startswith(_pref):
+                _snip = "🖼 " + _snip[len(_pref):] if "картинк" in _pref else _snip[len(_pref):]
+                break
+        snippet = _snip[:42]
+        label = f"{mark}{c['title']} ({c['msgs']})"
+        if snippet:
+            label += f"\n{snippet}"
         rows.append([
             InlineKeyboardButton(
-                text=f"{mark}{c['title']} ({c['msgs']})",
+                text=label,
                 callback_data=f"chatopen:{c['id']}",
             )
         ])
@@ -526,8 +535,9 @@ async def cmd_new(message: Message, state: FSMContext):
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
     await message.answer(
-        f"🆕 Новый чат создан: <b>{html.escape(chat['title'])}</b>\n"
-        "Контекст чистый — просто пиши, я в режиме текста.",
+        f"🆕 <b>Новый чат: «{html.escape(chat['title'])}»</b>\n"
+        "▸ всё, что пишешь дальше, идёт только сюда\n"
+        "▸ прежний чат остался в 📜 Истории",
         reply_markup=main_menu(),
     )
 
@@ -876,13 +886,13 @@ async def cb_chatnew(cb: CallbackQuery, state: FSMContext):
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
     await cb.answer("Новый чат создан")
-    try:
-        await cb.message.edit_text(
-            f"🆕 Создан <b>{html.escape(chat['title'])}</b> — он теперь текущий.",
-            reply_markup=history_keyboard(cb.from_user.id),
-        )
-    except TelegramBadRequest:
-        pass
+    # разделитель отдельным сообщением: видно, где в ленте начинается новый чат
+    await cb.message.answer(
+        f"🆕 <b>Новый чат: «{html.escape(chat['title'])}»</b>\n"
+        "▸ всё, что пишешь дальше, идёт только сюда\n"
+        "▸ прежний чат остался в 📜 Истории — вернись в любой момент",
+        reply_markup=main_menu(),
+    )
 
 
 @router.callback_query(F.data.startswith("chatopen:"))
@@ -898,14 +908,20 @@ async def cb_chatopen(cb: CallbackQuery, state: FSMContext):
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
     await cb.answer(f"Открыт: {chat['title']}")
-    try:
-        await cb.message.edit_text(
-            f"📜 Открыт чат <b>{html.escape(chat['title'])}</b> — контекст подгружен.\n\n"
-            "Просто пиши — я в режиме текста. Или выбери режим в меню.",
-            reply_markup=history_keyboard(cb.from_user.id),
-        )
-    except TelegramBadRequest:
-        pass
+    # рекап: что было в этом чате — отдельным сообщением в ленту
+    lines = []
+    for h in db.get_history(cb.from_user.id, limit=4):
+        who = "‹Ты›" if h["role"] == "user" else "‹ARMANI›"
+        text = " ".join((h["content"] or "").split())[:90]
+        if text:
+            lines.append(f"{who} {text}")
+    recap = "\n".join(lines) if lines else "пусто — начни диалог"
+    await cb.message.answer(
+        f"📜 <b>Чат «{html.escape(chat['title'])}»</b>\n"
+        f"▸ здесь ты был(а):\n<i>{html.escape(recap)}</i>\n\n"
+        "▸ пиши дальше — продолжаю отсюда. Всё новое идёт только в этот чат.",
+        reply_markup=main_menu(),
+    )
 
 
 @router.callback_query(F.data.startswith("chatren:"))
