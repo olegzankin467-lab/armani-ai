@@ -37,6 +37,7 @@ from aiogram.types import Update as TgUpdate
 import agent as agent_mod
 import config
 import db
+import photos
 import db_helpers
 from providers import (
     ProviderError,
@@ -1326,7 +1327,8 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None):
             label="🔍 Анализирую фото",
         )
         # фото и ответ остаются в диалоге — следующие сообщения знают про фото
-        db.add_history(message.from_user.id, "user", f"[фото] {q}")
+        _pid = photos.save_photo(message.from_user.id, image_bytes)
+        db.add_history(message.from_user.id, "user", f"[фото:{_pid}] {q}")
         db.add_history(message.from_user.id, "assistant", result)
         parts = split_llm_answer(result)
         await _edit_html(status, parts[0])
@@ -1466,7 +1468,8 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
                 total=eta_seconds("image", tier),
                 label=label,
             )
-            db.add_history(message.from_user.id, "assistant", f"[картинка] {prompt}")
+            _gpid = photos.save_photo(message.from_user.id, img_bytes)
+            db.add_history(message.from_user.id, "assistant", f"[картинка:{_gpid}] {prompt}")
             await _send_picture(message, status, img_bytes, model, prompt)
             await _follow_up(message)
             return

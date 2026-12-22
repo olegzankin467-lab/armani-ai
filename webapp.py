@@ -15,6 +15,7 @@ from aiohttp import web
 
 import config
 import db
+import photos
 import db_helpers
 
 CODE_RE = re.compile(r"```(\w+)?\n(.*?)```", re.DOTALL)
@@ -422,15 +423,17 @@ async def chat_page(request: web.Request) -> web.Response:
     for m in msgs:
         who = "Пользователь" if m["role"] == "user" else "ARMANI AI"
         cls = "msg user" if m["role"] == "user" else "msg"
+        inner = html.escape(m["content"]) if m["role"] == "user" else _answer_html(m["content"])
+        inner = photos.render_photos(inner, f"/chat/{token}")
         blocks.append(
             f"<div class='{cls}'><div class='who'>{who}</div>"
-            f"<div class='txt'>{html.escape(m['content'])}</div>"
+            f"<div class='txt'>{inner}</div>"
             f"<div class='time'>{html.escape(m['time'])}</div></div>"
         )
     body = "".join(blocks) or "<div class='msg'><div class='txt'>Чат пуст</div></div>"
     page = (
-        CHAT_PAGE.replace("__TITLE__", html.escape(chat["title"]))
-        .replace("__MESSAGES__", body)
+        SHARE_PAGE.replace("__TITLE__", html.escape(chat["title"]))
+        .replace("__BODY__", body)
     )
     return web.Response(
         text=page, content_type="text/html", headers={"Cache-Control": "no-store"}
@@ -468,7 +471,7 @@ def _tabs_html(uid: int, view_id: int) -> str:
     return "".join(tabs)
 
 
-def _chats_body(uid: int, view_id: int | None = None) -> tuple[str, str, int, int, int]:
+def _chats_body(uid: int, view_id: int | None = None, token: str = "") -> tuple[str, str, int, int, int]:
     chats = db.list_chats(uid, limit=10)
     current = db.get_current_chat(uid)
     if view_id is None:
@@ -485,9 +488,12 @@ def _chats_body(uid: int, view_id: int | None = None) -> tuple[str, str, int, in
     for m in msgs:
         who = "Пользователь" if m["role"] == "user" else "ARMANI AI"
         cls = "msg user" if m["role"] == "user" else "msg"
+        inner = html.escape(m["content"]) if m["role"] == "user" else _answer_html(m["content"])
+        if token:
+            inner = photos.render_photos(inner, f"/chats/{token}")
         blocks.append(
             f"<div class='{cls}'><div class='who'>{who}</div>"
-            f"<div class='txt'>{_answer_html(m['content'])}</div>"
+            f"<div class='txt'>{inner}</div>"
             f"<div class='time'>{html.escape(m['time'])}</div></div>"
         )
     body = "".join(blocks) or "<div class='msg'><div class='txt'>Чат пуст — напиши боту.</div></div>"
@@ -586,7 +592,7 @@ async def chats_page(request: web.Request) -> web.Response:
             view_id = qv
     except Exception:
         view_id = None
-    tabs, body, vid, cur, last_id = _chats_body(uid, view_id)
+    tabs, body, vid, cur, last_id = _chats_body(uid, view_id, token=request.match_info["token"])
     page = (
         CHATS_PAGE.replace("__TABS__", tabs)
         .replace("__BODY__", body)
@@ -672,6 +678,7 @@ body{background:#0b0b10;color:#f2f2f7;font:15px/1.55 -apple-system,'Segoe UI',Ro
 .who{font-size:10px;letter-spacing:.14em;color:rgba(255,255,255,.5);text-transform:uppercase;margin-bottom:6px}
 .txt{white-space:pre-wrap;word-wrap:break-word}
 .txt p{margin:0 0 10px}
+.photo{width:100%;max-width:420px;border-radius:16px;display:block;margin:6px 0}
 .time{font-size:10px;color:rgba(255,255,255,.4);margin-top:6px;text-align:right}
 #sendrow{flex:0 0 auto;display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:rgba(16,16,22,.5);backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%);border-top:1px solid rgba(255,255,255,.08);z-index:6}
 #sendinput{flex:1;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.18);border-radius:999px;color:#f2f2f7;padding:9px 16px;font:14px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;outline:none;box-shadow:inset 0 1px 0 rgba(255,255,255,.10);transition:border-color .25s}
@@ -872,6 +879,44 @@ function copyEl(b){navigator.clipboard.writeText(b.closest('.codebox').querySele
 </script></body></html>"""
 
 
+SHARE_PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0b0b10;color:#f2f2f7;font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif}
+#aurora{position:fixed;inset:0;z-index:-2;background:linear-gradient(120deg,#12121a,#1a1030 25%,#0d1b2e 50%,#1a1030 75%,#12121a);background-size:300% 300%;animation:aur 22s ease-in-out infinite}
+@keyframes aur{0%{background-position:0% 50%}50%{background-position:100% 50%}100%{background-position:0% 50%}}
+#aurora::before{content:'';position:absolute;inset:-40%;background:
+  radial-gradient(42% 34% at 22% 28%,rgba(124,77,255,.22),transparent 62%),
+  radial-gradient(38% 30% at 76% 22%,rgba(0,176,255,.18),transparent 60%),
+  radial-gradient(40% 32% at 62% 76%,rgba(255,64,129,.15),transparent 58%),
+  radial-gradient(36% 30% at 18% 72%,rgba(0,230,118,.12),transparent 56%);
+  animation:aur2 17s ease-in-out infinite alternate}
+@keyframes aur2{0%{transform:translate(0,0) rotate(0deg)}100%{transform:translate(3%,-2%) rotate(6deg)}}
+@media (prefers-reduced-motion:reduce){#aurora,#aurora::before{animation:none}}
+#hdr{padding:16px 16px 10px;font-size:17px;font-weight:800;position:sticky;top:0;background:rgba(18,18,24,.45);backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%);border-bottom:1px solid rgba(255,255,255,.08)}
+#bd{padding:12px;padding-bottom:40px}
+.msg{background:rgba(24,24,32,.55);backdrop-filter:blur(18px) saturate(150%);-webkit-backdrop-filter:blur(18px) saturate(150%);border:1px solid rgba(255,255,255,.12);border-radius:18px;padding:12px 14px;margin-bottom:10px;box-shadow:0 4px 18px rgba(0,0,0,.25)}
+.msg.user{background:rgba(124,77,255,.20);border-color:rgba(168,140,255,.30)}
+.who{font-size:10px;letter-spacing:.14em;color:rgba(255,255,255,.5);text-transform:uppercase;margin-bottom:6px}
+.txt{white-space:pre-wrap;word-wrap:break-word}
+.txt p{margin:0 0 10px}
+.photo{width:100%;max-width:420px;border-radius:16px;display:block;margin:6px 0}
+.time{font-size:10px;color:rgba(255,255,255,.4);margin-top:6px;text-align:right}
+code{background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.14);border-radius:8px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:#cdbfff}
+pre{background:rgba(16,16,22,.6);border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:10px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0}
+.frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}
+.frac .fn{border-bottom:1.5px solid rgba(255,255,255,.8);padding:0 5px}
+.frac .fd{padding:0 5px}
+</style></head><body>
+<div id="aurora"></div>
+<div id="hdr">🗂 __TITLE__</div>
+<div id="bd">__BODY__</div>
+</body></html>"""
+
+
 # ------------------------------------------------------------- отправка из панели
 
 _TG_BOT = None
@@ -942,14 +987,13 @@ async def chats_send(request: web.Request) -> web.Response:
 
             full_prompt = await refine_image_prompt(text, history, memory)
             img, model = await create_image(full_prompt)
+            _gpid = photos.save_photo(uid, img)
             _u1 = db.add_history(uid, "user", text)
-            _a1 = db.add_history(uid, "assistant", f"[картинка] {text}")
-            import base64 as _b64
-
+            _a1 = db.add_history(uid, "assistant", f"[картинка:{_gpid}] {text}")
+            _img_url = f"/chats/{request.match_info['token']}/photo/{_gpid}"
             answer_html = (
                 "<div class='msg'><div class='who'>ARMANI AI</div><div class='txt'>"
-                f"<img src='data:image/jpeg;base64,{_b64.b64encode(img).decode()}' "
-                "style='max-width:100%;border-radius:10px' alt='картинка'>"
+                f"<img class='photo' src='{_img_url}' alt='картинка'>"
                 f"<div class='time'>🖼 {html.escape(model)}</div></div></div>"
             )
             _mirror_photo(uid, img, text, label)
@@ -1126,6 +1170,7 @@ async def chats_poll(request: web.Request) -> web.Response:
     out = []
     for m in msgs:
         inner = html.escape(m["content"]) if m["role"] == "user" else _answer_html(m["content"])
+        inner = photos.render_photos(inner, f"/chats/{request.match_info['token']}")
         who = "Пользователь" if m["role"] == "user" else "ARMANI AI"
         cls = "msg user" if m["role"] == "user" else "msg"
         out.append({
@@ -1140,6 +1185,21 @@ async def chats_poll(request: web.Request) -> web.Response:
         "cur": db.get_current_chat(uid),
         "title": chat["title"],
     })
+
+
+async def chat_photo(request: web.Request) -> web.Response:
+    """Фото для мини-апа и share-страницы (токен панели или share-токен)."""
+    token = request.match_info["token"]
+    uid = chats_token_uid(token)
+    if not uid:
+        chat = db.get_chat_by_token(token)
+        uid = int(chat["user_id"]) if chat else None
+    if not uid:
+        return web.Response(status=404)
+    f = photos.photo_path(uid, request.match_info["pid"])
+    if not f:
+        return web.Response(status=404)
+    return web.FileResponse(f, headers={"Cache-Control": "public, max-age=86400"})
 
 
 async def healthz(request: web.Request) -> web.Response:
@@ -1159,6 +1219,8 @@ def build_app() -> web.Application:
     app.router.add_post("/chats/{token}/delete", chats_delete)
     app.router.add_post("/chats/{token}/share", chats_share)
     app.router.add_get("/chats/{token}/poll", chats_poll)
+    app.router.add_get("/chats/{token}/photo/{pid}", chat_photo)
+    app.router.add_get("/chat/{token}/photo/{pid}", chat_photo)
 
     app.router.add_get("/oauth/google/start", oauth_start)
     app.router.add_get("/oauth/google/callback", oauth_callback)
