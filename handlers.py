@@ -233,6 +233,16 @@ def memory_keyboard(has_memory: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+_IMAGE_INTENT_RE = re.compile(
+    # «нарисуй/нарисовать …» — глагол рисования сам по себе (кроме вопроса «как нарисовать»)
+    r"(?<!как )(?<!Как )\b(нарисуй|нарисуйте|нарисовать)\b"
+    # остальные глаголы-команды — только рядом с «картинкой/изображением/…»
+    r"|\b(сгенерируй|сгенерируйте|создай|создайте|сделай|сделайте|покажи|покажите|хочу|нужна|нужен)\b[^.\n]{0,50}?"
+    r"\b(картинк|изображени|рисунок|рисов|пейзаж|портрет|логотип|обои|арт\b|фото)",
+    re.I,
+)
+
+
 _SEARCH_INTENT_RE = re.compile(
     r"(погугли|поищи|поиск(ом|ать)?\s|"
     r"найди[^.\n]{0,30}(инете|интернет|стать|ссылк|информ|новост|цен|источник|где\s+купить)|"
@@ -1393,8 +1403,15 @@ async def on_voice(message: Message, state: FSMContext, bot: Bot):
         await status.edit_text(f"🎙 Ты сказал: «{html.escape(txt[:180])}»")
         msg2 = message.model_copy(update={"text": txt, "voice": None, "audio": None})
         await state.set_state(Wait.prompt)
-        await state.update_data(mode="text")
-        db.set_mode(message.from_user.id, "text")
+        prev_mode = (await state.get_data()).get("mode") or (row["mode"] if "mode" in row.keys() else "text")
+        if _IMAGE_INTENT_RE.search(txt):
+            vmode = "image"      # голосом попросил картинку → рисуем
+        elif prev_mode in ("image", "agent", "code"):
+            vmode = prev_mode    # выбранный режим уважаем
+        else:
+            vmode = "text"
+        await state.update_data(mode=vmode)
+        db.set_mode(message.from_user.id, vmode)
         await on_prompt(msg2, state, bot)
     except ProviderNotConfigured:
         await status.edit_text("🎙 Распознавание речи недоступно — напиши запрос текстом.")
@@ -1422,6 +1439,12 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
     if not prompt:
         await message.answer("Пришли промпт текстом.")
         return
+
+    # «сгенерируй картинку…» из текста или голоса — молча едем в режим Картинка
+    if mode == "text" and _IMAGE_INTENT_RE.search(prompt):
+        mode = "image"
+        await state.update_data(mode="image")
+        db.set_mode(message.from_user.id, "image")
 
     # «запомни …» — прямая запись в долгосрочную память
     if mode in ("text", "code", "agent") and prompt.lower().startswith("запомни"):
