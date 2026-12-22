@@ -33,6 +33,22 @@ async def main():
     dp.update.outer_middleware(AccessGate())  # приватный режим: white-list
     dp.include_router(router)
 
+    # Шапка бота: кнопка мини-апа «🗂 Чаты» (вкладки всех чатов + ввод).
+    # Telegram в шапке показывает ТОЛЬКО её — это максимум платформы.
+    if config.WEBAPP_READY:
+        from aiogram.types import MenuButtonWebApp, WebAppInfo
+
+        try:
+            await bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="🗂 Чаты",
+                    web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp"),
+                )
+            )
+            logging.info("Шапка бота: кнопка 🗂 Чаты → /chatsapp")
+        except Exception as e:
+            logging.warning("set_chat_menu_button не удался: %s", e)
+
     # Мини-приложение: HTTP-сервер на PORT (если задан PUBLIC_URL)
     runner = None
     if config.WEBAPP_READY:

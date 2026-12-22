@@ -484,6 +484,85 @@ def _chats_body(uid: int, view_id: int | None = None) -> tuple[str, int, int, in
     return "".join(tabs), body, int(view_id), int(current)
 
 
+_UID_TOKENS: dict[int, tuple[str, float]] = {}
+
+
+def _uid_token(uid: int) -> str:
+    """Стабильный токен панели на 12ч: один юзер — одна ссылка (шапка бота)."""
+    now = time.time()
+    ent = _UID_TOKENS.get(uid)
+    if ent and now - ent[1] < 43200:
+        return ent[0]
+    token = chats_token_create(uid)
+    _UID_TOKENS[uid] = (token, now)
+    if len(_UID_TOKENS) > 2000:
+        for k in [k for k, (_, ts) in _UID_TOKENS.items() if now - ts > 43200]:
+            _UID_TOKENS.pop(k, None)
+    return token
+
+
+def _initdata_uid_raw(raw: str | None) -> int | None:
+    """UID из Telegram initData (подписывается ботом — подделать нельзя)."""
+    if not raw:
+        return None
+    try:
+        import hashlib, hmac, json as _json
+        from urllib.parse import parse_qsl
+
+        pairs = dict(parse_qsl(raw))
+        h = pairs.pop("hash", "")
+        check = chr(10).join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret = hmac.new(b"WebAppData", config.BOT_TOKEN.encode(), hashlib.sha256).digest()
+        ok = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest() == h
+        if not ok:
+            return None
+        user = _json.loads(pairs.get("user", "{}"))
+        return int(user.get("id")) or None
+    except Exception:
+        return None
+
+
+def _initdata_uid(request: web.Request) -> int | None:
+    return _initdata_uid_raw(request.headers.get("X-Tg-Init"))
+
+
+LAUNCHER = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Чаты — ARMANI AI</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>body{background:#0d0d0f;color:#e9e9ee;font:15px -apple-system,'Segoe UI',Roboto,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh}</style>
+</head><body><div id="st">🗂 Открываю чаты…</div>
+<script>
+(async()=>{
+const st=document.getElementById('st');
+try{
+  const init=window.Telegram&&window.Telegram.WebApp?window.Telegram.WebApp.initData:'';
+  if(!init){st.textContent='Открой панель кнопкой 🗂 Чаты в шапке бота.';return}
+  const r=await fetch('/chatsapp/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({init})});
+  if(!r.ok){st.textContent='Не удалось открыть: подпись Telegram не прошла.';return}
+  const d=await r.json();
+  location.replace('/chats/'+d.token);
+}catch(e){st.textContent='Сеть: попробуй ещё раз'}
+})();
+</script></body></html>"""
+
+
+async def chats_app(request: web.Request) -> web.Response:
+    """Шапка бота: лаунчер берёт initData из Telegram.WebApp и обменивает на токен."""
+    return web.Response(text=LAUNCHER, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+async def chats_auth(request: web.Request) -> web.Response:
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad"}, status=400)
+    uid = _initdata_uid_raw(data.get("init"))
+    if not uid:
+        return web.json_response({"error": "bad signature"}, status=401)
+    return web.json_response({"token": _uid_token(uid)})
+
+
 async def chats_page(request: web.Request) -> web.Response:
     uid = chats_token_uid(request.match_info["token"])
     if not uid:
@@ -809,6 +888,8 @@ async def healthz(request: web.Request) -> web.Response:
 
 def build_app() -> web.Application:
     app = web.Application()
+    app.router.add_get("/chatsapp", chats_app)
+    app.router.add_post("/chatsapp/auth", chats_auth)
     app.router.add_get("/chats/{token}", chats_page)
     app.router.add_get("/chats/{token}/messages", chats_messages)
     app.router.add_post("/chats/{token}/switch", chats_switch)
