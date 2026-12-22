@@ -4,6 +4,8 @@
 """
 
 import html
+
+from sanitizer import _math_to_unicode
 import re
 import secrets
 import time
@@ -131,7 +133,7 @@ def _answer_html(answer: str) -> str:
                 f"<pre><code>{html.escape(part.rstrip())}</code></pre></div>"
             )
             continue
-        md = _md_blocks(part)
+        md = _md_blocks(_math_to_unicode(part))
         if md:
             out.append(md)
     return "".join(out).strip() or "<p>(пусто)</p>"

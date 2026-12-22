@@ -295,57 +295,7 @@ MD_BOLD = re.compile(r"\*\*(.+?)\*\*", re.S)
 MD_ITAL = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
 
 
-_SUP = str.maketrans("0123456789+-=()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿ")
-_SUB = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
-_MATH_WORDS = {
-    "times": "×", "cdot": "·", "div": "÷", "pm": "±", "mp": "∓",
-    "leq": "≤", "le": "≤", "geq": "≥", "ge": "≥", "neq": "≠", "ne": "≠",
-    "approx": "≈", "equiv": "≡", "infty": "∞", "sum": "∑", "prod": "∏",
-    "partial": "∂", "to": "→", "rightarrow": "→", "leftarrow": "←",
-    "Rightarrow": "⇒", "in": "∈", "notin": "∉", "subset": "⊂", "cup": "∪",
-    "cap": "∩", "circ": "∘", "degree": "°", "prime": "′", "ldots": "…",
-    "cdots": "⋯", "dots": "…", "angle": "∠", "perp": "⊥", "parallel": "∥",
-    "int": "∫", "sqrt": "√",
-    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε",
-    "zeta": "ζ", "eta": "η", "theta": "θ", "kappa": "κ", "lambda": "λ",
-    "mu": "μ", "nu": "ν", "xi": "ξ", "pi": "π", "rho": "ρ", "sigma": "σ",
-    "tau": "τ", "phi": "φ", "psi": "ψ", "omega": "ω",
-    "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ", "Xi": "Ξ",
-    "Pi": "Π", "Sigma": "Σ", "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
-}
-
-
-def _math_inner(m: str) -> str:
-    """LaTeX-формула → читаемый юникод: \\frac{a}{b}→(a)/(b), a^2→a², \\pi→π…"""
-    m = re.sub(r"\\left|\\right", "", m)
-    m = re.sub(r"\\sqrt\{([^{}]{1,60})\}", r"√(\1)", m)
-    m = re.sub(r"\\frac\{([^{}]{1,60})\}\{([^{}]{1,60})\}", r"(\1)/(\2)", m)
-    m = re.sub(r"\\(?:text|mathrm|mathbf|mathbb|mathit|operatorname)\{([^{}]{1,80})\}", r"\1", m)
-
-    def _cmd(mm):
-        w = mm.group(1)
-        return _MATH_WORDS.get(w, " ")
-
-    m = re.sub(r"\\([A-Za-z]+)", _cmd, m)
-    m = re.sub(r"\\[,;! ]", " ", m)
-    m = re.sub(r"\\\\", "\n", m)
-    m = re.sub(r"\^\{([^{}]{1,12})\}", lambda mm: mm.group(1).translate(_SUP), m)
-    m = re.sub(r"\^(\d|n)", lambda mm: mm.group(1).translate(_SUP), m)
-    m = re.sub(r"_\{([^{}]{1,12})\}", lambda mm: mm.group(1).translate(_SUB), m)
-    m = re.sub(r"_(\d)", lambda mm: mm.group(1).translate(_SUB), m)
-    return m.replace("{", "").replace("}", "").strip()
-
-
-def _math_to_unicode(text: str) -> str:
-    r"""Убирает LaTeX из ответа: $$...$$, $...$, \[...\] → обычные символы."""
-    text = re.sub(r"\$\$(.+?)\$\$", lambda m: _math_inner(m.group(1)), text, flags=re.S)
-    text = re.sub(r"\\\[(.+?)\\\]", lambda m: _math_inner(m.group(1)), text, flags=re.S)
-    text = re.sub(r"\\\((.+?)\\\)", lambda m: _math_inner(m.group(1)), text)
-    # $формула$ — содержимое без пробела в начале, не валюта
-    text = re.sub(r"\$([^\s$][^$\n]{0,118}?)\$", lambda m: _math_inner(m.group(1)), text)
-    # маркеры списков * → •
-    text = re.sub(r"(?m)^\s*\*\s+", "• ", text)
-    return text
+from sanitizer import _math_to_unicode  # noqa: E402
 
 
 def _md_to_html(plain: str) -> str:
