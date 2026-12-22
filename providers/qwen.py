@@ -702,7 +702,7 @@ async def refine_image_prompt(prompt: str, history: list[dict], memory: str = ""
             (f"ПРЕДПОЧТЕНИЯ ПОЛЬЗОВАТЕЛЯ (вплети, если относятся к картинке): {memory[:300]}\n\n" if memory else "")
             + (f"ИСТОРИЯ:\n{ctx}\n\n" if history else "")
             + f"ЗАПРОС: {prompt[:400]}",
-            mode="text", memory="", history=None, tier="flash",
+            mode="text", memory="", history=None, tier="neon",
             system_override=(
                 "You are an image-generation prompt director. Write ONE detailed ENGLISH "
                 "prompt (60-90 words) for an image generator based on the user's request.\n"
@@ -711,10 +711,18 @@ async def refine_image_prompt(prompt: str, history: list[dict], memory: str = ""
                 "2. Fix typos silently («паурлифтер» → powerlifter). Resolve ambiguities with "
                 "common sense: «на сцене» = performing on a theater stage, NOT a painting "
                 "scene, NOT an easel, NOT a canvas.\n"
-                "3. Dialogue history is ONLY to understand intent or expand follow-ups "
+                "3. RUSSIAN SLANG GLOSSARY (apply when present): «чел» = young guy; "
+                "«панелька» = Soviet-era panel apartment building; «подъезд» = apartment "
+                "building stairwell/entrance; «качает банку/банки» = lifting a dumbbell "
+                "(gym slang, NOT a can/jar); «лавочка» = bench; «ноут» = laptop; "
+                "«труба» on a roof = chimney; «тачка» = car; «крендель» = dude.\n"
+                "4. Dialogue history is ONLY to understand intent or expand follow-ups "
                 "(«более детально», «а теперь ночью»). NEVER copy prompt examples or answers "
                 "from assistant messages into the result.\n"
-                "4. Reply with ONLY the English prompt: one coherent description, no "
+                "5. Depict real-world scenes LITERALLY (real stairwell walls, real buildings, "
+                "real objects) — do NOT turn objects into murals, paintings or abstract art "
+                "unless the user explicitly asks for an art style.\n"
+                "6. Reply with ONLY the English prompt: one coherent description, no "
                 "explanations, no quotes, no lists. You are inside the image pipeline — "
                 "never say you cannot draw, never ask to resend."
             ),
