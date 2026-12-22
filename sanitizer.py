@@ -30,6 +30,9 @@ _MATH_WORDS = {
     "cap": "∩", "circ": "∘", "degree": "°", "prime": "′", "ldots": "…",
     "cdots": "⋯", "dots": "…", "angle": "∠", "perp": "⊥", "parallel": "∥",
     "int": "∫", "sqrt": "√",
+    "sin": "sin", "cos": "cos", "tan": "tan", "cot": "cot", "sec": "sec", "csc": "csc",
+    "log": "log", "ln": "ln", "lg": "lg", "exp": "exp", "lim": "lim", "max": "max", "min": "min",
+    "left": "", "right": "", "displaystyle": "", "limits": "", "quad": " ", "qquad": "  ",
     "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε",
     "zeta": "ζ", "eta": "η", "theta": "θ", "kappa": "κ", "lambda": "λ",
     "mu": "μ", "nu": "ν", "xi": "ξ", "pi": "π", "rho": "ρ", "sigma": "σ",
@@ -62,6 +65,15 @@ def _math_inner(m: str) -> str:
 
 def _math_to_unicode(text: str) -> str:
     """Убирает LaTeX и артефакты моделей ($$, /, *) из ответа."""
+    # код не трогаем (в нём \n, \frac и прочие бэкслеши легитимны)
+    _codes: list = []
+
+    def _cst(mm):
+        _codes.append(mm.group(0))
+        return chr(2) + str(len(_codes) - 1) + chr(2)
+
+    text = re.sub(r"```.*?```", _cst, text, flags=re.S)
+    text = re.sub(r"`[^`\n]+`", _cst, text)
     text = re.sub(r"\$\$(.+?)\$\$", lambda m: _math_inner(m.group(1)), text, flags=re.S)
     text = re.sub(r"\\\[(.+?)\\\]", lambda m: _math_inner(m.group(1)), text, flags=re.S)
     text = re.sub(r"\\\((.+?)\\\)", lambda m: _math_inner(m.group(1)), text)
@@ -77,6 +89,10 @@ def _math_to_unicode(text: str) -> str:
                   lambda mm: mm.group(1).translate(_SUP), text)
     text = re.sub(r"(?<=[A-Za-zА-Яа-я0-9])_(\d)",
                   lambda mm: mm.group(1).translate(_SUB), text)
+    # голые команды LaTeX вне формул: \sin → sin, \gamma → γ, \left → ничего
+    text = re.sub(r"\\([A-Za-z]+)", lambda mm: _MATH_WORDS.get(mm.group(1), mm.group(1)), text)
+    text = re.sub(r"\\[,;! ]", " ", text)
+    text = re.sub(chr(2) + r"(\d+)" + chr(2), lambda m: _codes[int(m.group(1))], text)
     # маркеры списков * → •
     text = re.sub(r"(?m)^\s*\*\s+", "• ", text)
     text = _collapse_slash_artifacts(text)
@@ -112,6 +128,31 @@ def _frac_art(num: str, den: str) -> str:
     return num.center(w) + chr(10) + bar + chr(10) + den.center(w)
 
 
+_VULGAR = {
+    ("1", "2"): "½", ("1", "3"): "⅓", ("2", "3"): "⅔", ("1", "4"): "¼",
+    ("3", "4"): "¾", ("1", "5"): "⅕", ("2", "5"): "⅖", ("3", "5"): "⅗",
+    ("4", "5"): "⅘", ("1", "6"): "⅙", ("5", "6"): "⅚", ("1", "8"): "⅛",
+    ("3", "8"): "⅜", ("5", "8"): "⅝", ("7", "8"): "⅞",
+}
+_INT_RE = re.compile(r"^\d{1,3}$")
+_FRAC_SLASH = chr(0x2044)
+
+
+def _frac_inline(num: str, den: str) -> str:
+    """Дробь одной строкой: 1/2→½, 12/5→¹²⁄₅, a×h/2→(a × h)⁄2."""
+    num, den = num.strip(), den.strip()
+    if _INT_RE.match(num) and _INT_RE.match(den):
+        v = _VULGAR.get((num, den))
+        if v:
+            return v
+        return num.translate(_SUP) + _FRAC_SLASH + den.translate(_SUB)
+
+    def _wrap(x: str) -> str:
+        return "(" + x + ")" if re.search(r"[+\-×÷·^\s]", x) else x
+
+    return _wrap(num) + _FRAC_SLASH + _wrap(den)
+
+
 def _frac_render(num: str, den: str, mode: str, depth: int, tokens: list) -> str:
     num_f = _math_inner(num)
     den_f = _math_inner(den)
@@ -120,11 +161,9 @@ def _frac_render(num: str, den: str, mode: str, depth: int, tokens: list) -> str
             "<span class='frac'><span class='fn'>" + html_escape(num_f)
             + "</span><span class='fd'>" + html_escape(den_f) + "</span></span>"
         )
-    elif depth == 0:
-        tokens.append('<pre>' + html_escape(_frac_art(num_f, den_f)) + '</pre>')
-    else:
-        return '(' + num_f + ')/(' + den_f + ')'
-    return chr(3) + str(len(tokens) - 1) + chr(3)
+        return chr(3) + str(len(tokens) - 1) + chr(3)
+    # Telegram: инлайн-дробь одной строкой (блоки-«код» с </> разваливали ответ)
+    return _frac_inline(num_f, den_f)
 
 
 def _convert_fractions(text: str, mode: str, depth: int, tokens: list) -> str:
@@ -153,5 +192,15 @@ def _convert_fractions(text: str, mode: str, depth: int, tokens: list) -> str:
 
 def fractions_stash(text: str, mode: str) -> tuple[str, list]:
     tokens: list = []
+    # код не конвертим: ```…``` и `…` прячем на время работы с дробями
+    _codes: list = []
+
+    def _cst(mm):
+        _codes.append(mm.group(0))
+        return chr(2) + str(len(_codes) - 1) + chr(2)
+
+    text = re.sub(r"```.*?```", _cst, text, flags=re.S)
+    text = re.sub(r"`[^`\n]+`", _cst, text)
     converted = _convert_fractions(text, mode, 0, tokens)
+    converted = re.sub(chr(2) + r"(\d+)" + chr(2), lambda m: _codes[int(m.group(1))], converted)
     return converted, tokens

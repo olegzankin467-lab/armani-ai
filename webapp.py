@@ -147,7 +147,7 @@ def _answer_html(answer: str) -> str:
 
 
 PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>ARMANI AI — ответ</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
@@ -392,7 +392,7 @@ async def app_page(request: web.Request) -> web.Response:
 
 
 CHAT_PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>ARMANI AI — чат</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
@@ -544,7 +544,7 @@ def _initdata_uid(request: web.Request) -> int | None:
 
 
 LAUNCHER = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>Чаты — ARMANI AI</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>body{background:#0d0d0f;color:#e9e9ee;font:15px -apple-system,'Segoe UI',Roboto,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh}</style>
@@ -645,7 +645,7 @@ async def chats_switch(request: web.Request) -> web.Response:
 
 
 CHAT_PAGE = CHATS_PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>__TITLE__</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
@@ -681,7 +681,7 @@ body{background:#0b0b10;color:#f2f2f7;font:15px/1.55 -apple-system,'Segoe UI',Ro
 .photo{width:100%;max-width:420px;border-radius:16px;display:block;margin:6px 0}
 .time{font-size:10px;color:rgba(255,255,255,.4);margin-top:6px;text-align:right}
 #sendrow{flex:0 0 auto;display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:rgba(16,16,22,.5);backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%);border-top:1px solid rgba(255,255,255,.08);z-index:6}
-#sendinput{flex:1;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.18);border-radius:999px;color:#f2f2f7;padding:9px 16px;font:14px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;outline:none;box-shadow:inset 0 1px 0 rgba(255,255,255,.10);transition:border-color .25s}
+#sendinput{flex:1;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.18);border-radius:999px;color:#f2f2f7;padding:9px 16px;font:16px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;outline:none;box-shadow:inset 0 1px 0 rgba(255,255,255,.10);transition:border-color .25s}
 #sendinput:focus{border-color:rgba(184,166,255,.6)}
 #sendinput::placeholder{color:rgba(255,255,255,.35)}
 #sendbtn{background:rgba(255,255,255,.22);color:#fff;border:1px solid rgba(255,255,255,.3);border-radius:999px;padding:0 16px;font-size:13px;font-weight:700;cursor:pointer;backdrop-filter:blur(16px) saturate(160%);-webkit-backdrop-filter:blur(16px) saturate(160%);transition:transform .45s cubic-bezier(.2,1.7,.4,1);box-shadow:inset 0 1px 0 rgba(255,255,255,.2)}
@@ -692,7 +692,7 @@ body{background:#0b0b10;color:#f2f2f7;font:15px/1.55 -apple-system,'Segoe UI',Ro
 #modal{position:absolute;inset:0;background:rgba(0,0,0,.45);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);z-index:20;display:flex;align-items:center;justify-content:center}
 #modalbox{background:rgba(28,28,36,.75);backdrop-filter:blur(28px) saturate(170%);-webkit-backdrop-filter:blur(28px) saturate(170%);border:1px solid rgba(255,255,255,.18);border-radius:22px;padding:18px;width:min(88vw,330px);box-shadow:0 20px 60px rgba(0,0,0,.5)}
 #modaltitle{font-weight:700;margin-bottom:10px;font-size:15px}
-#modalinput{width:100%;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.18);border-radius:999px;color:#f2f2f7;padding:10px 16px;font-size:14px;outline:none}
+#modalinput{width:100%;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.18);border-radius:999px;color:#f2f2f7;padding:10px 16px;font-size:16px;outline:none}
 #modalbtns{display:flex;gap:8px;margin-top:14px}
 #modalbtns button{flex:1;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.18);border-radius:999px;color:#f2f2f7;padding:8px 0;font-size:13px;font-weight:600;cursor:pointer;transition:transform .45s cubic-bezier(.2,1.7,.4,1)}
 #modalbtns button:active{transform:scale(.94)}
@@ -735,11 +735,16 @@ pre{background:rgba(16,16,22,.6);border:1px solid rgba(255,255,255,.12);border-r
 const TOKEN="__TOKEN__";let viewId=__VIEW__,curIdNow=__CUR__,lastId=__LASTID__;
 function fit(){
   const vv=window.visualViewport;
-  const h=Math.round(vv?vv.height:window.innerHeight);
+  let h=Math.round(vv?vv.height:window.innerHeight);
+  try{const sh=Telegram.WebApp.viewportStableHeight;if(sh)h=Math.min(h,Math.round(sh))}catch(e){}
+  if(h<200)h=200;
   document.body.style.height=h+'px';
+  if(window.scrollY)window.scrollTo(0,0);
   const bd=document.getElementById('body');
   if(bd&&bd.scrollHeight-bd.scrollTop-bd.clientHeight<160)bd.scrollTop=bd.scrollHeight;
 }
+const _inp=document.getElementById('sendinput');
+if(_inp){_inp.addEventListener('focus',()=>{setTimeout(fit,300);setTimeout(fit,700)})}
 if(window.visualViewport){visualViewport.addEventListener('resize',fit);visualViewport.addEventListener('scroll',fit)}
 window.addEventListener('resize',fit);
 try{Telegram.WebApp.onEvent('viewportChanged',fit);Telegram.WebApp.expand()}catch(e){}
@@ -880,7 +885,7 @@ function copyEl(b){navigator.clipboard.writeText(b.closest('.codebox').querySele
 
 
 SHARE_PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>__TITLE__</title>
 <style>
 :root{color-scheme:dark}
