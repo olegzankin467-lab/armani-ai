@@ -404,15 +404,37 @@ def _preview_html(result: str, limit: int = 800) -> str:
     return split_llm_answer(cut, max_parts=1)[0]
 
 
+def _chat_tabs_kb(user_id: int, with_follow: bool = True) -> InlineKeyboardMarkup:
+    """Панель чатов-«модулей» под ответом: тап по вкладке = мгновенный переход
+    в тот чат (контекст и рекап только его). Текущий помечен •."""
+    chats = db.list_chats(user_id)
+    current = db.get_current_chat(user_id)
+    rows: list[list[InlineKeyboardButton]] = []
+    tabs = []
+    for c in chats[:4]:
+        t = str(c["title"])
+        if len(t) > 14:
+            t = t[:13] + "…"
+        mark = "• " if c["id"] == current else ""
+        tabs.append(InlineKeyboardButton(text=f"{mark}{t}", callback_data=f"chatopen:{c['id']}"))
+    if tabs:
+        rows.append(tabs)
+    if len(chats) > 4:
+        rows.append([InlineKeyboardButton(
+            text=f"📜 Ещё чаты ({len(chats) - 4})…", callback_data="history")])
+    if with_follow:
+        rows.append([
+            InlineKeyboardButton(text="💬 Продолжить", callback_data="follow:stay"),
+            InlineKeyboardButton(text="🆕 Новый чат", callback_data="follow:new"),
+            InlineKeyboardButton(text="📋 Меню", callback_data="menu"),
+        ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 async def _follow_up(message: Message):
-    """После ответа — выбор: продолжить / новый чат / меню."""
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="💬 Продолжить", callback_data="follow:stay"),
-        InlineKeyboardButton(text="🆕 Новый чат", callback_data="follow:new"),
-        InlineKeyboardButton(text="📋 Меню", callback_data="menu"),
-    ]])
+    """После ответа — панель чатов + продолжить / новый / меню."""
     try:
-        await message.answer("Что дальше?", reply_markup=kb)
+        await message.answer("Что дальше?", reply_markup=_chat_tabs_kb(message.from_user.id))
     except TelegramBadRequest:
         pass
 
@@ -538,7 +560,7 @@ async def cmd_new(message: Message, state: FSMContext):
         f"🆕 <b>Новый чат: «{html.escape(chat['title'])}»</b>\n"
         "▸ всё, что пишешь дальше, идёт только сюда\n"
         "▸ прежний чат остался в 📜 Истории",
-        reply_markup=main_menu(),
+        reply_markup=_chat_tabs_kb(message.from_user.id, with_follow=False),
     )
 
 
@@ -815,9 +837,16 @@ async def cb_follow_new(cb: CallbackQuery, state: FSMContext):
     await state.update_data(mode="text")
     await cb.answer("Новый чат создан")
     try:
-        await cb.message.edit_text("🆕 Новый чат создан — пиши вопрос.")
+        await cb.message.edit_text("🆕 Новый чат создан.")
     except TelegramBadRequest:
         pass
+    chat = db.get_chat(cid)
+    await cb.message.answer(
+        f"🆕 <b>Новый чат: «{html.escape(chat['title'])}»</b>\n"
+        "▸ всё, что пишешь дальше, идёт только сюда\n"
+        "▸ переключайся вкладками ниже — прежний чат не потеряется",
+        reply_markup=_chat_tabs_kb(cb.from_user.id, with_follow=False),
+    )
 
 
 # ------------------------------------------------------- модель (Flash/Neon/Carbon)
@@ -891,7 +920,7 @@ async def cb_chatnew(cb: CallbackQuery, state: FSMContext):
         f"🆕 <b>Новый чат: «{html.escape(chat['title'])}»</b>\n"
         "▸ всё, что пишешь дальше, идёт только сюда\n"
         "▸ прежний чат остался в 📜 Истории — вернись в любой момент",
-        reply_markup=main_menu(),
+        reply_markup=_chat_tabs_kb(cb.from_user.id, with_follow=False),
     )
 
 
@@ -920,7 +949,7 @@ async def cb_chatopen(cb: CallbackQuery, state: FSMContext):
         f"📜 <b>Чат «{html.escape(chat['title'])}»</b>\n"
         f"▸ здесь ты был(а):\n<i>{html.escape(recap)}</i>\n\n"
         "▸ пиши дальше — продолжаю отсюда. Всё новое идёт только в этот чат.",
-        reply_markup=main_menu(),
+        reply_markup=_chat_tabs_kb(cb.from_user.id),
     )
 
 
