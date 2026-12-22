@@ -1489,8 +1489,6 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
         if mode == "image":
             history = db.get_history(message.from_user.id)
             full_prompt = await refine_image_prompt(prompt, history, memory=row["memory"])
-            if row["memory"] and row["memory"] not in full_prompt:
-                full_prompt = f"{row['memory']}\n\n{full_prompt}"
             db.add_history(message.from_user.id, "user", prompt)
             asyncio.create_task(_autoname_chat(message.from_user.id, f"Картинка: {prompt}"))
             img_bytes, model = await run_with_eta(

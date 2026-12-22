@@ -390,13 +390,17 @@ async def chat(
     memory: str = "",
     history: list[dict] | None = None,
     tier: str = "flash",
+    system_override: str | None = None,
 ) -> str:
-    """Диалог с учётом памяти (инструкций), истории и выбранного уровня модели."""
+    """Диалог с учётом памяти (инструкций), истории и выбранного уровня модели.
+    system_override — свой системный промпт (без юзерских правил 1-8) для
+    внутренних конвейеров (промпт-режиссёр, vision-директор)."""
     chain = healthy_chain(tier)
     if not chain:
         raise ProviderNotConfigured()
 
-    messages: list[dict] = [{"role": "system", "content": _system(mode, memory)}]
+    system = system_override if system_override else _system(mode, memory)
+    messages: list[dict] = [{"role": "system", "content": system}]
     if history:
         messages.extend(history)
     messages.append({"role": "user", "content": prompt})
@@ -423,11 +427,15 @@ async def _vision(
     image_bytes: bytes,
     memory: str = "",
     history: list[dict] | None = None,
+    system_override: str | None = None,
 ) -> str:
     base, key, model = route
     b64 = base64.b64encode(image_bytes).decode()
     data_url = f"data:image/jpeg;base64,{b64}"
-    messages: list[dict] = [{"role": "system", "content": _system("text", memory)}]
+    messages: list[dict] = [{
+        "role": "system",
+        "content": system_override if system_override else _system("text", memory),
+    }]
     if history:
         messages.extend(history)
     messages.append(
@@ -455,7 +463,8 @@ _VISION_LABELS = {"gemini", "cheapdev"}  # у groq нет vision-моделей
 
 
 async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
-                       tier: str = "flash", history: list[dict] | None = None) -> str:
+                       tier: str = "flash", history: list[dict] | None = None,
+                       system_override: str | None = None) -> str:
     """Vision через пул: провайдер упал → пробуем следующий."""
     chain = [r for r in healthy_chain(tier) if r[3] in _VISION_LABELS]
     if not chain:
@@ -465,7 +474,8 @@ async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
     last_err: Exception | None = None
     for base, key, model, label in chain:
         try:
-            out = await _vision((base, key, model), instruction, image_bytes, memory, history=history)
+            out = await _vision((base, key, model), instruction, image_bytes, memory,
+                                history=history, system_override=system_override)
             prov_ok(label)
             prov_track(label, model, ok=True)
             return out
@@ -513,7 +523,17 @@ async def transform_prompt(image_bytes: bytes, instruction: str, memory: str = "
         "the instruction to this scene, preserving the subject's identity and key details. "
         "Reply with the prompt only, no introductions, no quotes."
     )
-    return await _vision_pool(image_bytes, instruction, memory, "flash")
+    return await _vision_pool(
+        image_bytes, instruction, memory, "flash",
+        system_override=(
+            "You are an expert art director converting a user's photo + Russian "
+            "instruction into ONE detailed ENGLISH prompt (60-90 words) for an image "
+            "generator. Describe what is in the photo and apply the requested changes "
+            "(style, scene, mood, details). Reply with ONLY the English prompt, no "
+            "explanations, no quotes. You are inside the image pipeline — never say "
+            "you cannot draw."
+        ),
+    )
 
 
 # ------------------------------------------------------- общее для async-задач
@@ -670,25 +690,36 @@ async def download_image(url: str) -> bytes:
 
 
 async def refine_image_prompt(prompt: str, history: list[dict], memory: str = "") -> str:
-    """Если промпт-продолжение («более детально», «добавь закат») — модель разворачивает
-    его в самостоятельный детальный промпт с учётом последних сообщений диалога."""
-    if not history:
-        return prompt
+    """Промпт-режиссёр: запрос пользователя (даже с опечатками, по-русски) → детальный
+    АНГЛИЙСКИЙ промпт для генератора изображений. Продолжения («а теперь ночью»)
+    разворачивает относительно предыдущей картинки; историю использует только чтобы
+    понять замысел — примеры промптов из ответов ассистента НЕ переносит."""
     if not provider_chain("flash"):
         return prompt
-    ctx = "\n".join(f"[{m['role']}] {m['content'][:200]}" for m in history[-6:])
+    ctx = "\n".join(f"[{m['role']}] {(m.get('content') or '')[:160]}" for m in history[-6:])
     try:
-        return await chat(
-            "Ты редактор промптов для генератора изображений. Ниже — история диалога "
-            "и НОВЫЙ запрос пользователя. Если новый запрос отсылается к предыдущей "
-            "картинке («более детально», «а теперь ночью», «добавь дождь») — напиши "
-            "ПОЛНЫЙ самостоятельный промпт: опиши сцену из истории со всеми деталями "
-            "и примени изменение. Если запрос самодостаточный — верни его как есть "
-            "(можно чуть улучшить детализацию). Ответь ТОЛЬКО финальным промптом "
-            "без пояснений, 15–60 слов.\n\n"
-            f"ИСТОРИЯ:\n{ctx}\n\nНОВЫЙ ЗАПРОС: {prompt[:300]}",
-            mode="text", memory=memory, history=None, tier="flash",
+        out = await chat(
+            (f"ПРЕДПОЧТЕНИЯ ПОЛЬЗОВАТЕЛЯ (вплети, если относятся к картинке): {memory[:300]}\n\n" if memory else "")
+            + (f"ИСТОРИЯ:\n{ctx}\n\n" if history else "")
+            + f"ЗАПРОС: {prompt[:400]}",
+            mode="text", memory="", history=None, tier="flash",
+            system_override=(
+                "You are an image-generation prompt director. Write ONE detailed ENGLISH "
+                "prompt (60-90 words) for an image generator based on the user's request.\n"
+                "Rules:\n"
+                "1. Translate and expand: subjects, action, setting, lighting, style, camera angle.\n"
+                "2. Fix typos silently («паурлифтер» → powerlifter). Resolve ambiguities with "
+                "common sense: «на сцене» = performing on a theater stage, NOT a painting "
+                "scene, NOT an easel, NOT a canvas.\n"
+                "3. Dialogue history is ONLY to understand intent or expand follow-ups "
+                "(«более детально», «а теперь ночью»). NEVER copy prompt examples or answers "
+                "from assistant messages into the result.\n"
+                "4. Reply with ONLY the English prompt: one coherent description, no "
+                "explanations, no quotes, no lists. You are inside the image pipeline — "
+                "never say you cannot draw, never ask to resend."
+            ),
         )
+        return out.strip() or prompt
     except Exception:
         return prompt
 
@@ -706,7 +737,8 @@ async def create_image(prompt: str, ref_image: bytes | None = None) -> tuple[byt
         try:
             return await _cf_image(prompt, 1024, 1024, ref_image), "FLUX.2"
         except ProviderError as e:
-            errors.append(str(e))
+            errors.append(f"CF: {e}")
+            logging.warning("канал картинок CF упал: %s", e)
 
     # 2) Прямой ключ Alibaba — qwen-image (только text2image)
     if ref_image is None:
@@ -715,10 +747,12 @@ async def create_image(prompt: str, ref_image: bytes | None = None) -> tuple[byt
             if b:
                 return b, "qwen-image"
         except ProviderError as e:
-            errors.append(str(e))
+            errors.append(f"Alibaba: {e}")
+            logging.warning("канал картинок Alibaba упал: %s", e)
 
     # 3) Бесплатный резерв: Pollinations Flux
     #    (без референса — но промпт уже содержит описание фото от vision)
+    logging.warning("каскад картинок: резервы %s → Pollinations", errors or "нет")
     b = await download_image(_pollinations_url(prompt))
     return b, "Flux"
 
