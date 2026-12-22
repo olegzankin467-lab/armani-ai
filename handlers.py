@@ -203,18 +203,9 @@ def history_keyboard(user_id: int) -> InlineKeyboardMarkup:
     rows = []
     for c in chats:
         mark = "▸ " if c["id"] == current else ""
-        _snip = " ".join((c.get("last_text") or "").split())
-        for _pref in ("[картинка] ", "[агент] ", "[фото] ", "[код] "):
-            if _snip.startswith(_pref):
-                _snip = "🖼 " + _snip[len(_pref):] if "картинк" in _pref else _snip[len(_pref):]
-                break
-        snippet = _snip[:42]
-        label = f"{mark}{c['title']} ({c['msgs']})"
-        if snippet:
-            label += f"\n{snippet}"
         rows.append([
             InlineKeyboardButton(
-                text=label,
+                text=f"{mark}{c['title']} ({c['msgs']})",
                 callback_data=f"chatopen:{c['id']}",
             )
         ])
@@ -304,12 +295,13 @@ MD_BOLD = re.compile(r"\*\*(.+?)\*\*", re.S)
 MD_ITAL = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
 
 
-from sanitizer import _math_to_unicode  # noqa: E402
+from sanitizer import _math_to_unicode, fractions_stash as _fractions_stash  # noqa: E402
 
 
 def _md_to_html(plain: str) -> str:
-    """Markdown модели -> HTML Telegram (жирный, курсив, инлайн-код)."""
+    """Markdown модели -> HTML Telegram (жирный, курсив, инлайн-код, дроби)."""
     tokens: list[str] = []
+    frac_tokens: list[str] = []
 
     def _stash(tag: str):
         def _inner(m):
@@ -318,13 +310,15 @@ def _md_to_html(plain: str) -> str:
 
         return _inner
 
-    s = MD_CODE.sub(_stash("code"), plain)
+    s, frac_tokens = _fractions_stash(plain, "telegram")
+    s = MD_CODE.sub(_stash("code"), s)
     s = _math_to_unicode(s)
     s = MD_HEAD.sub(_stash("b"), s)
     s = MD_BOLD.sub(_stash("b"), s)
     s = MD_ITAL.sub(_stash("i"), s)
     s = html.escape(s)
-    return re.sub(r"\x01(\d+)\x01", lambda m: tokens[int(m.group(1))], s)
+    s = re.sub(r"\x01(\d+)\x01", lambda m: tokens[int(m.group(1))], s)
+    return re.sub(r"\x03(\d+)\x03", lambda m: frac_tokens[int(m.group(1))], s)
 
 
 def _fmt_block(lang: str, code: str) -> str:
@@ -404,37 +398,16 @@ def _preview_html(result: str, limit: int = 800) -> str:
     return split_llm_answer(cut, max_parts=1)[0]
 
 
-def _chat_tabs_kb(user_id: int, with_follow: bool = True) -> InlineKeyboardMarkup:
-    """Панель чатов-«модулей» под ответом: тап по вкладке = мгновенный переход
-    в тот чат (контекст и рекап только его). Текущий помечен •."""
-    chats = db.list_chats(user_id)
-    current = db.get_current_chat(user_id)
-    rows: list[list[InlineKeyboardButton]] = []
-    tabs = []
-    for c in chats[:4]:
-        t = str(c["title"])
-        if len(t) > 14:
-            t = t[:13] + "…"
-        mark = "• " if c["id"] == current else ""
-        tabs.append(InlineKeyboardButton(text=f"{mark}{t}", callback_data=f"chatopen:{c['id']}"))
-    if tabs:
-        rows.append(tabs)
-    if len(chats) > 4:
-        rows.append([InlineKeyboardButton(
-            text=f"📜 Ещё чаты ({len(chats) - 4})…", callback_data="history")])
-    if with_follow:
-        rows.append([
-            InlineKeyboardButton(text="💬 Продолжить", callback_data="follow:stay"),
-            InlineKeyboardButton(text="🆕 Новый чат", callback_data="follow:new"),
-            InlineKeyboardButton(text="📋 Меню", callback_data="menu"),
-        ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
 async def _follow_up(message: Message):
-    """После ответа — панель чатов + продолжить / новый / меню."""
+    """После ответа — выбор: продолжить / новый чат / панель чатов / меню."""
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="💬 Продолжить", callback_data="follow:stay"),
+        InlineKeyboardButton(text="🆕 Новый чат", callback_data="follow:new"),
+        InlineKeyboardButton(text="🗂 Чаты", callback_data="chatstab"),
+        InlineKeyboardButton(text="📋 Меню", callback_data="menu"),
+    ]])
     try:
-        await message.answer("Что дальше?", reply_markup=_chat_tabs_kb(message.from_user.id))
+        await message.answer("Что дальше?", reply_markup=kb)
     except TelegramBadRequest:
         pass
 
@@ -557,10 +530,9 @@ async def cmd_new(message: Message, state: FSMContext):
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
     await message.answer(
-        f"🆕 <b>Новый чат: «{html.escape(chat['title'])}»</b>\n"
-        "▸ всё, что пишешь дальше, идёт только сюда\n"
-        "▸ прежний чат остался в 📜 Истории",
-        reply_markup=_chat_tabs_kb(message.from_user.id, with_follow=False),
+        f"🆕 Новый чат создан: <b>{html.escape(chat['title'])}</b>\n"
+        "Контекст чистый — просто пиши, я в режиме текста.",
+        reply_markup=main_menu(),
     )
 
 
@@ -837,16 +809,31 @@ async def cb_follow_new(cb: CallbackQuery, state: FSMContext):
     await state.update_data(mode="text")
     await cb.answer("Новый чат создан")
     try:
-        await cb.message.edit_text("🆕 Новый чат создан.")
+        await cb.message.edit_text("🆕 Новый чат создан — пиши вопрос.")
     except TelegramBadRequest:
         pass
-    chat = db.get_chat(cid)
+
+
+@router.callback_query(F.data == "chatstab")
+async def cb_chatstab(cb: CallbackQuery):
+    """🗂 Панель чатов — мини-ап с настоящими вкладками-модулями."""
+    if not config.WEBAPP_READY:
+        await cb.answer("Мини-ап выключен", show_alert=True)
+        return
+    import webapp as _wa
+
+    token = _wa.chats_token_create(cb.from_user.id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🗂 Открыть панель чатов", url=f"{config.PUBLIC_URL}/chats/{token}"),
+    ]])
     await cb.message.answer(
-        f"🆕 <b>Новый чат: «{html.escape(chat['title'])}»</b>\n"
-        "▸ всё, что пишешь дальше, идёт только сюда\n"
-        "▸ переключайся вкладками ниже — прежний чат не потеряется",
-        reply_markup=_chat_tabs_kb(cb.from_user.id, with_follow=False),
+        "🗂 <b>Панель чатов</b>\n"
+        "▸ вкладки сверху — тап → ты в том чате, видны только его сообщения\n"
+        "▸ «Сделать текущим» — переключает контекст бота на выбранный чат\n"
+        "▸ переименование/удаление — как раньше, в 📜 Истории",
+        reply_markup=kb,
     )
+    await cb.answer()
 
 
 # ------------------------------------------------------- модель (Flash/Neon/Carbon)
@@ -915,13 +902,13 @@ async def cb_chatnew(cb: CallbackQuery, state: FSMContext):
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
     await cb.answer("Новый чат создан")
-    # разделитель отдельным сообщением: видно, где в ленте начинается новый чат
-    await cb.message.answer(
-        f"🆕 <b>Новый чат: «{html.escape(chat['title'])}»</b>\n"
-        "▸ всё, что пишешь дальше, идёт только сюда\n"
-        "▸ прежний чат остался в 📜 Истории — вернись в любой момент",
-        reply_markup=_chat_tabs_kb(cb.from_user.id, with_follow=False),
-    )
+    try:
+        await cb.message.edit_text(
+            f"🆕 Создан <b>{html.escape(chat['title'])}</b> — он теперь текущий.",
+            reply_markup=history_keyboard(cb.from_user.id),
+        )
+    except TelegramBadRequest:
+        pass
 
 
 @router.callback_query(F.data.startswith("chatopen:"))
@@ -937,20 +924,14 @@ async def cb_chatopen(cb: CallbackQuery, state: FSMContext):
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
     await cb.answer(f"Открыт: {chat['title']}")
-    # рекап: что было в этом чате — отдельным сообщением в ленту
-    lines = []
-    for h in db.get_history(cb.from_user.id, limit=4):
-        who = "‹Ты›" if h["role"] == "user" else "‹ARMANI›"
-        text = " ".join((h["content"] or "").split())[:90]
-        if text:
-            lines.append(f"{who} {text}")
-    recap = "\n".join(lines) if lines else "пусто — начни диалог"
-    await cb.message.answer(
-        f"📜 <b>Чат «{html.escape(chat['title'])}»</b>\n"
-        f"▸ здесь ты был(а):\n<i>{html.escape(recap)}</i>\n\n"
-        "▸ пиши дальше — продолжаю отсюда. Всё новое идёт только в этот чат.",
-        reply_markup=_chat_tabs_kb(cb.from_user.id),
-    )
+    try:
+        await cb.message.edit_text(
+            f"📜 Открыт чат <b>{html.escape(chat['title'])}</b> — контекст подгружен.\n\n"
+            "Просто пиши — я в режиме текста. Или выбери режим в меню.",
+            reply_markup=history_keyboard(cb.from_user.id),
+        )
+    except TelegramBadRequest:
+        pass
 
 
 @router.callback_query(F.data.startswith("chatren:"))

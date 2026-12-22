@@ -5,7 +5,7 @@
 
 import html
 
-from sanitizer import _math_to_unicode
+from sanitizer import _math_to_unicode, fractions_stash
 import re
 import secrets
 import time
@@ -119,6 +119,7 @@ def _md_blocks(text: str) -> str:
 def _answer_html(answer: str) -> str:
     """Ответ -> HTML: markdown-разметка + код в <pre> с кнопкой копирования."""
     out: list[str] = []
+    frac_tokens: list[str] = []
     parts = CODE_RE.split(answer)
     for idx, part in enumerate(parts):
         rem = idx % 3
@@ -133,10 +134,15 @@ def _answer_html(answer: str) -> str:
                 f"<pre><code>{html.escape(part.rstrip())}</code></pre></div>"
             )
             continue
+        part, ft = fractions_stash(part, "web")
+        frac_tokens.extend(ft)
         md = _md_blocks(_math_to_unicode(part))
         if md:
             out.append(md)
-    return "".join(out).strip() or "<p>(пусто)</p>"
+    joined = "".join(out).strip()
+    if frac_tokens:
+        joined = re.sub(r"\x03(\d+)\x03", lambda m: frac_tokens[int(m.group(1))], joined)
+    return joined or "<p>(пусто)</p>"
 
 
 PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
@@ -159,7 +165,7 @@ body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Ro
 #answer strong{color:#fff}
 #answer em{color:#c9c9d4}
 #answer code{background:#23232b;border:1px solid #30303a;border-radius:6px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:#b8a6ff;word-break:break-word}
-#answer .tblwrap{overflow-x:auto;margin:0 0 12px;border-radius:10px;border:1px solid #26262c}
+#answer .frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}#answer .frac .fn{border-bottom:1.5px solid #c9c9d4;padding:0 5px}#answer .frac .fd{padding:0 5px}\n#answer .tblwrap{overflow-x:auto;margin:0 0 12px;border-radius:10px;border:1px solid #26262c}
 #answer table{width:100%;border-collapse:collapse;font-size:13.5px}
 #answer th{background:#1f1f26;color:#cfcfda;text-align:left;padding:7px 10px;border:1px solid #2c2c34;font-weight:600;white-space:nowrap}
 #answer td{padding:6px 10px;border:1px solid #26262c;color:#d8d8e0}
@@ -431,12 +437,171 @@ async def chat_page(request: web.Request) -> web.Response:
     )
 
 
+# ---------------------------------------------------------------- панель чатов
+
+_CHATS_TOKENS: dict[str, tuple[int, float]] = {}  # token -> (uid, created_ts)
+
+
+def chats_token_create(uid: int) -> str:
+    now = time.time()
+    for t in [t for t, (_, ts) in _CHATS_TOKENS.items() if now - ts > 7200]:
+        _CHATS_TOKENS.pop(t, None)
+    token = secrets.token_urlsafe(18)
+    _CHATS_TOKENS[token] = (uid, now)
+    return token
+
+
+def chats_token_uid(token: str) -> int | None:
+    ent = _CHATS_TOKENS.get(token)
+    if not ent or time.time() - ent[1] > 7200:
+        return None
+    return ent[0]
+
+
+def _chats_body(uid: int) -> tuple[str, int]:
+    chats = db.list_chats(uid, limit=10)
+    current = db.get_current_chat(uid)
+    tabs = []
+    for c in chats:
+        t = html.escape(str(c["title"])[:22])
+        sel = " sel" if c["id"] == current else ""
+        tabs.append(f"<div class='tab{sel}' data-id='{c['id']}' onclick='openChat(this)'>{t}</div>")
+    msgs = db.chat_messages(current, limit=60)
+    blocks = []
+    for m in msgs:
+        who = "Пользователь" if m["role"] == "user" else "ARMANI AI"
+        cls = "msg user" if m["role"] == "user" else "msg"
+        blocks.append(
+            f"<div class='{cls}'><div class='who'>{who}</div>"
+            f"<div class='txt'>{_answer_html(m['content'])}</div>"
+            f"<div class='time'>{html.escape(m['time'])}</div></div>"
+        )
+    body = "".join(blocks) or "<div class='msg'><div class='txt'>Чат пуст — напиши боту.</div></div>"
+    return "".join(tabs), body
+
+
+async def chats_page(request: web.Request) -> web.Response:
+    uid = chats_token_uid(request.match_info["token"])
+    if not uid:
+        return web.Response(text="Ссылка устарела. Открой 🗂 Чаты в боте заново.", status=404)
+    tabs, body = _chats_body(uid)
+    page = (
+        CHATS_PAGE.replace("__TABS__", tabs)
+        .replace("__BODY__", body)
+        .replace("__TOKEN__", request.match_info["token"])
+    )
+    return web.Response(text=page, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+async def chats_messages(request: web.Request) -> web.Response:
+    uid = chats_token_uid(request.match_info["token"])
+    if not uid:
+        return web.json_response({"error": "expired"}, status=404)
+    try:
+        chat_id = int(request.query["chat_id"])
+    except Exception:
+        return web.json_response({"error": "bad chat_id"}, status=400)
+    chat = db.get_chat(chat_id)
+    if not chat or chat["user_id"] != uid:
+        return web.json_response({"error": "not found"}, status=404)
+    blocks = []
+    for m in db.chat_messages(chat_id, limit=60):
+        who = "Пользователь" if m["role"] == "user" else "ARMANI AI"
+        cls = "msg user" if m["role"] == "user" else "msg"
+        blocks.append(
+            f"<div class='{cls}'><div class='who'>{who}</div>"
+            f"<div class='txt'>{_answer_html(m['content'])}</div>"
+            f"<div class='time'>{html.escape(m['time'])}</div></div>"
+        )
+    body = "".join(blocks) or "<div class='msg'><div class='txt'>Чат пуст.</div></div>"
+    return web.json_response({"html": body, "title": chat["title"]})
+
+
+async def chats_switch(request: web.Request) -> web.Response:
+    uid = chats_token_uid(request.match_info["token"])
+    if not uid:
+        return web.json_response({"error": "expired"}, status=404)
+    try:
+        data = await request.json()
+        chat_id = int(data["chat_id"])
+    except Exception:
+        return web.json_response({"error": "bad request"}, status=400)
+    chat = db.get_chat(chat_id)
+    if not chat or chat["user_id"] != uid:
+        return web.json_response({"error": "not found"}, status=404)
+    db.set_current_chat(uid, chat_id)
+    return web.json_response({"ok": True, "title": chat["title"]})
+
+
+CHAT_PAGE = CHATS_PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif}
+.tabs{display:flex;gap:8px;overflow-x:auto;padding:10px 12px;position:sticky;top:0;background:#0d0d0f;z-index:5;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tab{flex:0 0 auto;background:#16161a;border:1px solid #26262c;border-radius:10px;padding:9px 14px;color:#c9c9d4;font-weight:600;cursor:pointer;white-space:nowrap}
+.tab.sel{background:#fff;color:#000;border-color:#fff}
+#switchrow{padding:8px 12px 0;display:none}
+#switch{background:#23232b;color:#b8a6ff;border:1px solid #30303a;border-radius:10px;padding:8px 16px;font-weight:700;cursor:pointer}
+#body{padding:12px}
+.msg{background:#16161a;border:1px solid #26262c;border-radius:14px;padding:12px;margin-bottom:10px}
+.msg.user{background:#1b1b3a;border-color:#2d2d55}
+.who{font-size:11px;letter-spacing:.12em;color:#8b8b94;text-transform:uppercase;margin-bottom:6px}
+.txt{white-space:pre-wrap;word-wrap:break-word}
+.txt p{margin:0 0 10px}
+.time{font-size:11px;color:#8b8b94;margin-top:6px;text-align:right}
+code{background:#23232b;border:1px solid #30303a;border-radius:6px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:#b8a6ff}
+pre{background:#121218;border:1px solid #26262c;border-radius:10px;padding:10px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0}
+.frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}
+.frac .fn{border-bottom:1.5px solid #c9c9d4;padding:0 5px}
+.frac .fd{padding:0 5px}
+.codebox{background:#121218;border:1px solid #26262c;border-radius:10px;margin:8px 0;overflow:hidden}
+.codebar{display:flex;justify-content:space-between;align-items:center;background:#1a1a20;padding:6px 10px;font-size:12px;color:#8b8b94}
+.codebar button{background:#23232b;color:#b8a6ff;border:1px solid #30303a;border-radius:7px;padding:3px 10px;cursor:pointer}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#fff;color:#000;padding:8px 16px;border-radius:10px;font-weight:700;display:none}
+</style></head><body>
+<div class="tabs" id="tabs">__TABS__</div>
+<div id="switchrow"><button id="switch" onclick="makeCurrent()">📌 Сделать текущим</button></div>
+<div id="body">__BODY__</div>
+<div id="toast"></div>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>
+const TOKEN="__TOKEN__";let viewId=null,curId=null;
+function toast(t){const el=document.getElementById('toast');el.textContent=t;el.style.display='block';setTimeout(()=>el.style.display='none',1800)}
+async function openChat(el){
+  document.querySelectorAll('.tab').forEach(t=>t.classList.remove('sel'));
+  el.classList.add('sel');viewId=+el.dataset.id;
+  const r=await fetch('/chats/'+TOKEN+'/messages?chat_id='+viewId);
+  if(!r.ok){toast('Ошибка загрузки');return}
+  const d=await r.json();
+  document.getElementById('body').innerHTML=d.html;
+  document.getElementById('switchrow').style.display='block';
+}
+async function makeCurrent(){
+  if(viewId==null)return;
+  const r=await fetch('/chats/'+TOKEN+'/switch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:viewId})});
+  if(!r.ok){toast('Ошибка');return}
+  const d=await r.json();toast('Текущий чат: '+d.title);
+  document.querySelectorAll('.tab').forEach(t=>{t.classList.toggle('sel',+t.dataset.id===viewId)});
+}
+function copyEl(b){navigator.clipboard.writeText(b.closest('.codebox').querySelector('code').innerText);b.textContent='✓';setTimeout(()=>b.textContent='копировать',1200)}
+</script></body></html>"""
+
+
 async def healthz(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "service": "armani-webapp"})
 
 
 def build_app() -> web.Application:
     app = web.Application()
+    app.router.add_get("/chats/{token}", chats_page)
+    app.router.add_get("/chats/{token}/messages", chats_messages)
+    app.router.add_post("/chats/{token}/switch", chats_switch)
+
     app.router.add_get("/oauth/google/start", oauth_start)
     app.router.add_get("/oauth/google/callback", oauth_callback)
     app.router.add_get("/site/{token}", site_index)

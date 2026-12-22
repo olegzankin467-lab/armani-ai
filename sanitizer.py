@@ -1,6 +1,9 @@
 """Санитайзер текста нейросетей: LaTeX → юникод, слэш-артефакты, маркеры.
 Общий для чата (handlers) и мини-апа (webapp)."""
 import re
+import html as _html_mod
+
+html_escape = _html_mod.escape
 
 
 def _collapse_slash_artifacts(text: str) -> str:
@@ -80,3 +83,75 @@ def _math_to_unicode(text: str) -> str:
     return text
 
 
+
+
+# ---------------------------------------------------------------- дроби
+# Числитель над горизонтальной чертой, знаменатель под ней.
+# Чат: моноширинный блок. Мини-ап: настоящая CSS-дробь.
+
+BS = chr(92)  # бэкслеш без эскейпинга
+_FRAC_NEEDLE = BS + 'frac{'
+
+
+def _match_brace(text: str, open_idx: int) -> int:
+    depth = 0
+    for i in range(open_idx, len(text)):
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _frac_art(num: str, den: str) -> str:
+    num, den = num.strip(), den.strip()
+    w = max(len(num), len(den), 3)
+    bar = chr(0x2500) * (w + 2)
+    return num.center(w) + chr(10) + bar + chr(10) + den.center(w)
+
+
+def _frac_render(num: str, den: str, mode: str, depth: int, tokens: list) -> str:
+    num_f = _math_inner(num)
+    den_f = _math_inner(den)
+    if mode == 'web':
+        tokens.append(
+            "<span class='frac'><span class='fn'>" + html_escape(num_f)
+            + "</span><span class='fd'>" + html_escape(den_f) + "</span></span>"
+        )
+    elif depth == 0:
+        tokens.append('<pre>' + html_escape(_frac_art(num_f, den_f)) + '</pre>')
+    else:
+        return '(' + num_f + ')/(' + den_f + ')'
+    return chr(3) + str(len(tokens) - 1) + chr(3)
+
+
+def _convert_fractions(text: str, mode: str, depth: int, tokens: list) -> str:
+    out: list[str] = []
+    i = 0
+    while True:
+        j = text.find(_FRAC_NEEDLE, i)
+        if j < 0:
+            out.append(text[i:])
+            break
+        c1 = _match_brace(text, j + 5)  # игла 'frac{' уже содержит открывающую {
+        if c1 < 0 or c1 + 1 >= len(text) or text[c1 + 1] != '{':
+            out.append(text[i : j + 6])
+            i = j + 6
+            continue
+        c2 = _match_brace(text, c1 + 1)
+        if c2 < 0:
+            out.append(text[i : j + 6])
+            i = j + 6
+            continue
+        out.append(text[i:j])
+        out.append(_frac_render(text[j + 6 : c1], text[c1 + 2 : c2], mode, depth, tokens))
+        i = c2 + 1
+    return ''.join(out)
+
+
+def fractions_stash(text: str, mode: str) -> tuple[str, list]:
+    tokens: list = []
+    converted = _convert_fractions(text, mode, 0, tokens)
+    return converted, tokens
