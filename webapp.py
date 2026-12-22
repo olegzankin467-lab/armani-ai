@@ -400,7 +400,7 @@ body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Ro
 .logo{width:30px;height:30px;border-radius:9px;background:#fff;color:#000;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:17px;font-family:Arial}
 .brand{font-weight:700;font-size:15px;letter-spacing:.12em}
 .sub{font-size:12px;color:#8b8b94;margin-bottom:14px}
-.msg{background:#16161a;border:1px solid #26262c;border-radius:14px;padding:12px;margin-bottom:10px}
+.msg{background:rgba(22,22,26,.86);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border:1px solid #2a2a32;border-radius:14px;padding:12px;margin-bottom:10px}
 .msg.user{background:#1c1c22;border-color:#2c2c34}
 .who{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#8b8b94;margin-bottom:6px}
 .txt{white-space:pre-wrap;word-wrap:break-word}
@@ -633,30 +633,41 @@ CHAT_PAGE = CHATS_PAGE = """<!doctype html><html lang="ru"><head><meta charset="
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif}
-.tabs{display:flex;gap:8px;overflow-x:auto;padding:10px 12px;position:sticky;top:0;background:#0d0d0f;z-index:5;scrollbar-width:none}
+body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;min-height:100vh}
+#aurora{position:fixed;inset:0;z-index:-2;background:linear-gradient(120deg,#12121a,#1a1030 25%,#0d1b2e 50%,#1a1030 75%,#12121a);background-size:300% 300%;animation:aur 22s ease-in-out infinite}
+@keyframes aur{0%{background-position:0% 50%}50%{background-position:100% 50%}100%{background-position:0% 50%}}
+#aurora::before{content:'';position:absolute;inset:-40%;background:
+  radial-gradient(42% 34% at 22% 28%,rgba(124,77,255,.16),transparent 62%),
+  radial-gradient(38% 30% at 76% 22%,rgba(0,176,255,.13),transparent 60%),
+  radial-gradient(40% 32% at 62% 76%,rgba(255,64,129,.11),transparent 58%),
+  radial-gradient(36% 30% at 18% 72%,rgba(0,230,118,.09),transparent 56%);
+  animation:aur2 17s ease-in-out infinite alternate}
+@keyframes aur2{0%{transform:translate(0,0) rotate(0deg)}100%{transform:translate(3%,-2%) rotate(6deg)}}
+@media (prefers-reduced-motion:reduce){#aurora,#aurora::before{animation:none}}
+.tabs{display:flex;gap:8px;overflow-x:auto;padding:10px 12px;position:sticky;top:0;z-index:5;scrollbar-width:none;background:rgba(13,13,15,.72);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
 .tabs::-webkit-scrollbar{display:none}
 .tab{flex:0 0 auto;background:#16161a;border:1px solid #26262c;border-radius:10px;padding:9px 14px;color:#c9c9d4;font-weight:600;cursor:pointer;white-space:nowrap}
 .tab.sel{background:#fff;color:#000;border-color:#fff}
 #switchrow{padding:8px 12px 0;display:none}
 #switch{background:#23232b;color:#b8a6ff;border:1px solid #30303a;border-radius:10px;padding:8px 16px;font-weight:700;cursor:pointer}
 #body{padding:12px}
-.msg{background:#16161a;border:1px solid #26262c;border-radius:14px;padding:12px;margin-bottom:10px}
+.msg{background:rgba(22,22,26,.86);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border:1px solid #2a2a32;border-radius:14px;padding:12px;margin-bottom:10px}
 .msg.user{background:#1b1b3a;border-color:#2d2d55}
 .who{font-size:11px;letter-spacing:.12em;color:#8b8b94;text-transform:uppercase;margin-bottom:6px}
 .txt{white-space:pre-wrap;word-wrap:break-word}
 .txt p{margin:0 0 10px}
 .time{font-size:11px;color:#8b8b94;margin-top:6px;text-align:right}
 #body{padding-bottom:80px}
-#sendrow{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;padding:10px 12px;background:#0d0d0f;border-top:1px solid #26262c;z-index:6}
+#sendrow{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;padding:10px 12px;background:rgba(13,13,15,.78);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-top:1px solid rgba(122,122,140,.25);z-index:6}
 #sendinput{flex:1;background:#16161a;border:1px solid #26262c;border-radius:12px;color:#e9e9ee;padding:11px 14px;font:15px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;outline:none}
 #sendinput:focus{border-color:#b8a6ff}
-#sendbtn{background:#fff;color:#000;border:0;border-radius:12px;padding:0 18px;font-size:18px;font-weight:800;cursor:pointer}
-#chatbar{display:flex;gap:8px;padding:0 12px 6px}
-#chatbar button{flex:1;background:#16161a;border:1px solid #26262c;border-radius:10px;color:#c9c9d4;padding:9px 0;font-size:16px;cursor:pointer}
+#sendbtn{background:linear-gradient(135deg,#b8a6ff,#7c4dff);color:#0d0d0f;border:0;border-radius:12px;padding:0 16px;font-size:14.5px;font-weight:800;cursor:pointer}
+#hint{font-size:11.5px;color:#8b8b94;text-align:center;padding:2px 14px 0}
+#chatbar{display:flex;gap:8px;padding:6px 12px 2px}
+#chatbar button{flex:1;background:rgba(22,22,26,.8);border:1px solid #2a2a32;border-radius:10px;color:#c9c9d4;padding:9px 2px;font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #chatbar button:active{background:#23232b}
 #modal{position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:20;display:flex;align-items:center;justify-content:center}
-#modalbox{background:#16161a;border:1px solid #26262c;border-radius:14px;padding:16px;width:min(90vw,340px)}
+#modalbox{background:rgba(22,22,26,.96);backdrop-filter:blur(10px);border:1px solid #2a2a32;border-radius:14px;padding:16px;width:min(90vw,340px)}
 #modaltitle{font-weight:700;margin-bottom:10px}
 #modalinput{width:100%;background:#0d0d0f;border:1px solid #26262c;border-radius:10px;color:#e9e9ee;padding:10px 12px;font-size:15px;outline:none}
 #modalbtns{display:flex;gap:8px;margin-top:12px}
@@ -672,13 +683,15 @@ pre{background:#121218;border:1px solid #26262c;border-radius:10px;padding:10px;
 .codebar button{background:#23232b;color:#b8a6ff;border:1px solid #30303a;border-radius:7px;padding:3px 10px;cursor:pointer}
 #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#fff;color:#000;padding:8px 16px;border-radius:10px;font-weight:700;display:none}
 </style></head><body>
+<div id="aurora"></div>
 <div class="tabs" id="tabs">__TABS__</div>
 <div id="switchrow"><button id="switch" onclick="makeCurrent()"></button></div>
+<div id="hint">Тапни вкладку сверху — читаешь этот чат · пиши снизу — попадёт в него же</div>
 <div id="chatbar">
-  <button onclick="newChat()" title="Новый чат">🆕</button>
-  <button onclick="renStart()" title="Переименовать">✏️</button>
-  <button onclick="delChat()" title="Удалить">🗑</button>
-  <button onclick="shareChat()" title="Поделиться">📤</button>
+  <button onclick="newChat()">Новый чат</button>
+  <button onclick="renStart()">Переименовать</button>
+  <button onclick="delChat()">Удалить</button>
+  <button onclick="shareChat()">Поделиться</button>
 </div>
 <div id="modal" style="display:none">
   <div id="modalbox">
@@ -691,7 +704,7 @@ pre{background:#121218;border:1px solid #26262c;border-radius:10px;padding:10px;
   </div>
 </div>
 <div id="body">__BODY__</div>
-<div id="sendrow"><input id="sendinput" placeholder="Написать в этот чат…" maxlength="2000"><button id="sendbtn" onclick="sendMsg()">➤</button></div>
+<div id="sendrow"><input id="sendinput" placeholder="Написать в этот чат…" maxlength="2000"><button id="sendbtn" onclick="sendMsg()">Отправить</button></div>
 <div id="toast"></div>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script>
