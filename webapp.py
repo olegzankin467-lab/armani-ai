@@ -645,7 +645,7 @@ CHAT_PAGE = CHATS_PAGE = """<!doctype html><html lang="ru"><head><meta charset="
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:#0b0b10;color:#f2f2f7;font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;min-height:100vh}
+body{background:#0b0b10;color:#f2f2f7;font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;display:flex;flex-direction:column;height:100vh;overflow:hidden;position:relative}
 #aurora{position:fixed;inset:0;z-index:-2;background:linear-gradient(120deg,#12121a,#1a1030 25%,#0d1b2e 50%,#1a1030 75%,#12121a);background-size:300% 300%;animation:aur 22s ease-in-out infinite}
 @keyframes aur{0%{background-position:0% 50%}50%{background-position:100% 50%}100%{background-position:0% 50%}}
 #aurora::before{content:'';position:absolute;inset:-40%;background:
@@ -657,7 +657,7 @@ body{background:#0b0b10;color:#f2f2f7;font:15px/1.55 -apple-system,'Segoe UI',Ro
 @keyframes aur2{0%{transform:translate(0,0) rotate(0deg)}100%{transform:translate(3%,-2%) rotate(6deg)}}
 @media (prefers-reduced-motion:reduce){#aurora,#aurora::before{animation:none}}
 .dodge{transform:translateX(var(--dx,0)) scale(.95)!important}
-.tabs{display:flex;gap:7px;overflow-x:auto;padding:10px 12px;position:sticky;top:0;z-index:5;scrollbar-width:none;background:rgba(18,18,24,.45);backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%);border-bottom:1px solid rgba(255,255,255,.08)}
+.tabs{display:flex;gap:7px;overflow-x:auto;padding:10px 12px;position:relative;z-index:5;scrollbar-width:none;flex:0 0 auto;background:rgba(18,18,24,.45);backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%);border-bottom:1px solid rgba(255,255,255,.08)}
 .tabs::-webkit-scrollbar{display:none}
 .tab{flex:0 0 auto;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.16);border-radius:999px;padding:6px 13px;color:rgba(255,255,255,.85);font-size:12.5px;font-weight:600;cursor:pointer;white-space:nowrap;transition:transform .45s cubic-bezier(.2,1.7,.4,1),background .25s;box-shadow:inset 0 1px 0 rgba(255,255,255,.12),0 2px 10px rgba(0,0,0,.25)}
 .tab.sel{background:rgba(255,255,255,.30);color:#fff;border-color:rgba(255,255,255,.35)}
@@ -666,14 +666,14 @@ body{background:#0b0b10;color:#f2f2f7;font:15px/1.55 -apple-system,'Segoe UI',Ro
 #switch{background:rgba(255,255,255,.12);color:#eaeaf2;border:1px solid rgba(255,255,255,.2);border-radius:999px;padding:8px 16px;font-size:12.5px;font-weight:600;cursor:pointer;backdrop-filter:blur(18px) saturate(160%);-webkit-backdrop-filter:blur(18px) saturate(160%);transition:transform .45s cubic-bezier(.2,1.7,.4,1);box-shadow:inset 0 1px 0 rgba(255,255,255,.14)}
 #switch:active{transform:scale(.94)}
 #hint{font-size:10.5px;color:rgba(255,255,255,.42);text-align:center;padding:6px 14px 0}
-#body{padding:12px;padding-bottom:92px}
+#body{flex:1;min-height:0;overflow-y:auto;padding:12px;-webkit-overflow-scrolling:touch}
 .msg{background:rgba(24,24,32,.55);backdrop-filter:blur(18px) saturate(150%);-webkit-backdrop-filter:blur(18px) saturate(150%);border:1px solid rgba(255,255,255,.12);border-radius:18px;padding:12px 14px;margin-bottom:10px;box-shadow:0 4px 18px rgba(0,0,0,.25)}
 .msg.user{background:rgba(124,77,255,.20);border-color:rgba(168,140,255,.30)}
 .who{font-size:10px;letter-spacing:.14em;color:rgba(255,255,255,.5);text-transform:uppercase;margin-bottom:6px}
 .txt{white-space:pre-wrap;word-wrap:break-word}
 .txt p{margin:0 0 10px}
 .time{font-size:10px;color:rgba(255,255,255,.4);margin-top:6px;text-align:right}
-#sendrow{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:rgba(16,16,22,.5);backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%);border-top:1px solid rgba(255,255,255,.08);z-index:6}
+#sendrow{flex:0 0 auto;display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:rgba(16,16,22,.5);backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%);border-top:1px solid rgba(255,255,255,.08);z-index:6}
 #sendinput{flex:1;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.18);border-radius:999px;color:#f2f2f7;padding:9px 16px;font:14px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;outline:none;box-shadow:inset 0 1px 0 rgba(255,255,255,.10);transition:border-color .25s}
 #sendinput:focus{border-color:rgba(184,166,255,.6)}
 #sendinput::placeholder{color:rgba(255,255,255,.35)}
@@ -682,7 +682,7 @@ body{background:#0b0b10;color:#f2f2f7;font:15px/1.55 -apple-system,'Segoe UI',Ro
 #chatbar{display:flex;gap:7px;padding:8px 12px 2px}
 #chatbar button{flex:1;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.16);border-radius:999px;color:rgba(255,255,255,.85);padding:6px 0;font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;backdrop-filter:blur(14px) saturate(150%);-webkit-backdrop-filter:blur(14px) saturate(150%);transition:transform .45s cubic-bezier(.2,1.7,.4,1),background .25s;box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}
 #chatbar button:active{background:rgba(255,255,255,.2);transform:scale(.93)}
-#modal{position:fixed;inset:0;background:rgba(0,0,0,.45);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);z-index:20;display:flex;align-items:center;justify-content:center}
+#modal{position:absolute;inset:0;background:rgba(0,0,0,.45);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);z-index:20;display:flex;align-items:center;justify-content:center}
 #modalbox{background:rgba(28,28,36,.75);backdrop-filter:blur(28px) saturate(170%);-webkit-backdrop-filter:blur(28px) saturate(170%);border:1px solid rgba(255,255,255,.18);border-radius:22px;padding:18px;width:min(88vw,330px);box-shadow:0 20px 60px rgba(0,0,0,.5)}
 #modaltitle{font-weight:700;margin-bottom:10px;font-size:15px}
 #modalinput{width:100%;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.18);border-radius:999px;color:#f2f2f7;padding:10px 16px;font-size:14px;outline:none}
@@ -698,7 +698,7 @@ pre{background:rgba(16,16,22,.6);border:1px solid rgba(255,255,255,.12);border-r
 .codebox{background:rgba(16,16,22,.6);border:1px solid rgba(255,255,255,.12);border-radius:14px;margin:8px 0;overflow:hidden}
 .codebar{display:flex;justify-content:space-between;align-items:center;background:rgba(30,30,40,.7);padding:6px 10px;font-size:12px;color:rgba(255,255,255,.5)}
 .codebar button{background:rgba(255,255,255,.12);color:#cdbfff;border:1px solid rgba(255,255,255,.18);border-radius:999px;padding:3px 10px;cursor:pointer}
-#toast{position:fixed;left:50%;bottom:88px;transform:translateX(-50%);background:rgba(40,40,50,.85);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);color:#fff;padding:8px 18px;border-radius:999px;font-weight:600;font-size:13px;border:1px solid rgba(255,255,255,.2);display:none;z-index:30}
+#toast{position:absolute;left:50%;bottom:88px;transform:translateX(-50%);background:rgba(40,40,50,.85);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);color:#fff;padding:8px 18px;border-radius:999px;font-weight:600;font-size:13px;border:1px solid rgba(255,255,255,.2);display:none;z-index:30}
 </style></head><body>
 <div id="aurora"></div>
 <div class="tabs" id="tabs">__TABS__</div>
@@ -726,6 +726,17 @@ pre{background:rgba(16,16,22,.6);border:1px solid rgba(255,255,255,.12);border-r
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script>
 const TOKEN="__TOKEN__";let viewId=__VIEW__,curIdNow=__CUR__,lastId=__LASTID__;
+function fit(){
+  const vv=window.visualViewport;
+  const h=Math.round(vv?vv.height:window.innerHeight);
+  document.body.style.height=h+'px';
+  const bd=document.getElementById('body');
+  if(bd&&bd.scrollHeight-bd.scrollTop-bd.clientHeight<160)bd.scrollTop=bd.scrollHeight;
+}
+if(window.visualViewport){visualViewport.addEventListener('resize',fit);visualViewport.addEventListener('scroll',fit)}
+window.addEventListener('resize',fit);
+try{Telegram.WebApp.onEvent('viewportChanged',fit);Telegram.WebApp.expand()}catch(e){}
+fit();
 function toast(t){const el=document.getElementById('toast');el.textContent=t;el.style.display='block';setTimeout(()=>el.style.display='none',1800)}
 async function openChat(el){
   document.querySelectorAll('.tab').forEach(t=>t.classList.remove('sel'));
@@ -902,6 +913,13 @@ async def chats_send(request: web.Request) -> web.Response:
         return web.json_response({"error": "not found"}, status=404)
     _SEND_LAST[request.match_info["token"]] = now
 
+    # метка чата: если пишем из панели не в тот чат, что открыт у бота —
+    # в лентуTelegram сначала идёт строка «🗂 Название чата»
+    prev_current = db.get_current_chat(uid)
+    chat_title = str(chat["title"])[:40]
+    label = "" if int(chat_id) == int(prev_current) else f"🗂 {chat_title}\n\n"
+    label_html = "" if not label else f"🗂 <b>{html.escape(chat_title)}</b>\n\n"
+
     # продолжаем ИМЕННО этот чат
     db.set_current_chat(uid, chat_id)
     row = db.ensure_user(uid)
@@ -934,7 +952,7 @@ async def chats_send(request: web.Request) -> web.Response:
                 "style='max-width:100%;border-radius:10px' alt='картинка'>"
                 f"<div class='time'>🖼 {html.escape(model)}</div></div></div>"
             )
-            _mirror_photo(uid, img, text)
+            _mirror_photo(uid, img, text, label)
         else:
             answer = await qchat(
                 text, mode="text", memory=memory, history=history,
@@ -947,7 +965,7 @@ async def chats_send(request: web.Request) -> web.Response:
                 f"<div class='txt'>{_answer_html(answer)}</div>"
                 f"<div class='time'>{now_str}</div></div>"
             )
-            _mirror_text(uid, text, answer, split_llm_answer)
+            _mirror_text(uid, text, answer, split_llm_answer, label, label_html)
     except ProviderError:
         return web.json_response({"error": "Нейросети перегружены, попробуй через минуту."}, status=503)
     except Exception as e:
@@ -971,7 +989,7 @@ async def chats_send(request: web.Request) -> web.Response:
     })
 
 
-def _mirror_text(uid: int, question: str, answer: str, splitter) -> None:
+def _mirror_text(uid: int, question: str, answer: str, splitter, label: str = "", label_html: str = "") -> None:
     """Дублируем обмен в ленту Telegram, чтобы история бота была полной."""
     b = _tg()
     if b is None:
@@ -979,8 +997,15 @@ def _mirror_text(uid: int, question: str, answer: str, splitter) -> None:
 
     async def _go():
         try:
-            await b.send_message(uid, f"❓ {question[:500]}", parse_mode=None)
-            for part in splitter(answer)[:4]:
+            await b.send_message(uid, f"{label}❓ {question[:500]}", parse_mode=None)
+            parts = splitter(answer)[:4]
+            if parts and label_html:
+                try:
+                    await b.send_message(uid, label_html + parts[0], parse_mode="HTML", disable_web_page_preview=True)
+                    parts = parts[1:]
+                except Exception:
+                    pass
+            for part in parts:
                 try:
                     await b.send_message(uid, part, parse_mode="HTML", disable_web_page_preview=True)
                 except Exception:
@@ -996,7 +1021,7 @@ def _mirror_text(uid: int, question: str, answer: str, splitter) -> None:
         pass
 
 
-def _mirror_photo(uid: int, img: bytes, caption: str) -> None:
+def _mirror_photo(uid: int, img: bytes, caption: str, label: str = "") -> None:
     b = _tg()
     if b is None:
         return
@@ -1006,7 +1031,7 @@ def _mirror_photo(uid: int, img: bytes, caption: str) -> None:
             from aiogram.types import BufferedInputFile
 
             await b.send_photo(uid, photo=BufferedInputFile(img, filename="armani.jpg"),
-                               caption=f"🖼 {caption[:180]}")
+                               caption=f"{label}🖼 {caption[:180]}")
         except Exception:
             pass
 
