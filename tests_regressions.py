@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Регрессионные тесты ARMANI AI: каждый починенный баг — навсегда тест.
+Запуск ПЕРЕД каждым деплоем: python3 tests_regressions.py (exit 1 = деплой запрещён).
+"""
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+FAILS: list[tuple[str, str]] = []
+
+
+def check(name: str, fn):
+    try:
+        fn()
+        print("✓", name)
+    except Exception as e:  # noqa: BLE001
+        print("✕", name, "—", str(e)[:120])
+        FAILS.append((name, str(e)))
+
+
+# ---------------------------------------------------------------- импорты
+import handlers  # noqa: E402
+import photos  # noqa: E402
+import sanitizer as S  # noqa: E402
+import webapp  # noqa: E402
+from providers import qwen  # noqa: E402
+
+UID = 5714426352  # песочница; прод-БД не трогаем
+
+
+# ------------------------------------------------------------- 1. дроби
+def frac_tg_symbolic():
+    out = handlers._md_to_html("S = \\frac{a \\times h}{2} = \\frac{6 \\times 4}{2} = 12")
+    assert "<pre>" not in out, "дробь уехала в <pre>-блок (баг «</>»)"
+    assert "\\" not in out, f"сырой LaTeX в ответе: {out}"
+    assert "(a × h)⁄2" in out and "(6 × 4)⁄2" in out, out
+
+
+def frac_tg_vulgar():
+    out = handlers._md_to_html("\\frac{1}{2}, \\frac{3}{4}, \\frac{12}{5}, \\frac{1}{3}")
+    for f in ("½", "¾", "⅓"):
+        assert f in out, f"{f} потерялась: {out}"
+    assert "¹²⁄₅" in out, out
+
+
+def frac_tg_latin():
+    out = handlers._md_to_html("S = \\frac{1}{2} a b \\sin \\gamma")
+    assert "sin γ" in out and "\\sin" not in out and "\\gamma" not in out, out
+
+
+def frac_web_still_stacked():
+    tokens = S.fractions_stash("x = \\frac{1}{2} y", "web")[1]
+    assert any("class='frac'" in t for t in tokens), "в мини-апе пропала дробь-этажерка"
+
+
+def bare_latex_commands():
+    out = S._math_to_unicode("\\sin γ ≤ 1 и \\left( x \\right)")
+    assert "sin" in out and "\\sin" not in out and "\\left" not in out and "\\right" not in out, out
+
+
+# ------------------------------------------------------------- 2. код не портится
+def code_fence_untouched():
+    part = handlers.split_llm_answer("Смотри:\n```py\nx=\\frac{1}{2} \\sin y\n```\nи \\frac{3}{4} тут")[0]
+    assert "x=\\frac{1}{2} \\sin y" in part, "код-блок испорчен math-конвейером"
+    assert "¾" in part, "текст вокруг кода должен конвертиться"
+
+
+def code_inline_untouched():
+    part = handlers.split_llm_answer("инлайн `echo \\n hi` и \\frac{5}{8}")[0]
+    assert "<code>echo \\n hi</code>" in part, "инлайн-код испорчен"
+    assert "⅝" in part, part
+
+
+# ------------------------------------------------------------- 3. интенты
+def image_intent():
+    assert handlers._IMAGE_INTENT_RE.search("нарисуй кота"), "«нарисуй кота» не распознан (старый баг v1)"
+    assert not handlers._IMAGE_INTENT_RE.search("как нарисовать кота"), "«как нарисовать» — НЕ интент"
+    assert handlers._IMAGE_INTENT_RE.search("сделай картинку заката")
+
+
+def search_intent():
+    yes = [
+        "ну вообще размер по объему по размеру сама большая шина которую можно заказать на вб посмотри",
+        "посмотри на вб", "глянь на озоне цены", "проверь в интернете", "узнай на авито",
+        "что можно заказать на wildberries", "погугли погоду", "последние новости про спорт",
+        "сколько стоит айфон",
+    ]
+    no = ["посмотри какой красивый закат", "напиши стих", "как нарисовать кота", "привет"]
+    for t in yes:
+        assert handlers._SEARCH_INTENT_RE.search(t), f"поиск не сработал: {t!r} (баг 23.12 с «посмотри на вб»)"
+    for t in no:
+        assert not handlers._SEARCH_INTENT_RE.search(t), f"ложный интент поиска: {t!r}"
+
+
+# ------------------------------------------------------------- 4. vision не висит
+def vision_limits():
+    src = open("providers/qwen.py", encoding="utf-8").read()
+    assert "timeout: int = 240, retries: int = 1" in src, "_post_chat потерял дефолты"
+    assert "timeout=timeout, retries=0" in src, "vision должен быть без ретраев"
+    assert "time.monotonic() + 95" in src, "потерян дедлайн vision-каскада 95с"
+    assert "int(min(60, left))" in src, "таймаут vision должен урезаться к дедлайну"
+
+
+# ------------------------------------------------------------- 5. панель мини-апа
+async def _page():
+    from aiohttp.test_utils import TestClient, TestServer
+
+    app = webapp.build_app()
+    server = TestServer(app)
+    await server.start_server()
+    client = TestClient(server)
+    token = webapp.chats_token_create(UID)
+    t = await (await client.get(f"/chats/{token}")).text()
+    await server.close()
+    return t
+
+
+def page_zoom_fix():
+    t = __import__("asyncio").run(_page())
+    assert "maximum-scale=1,user-scalable=no" in t, "нет запрета iOS-зума (баг «съедается половина»)"
+    assert "font:16px" in t and "font-size:16px" in t, "поля ввода <16px — iOS зумит"
+    assert "position:fixed;left:0;right:0;bottom:0" not in t, "sendrow снова fixed (развал при клавиатуре)"
+    assert "viewportStableHeight" in t, "fit() без viewportStableHeight"
+
+
+def page_features():
+    t = __import__("asyncio").run(_page())
+    assert "lastId=" in t, "потеряна живая синхронизация (lastId)"
+    assert ">New<" in t and ">Edit<" in t and ">Delete<" in t and ">Share<" in t and ">Send<" in t, \
+        "кнопки-слова (iOS-стиль) потеряны"
+    assert "aurora" in t, "потерян живой градиент"
+    assert "initDodge" in t, "потеряны магнитные кнопки"
+    assert "Тапни вкладку сверху" in t, "потеряна подсказка-навигация"
+    assert ".photo{width:100%;max-width:420px" in t, "фото в панели перестало быть крупным"
+
+
+def share_page_ok():
+    JPEG = b"\xff\xd8\xff\xe0" + b"x" * 40 + b"\xff\xd9"
+    pid = photos.save_photo(UID, JPEG)
+    db = __import__("db")
+    db.add_history(UID, "user", f"[фото:{pid}] что на фото?")
+    chat_id = webapp._chats_body(UID)[2]
+    share = db.get_chat(chat_id)["share_token"]
+
+    import asyncio
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def go():
+        app = webapp.build_app()
+        server = TestServer(app)
+        await server.start_server()
+        client = TestClient(server)
+        t = await (await client.get(f"/chat/{share}")).text()
+        r = await client.get(f"/chat/{share}/photo/{pid}")
+        await server.close()
+        return t, r.status
+
+    t, st = asyncio.run(go())
+    assert "__BODY__" not in t and "__TOKEN__" not in t, "share-страница снова с сырыми плейсхолдерами"
+    assert f"/chat/{share}/photo/{pid}" in t, "фото пропало из share-страницы"
+    assert st == 200, f"фото-эндпоинт share сломан: {st}"
+
+
+def photo_security():
+    assert photos.photo_path(UID, "zz") is None, "битый pid должен быть 404"
+    assert photos.photo_path(999999, "0" * 16) is None, "чужой pid должен быть 404"
+    out = photos.render_photos("текст [фото:" + "a" * 16 + "] конец", "/x")
+    assert "<img class='photo'" in out and "[фото:" not in out, "маркер фото не рендерится"
+
+
+# ------------------------------------------------------------- 6. синхронизация
+def db_row_ids():
+    db = __import__("db")
+    chat_id = webapp._chats_body(UID)[2]
+    db.set_current_chat(UID, chat_id)
+    i1 = db.add_history(UID, "user", "тест id")
+    i2 = db.add_history(UID, "assistant", "ответ")
+    assert isinstance(i1, int) and i2 > i1, "add_history потерял возвращаемый id (дубли в poll)"
+    after = db.chat_messages_after(chat_id, i1)
+    assert len(after) == 1 and after[0]["id"] == i2, "chat_messages_after сломан"
+    msgs = db.chat_messages(chat_id)
+    assert all("id" in m for m in msgs), "chat_messages потерял id"
+
+
+def mirror_label_signature():
+    import inspect
+
+    sig = inspect.signature(webapp._mirror_text)
+    assert "label" in sig.parameters and sig.parameters["label"].default == "", \
+        "метка «🗂 чат» в ленте потеряна"
+    sig_p = inspect.signature(webapp._mirror_photo)
+    assert "label" in sig_p.parameters and sig_p.parameters["label"].default == "", \
+        "метка для фото потеряна"
+
+
+def photo_routes_registered():
+    paths = [r.resource.canonical for r in webapp.build_app().router.routes()]
+    assert any("/photo/{pid}" in p and p.startswith("/chats/") for p in paths), "нет /chats/{token}/photo/{pid}"
+    assert any(p.startswith("/chat/") and "/photo/{pid}" in p for p in paths), "нет /chat/{token}/photo/{pid}"
+
+
+# ------------------------------------------------------------- run
+ALL = [
+    ("дроби-ТГ: инлайн без «</>» и LaTeX", frac_tg_symbolic),
+    ("дроби-ТГ: ½ ¾ ⅓ и ¹²⁄₅", frac_tg_vulgar),
+    ("дроби-ТГ: \\sin γ → sin γ", frac_tg_latin),
+    ("мини-ап: дробь-этажерка с чертой", frac_web_still_stacked),
+    ("голые LaTeX-команды конвертятся", bare_latex_commands),
+    ("код-блок не испорчен math-конвейером", code_fence_untouched),
+    ("инлайн-код не испорчен", code_inline_untouched),
+    ("интент картинок (нарисуй кота)", image_intent),
+    ("интент поиска («посмотри на вб»)", search_intent),
+    ("vision: 60с/1 попытка/дедлайн 95с", vision_limits),
+    ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
+    ("панель: слова-кнопки, градиент, dodge, poll", page_features),
+    ("share-страница: фото, без плейсхолдеров", share_page_ok),
+    ("фото: битые/чужие pid → 404", photo_security),
+    ("БД: id реплик и chat_messages_after", db_row_ids),
+    ("метка «🗂 чат» в ленте", mirror_label_signature),
+    ("маршруты фото зарегистрированы", photo_routes_registered),
+]
+
+
+def main() -> int:
+    for name, fn in ALL:
+        check(name, fn)
+    print()
+    if FAILS:
+        print(f"✕ ПРОВАЛОВ: {len(FAILS)} — деплой ЗАПРЕЩЁН")
+        return 1
+    print(f"✓ Все {len(ALL)} регрессионных тестов зелёные — деплоить можно")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
