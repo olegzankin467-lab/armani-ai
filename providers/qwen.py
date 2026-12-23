@@ -26,29 +26,29 @@ class ProviderError(Exception):
     """Провайдер вернул ошибку."""
 
 
-async def _post_chat(base: str, key: str, payload: dict) -> dict:
+async def _post_chat(base: str, key: str, payload: dict, timeout: int = 240, retries: int = 1) -> dict:
     """POST /chat/completions с автоповтором при временных сбоях (503/429/502/504)."""
     url = f"{base}/chat/completions"
     last = ""
-    for attempt in range(3):
+    for attempt in range(retries + 1):
         try:
-            async with httpx.AsyncClient(timeout=240) as client:
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 r = await client.post(url, json=payload, headers=_headers(key))
         except httpx.TimeoutException as e:
-            # зависший запрос — один быстрый повтор, дальше каскад уведёт к резерву
+            # зависший запрос — быстрый повтор (если есть), дальше каскад уведёт к резерву
             last = f"Тайм-аут запроса к нейросети ({type(e).__name__})"
-            if attempt < 1:
+            if attempt < retries:
                 await asyncio.sleep(3)
                 continue
             raise ProviderError(last)
         except httpx.HTTPError as e:
             last = f"Сетевая ошибка ({type(e).__name__})"
-            if attempt < 1:
+            if attempt < retries:
                 await asyncio.sleep(3)
                 continue
             raise ProviderError(last)
         note_ratelimit(dict(r.headers))
-        if r.status_code == 200:
+        if r.status_code == 200:  # noqa: E301
             data = r.json()
             try:
                 # списываем токены по факту из ответа API (или оценка для RU-текста)
@@ -67,7 +67,7 @@ async def _post_chat(base: str, key: str, payload: dict) -> dict:
             # квота окна исчерпана — ретраи бессмысленны (сброс через минуты),
             # каскад мгновенно уводит запрос к следующему провайдеру
             raise ProviderError(last)
-        if r.status_code in (500, 502, 503, 504) and attempt < 1:
+        if r.status_code in (500, 502, 503, 504) and attempt < retries:
             await asyncio.sleep(3)
             continue
         raise ProviderError(last)
@@ -432,6 +432,7 @@ async def _vision(
     memory: str = "",
     history: list[dict] | None = None,
     system_override: str | None = None,
+    timeout: int = 60,
 ) -> str:
     base, key, model = route
     b64 = base64.b64encode(image_bytes).decode()
@@ -456,7 +457,7 @@ async def _vision(
         "messages": messages,
     }
     url = f"{base}/chat/completions"
-    data = await _post_chat(base, key, payload)
+    data = await _post_chat(base, key, payload, timeout=timeout, retries=0)
     try:
         return data["choices"][0]["message"]["content"]
     except (KeyError, IndexError) as e:
@@ -476,10 +477,15 @@ async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
     if not chain:
         raise ProviderNotConfigured()
     last_err: Exception | None = None
+    deadline = time.monotonic() + 95  # визион не может висеть минутами
     for base, key, model, label in chain:
+        left = deadline - time.monotonic()
+        if left < 8:
+            break  # время вышло — честная ошибка вместо вечного «финализирую»
         try:
             out = await _vision((base, key, model), instruction, image_bytes, memory,
-                                history=history, system_override=system_override)
+                                history=history, system_override=system_override,
+                                timeout=int(min(60, left)))
             prov_ok(label)
             prov_track(label, model, ok=True)
             return out

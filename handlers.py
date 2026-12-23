@@ -459,7 +459,7 @@ def status_line(user_row) -> str:
 # ------------------------------------------------------------- ETA-таймер
 
 def eta_seconds(mode: str, tier: str) -> int:
-    base = {"text": 15, "code": 18, "image": 40, "agent": 90}.get(mode, 20)
+    base = {"text": 15, "code": 18, "image": 40, "photo": 45, "agent": 90}.get(mode, 20)
     if mode in ("text", "code"):
         base *= {"flash": 1.0, "neon": 1.6, "carbon": 2.2}.get(tier, 1.0)
     return int(base)
@@ -1323,7 +1323,7 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None):
         result = await run_with_eta(
             status,
             analyze_photo(image_bytes, q, memory=row["memory"], tier=tier, history=history),
-            total=eta_seconds("text", tier),
+            total=eta_seconds("photo", tier),
             label="🔍 Анализирую фото",
         )
         # фото и ответ остаются в диалоге — следующие сообщения знают про фото
