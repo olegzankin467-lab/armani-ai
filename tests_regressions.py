@@ -2,6 +2,7 @@
 """Регрессионные тесты ARMANI AI: каждый починенный баг — навсегда тест.
 Запуск ПЕРЕД каждым деплоем: python3 tests_regressions.py (exit 1 = деплой запрещён).
 """
+import asyncio
 import os
 import re
 import sys
@@ -86,6 +87,17 @@ def image_intent_multiline():
            "Только сделай готову аву для тебя бота")
     assert handlers._IMAGE_INTENT_RE.search(msg), \
         "многострочный запрос про лого/аву не распознан (баг-карусель 24.12)"
+
+
+def bot_identity_in_image_pipeline():
+    assert handlers._SELF_REF_RE.search("готову аву для тебя бота"), \
+        "«ава для тебя бота» не распознана как самореференс (баг NEXIS 24.12)"
+    assert not handlers._SELF_REF_RE.search("сделай логотип кофейни"), "ложный самореференс"
+    assert asyncio.run(handlers._bot_avatar_bytes(None)) is None, "хелпер аватара падает без бота"
+    src = open("providers/qwen.py", encoding="utf-8").read()
+    assert "ARMANI AI" in src and "NEVER invent" in src, "личность бота потеряна в режиссёре"
+    assert "ref_note" in src and "ref_image=ref" in open("handlers.py", encoding="utf-8").read(), \
+        "референс-аватар отключился"
 
 
 def prompt_rule8_honest():
@@ -229,6 +241,7 @@ ALL = [
     ("интент картинок (нарисуй кота)", image_intent),
     ("интент картинок: многострочное лого/ава", image_intent_multiline),
     ("промпт: правило 8 честное, без «переключился»", prompt_rule8_honest),
+    ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
     ("интент поиска («посмотри на вб»)", search_intent),
     ("vision: 60с/1 попытка/дедлайн 95с", vision_limits),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),

@@ -255,6 +255,28 @@ _SEARCH_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# запрос «логотип/ава для тебя/себя/бота» — референс: текущая аватарка бота
+_SELF_REF_RE = re.compile(
+    r"для\s+(тебя|себя|бота|боту|армани)|ав[ауы]\s+бота|логотип\s+бота"
+    r"|нашего\s+бота|этого\s+бота|тебе\s+(аватарк|лого|логотип)",
+    re.IGNORECASE,
+)
+
+
+async def _bot_avatar_bytes(bot) -> bytes | None:
+    """Текущая аватарка бота — референс для «сделай лого/аву для тебя»."""
+    if bot is None:
+        return None
+    try:
+        p = await bot.get_user_profile_photos(bot.id, limit=1)
+        if p.total:
+            buf = await bot.download(p.photos[0][-1], destination=None)
+            return buf.getvalue() if hasattr(buf, "getvalue") else buf.read()
+    except Exception as e:
+        logging.warning("аватар бота недоступен: %s", e)
+    return None
+
+
 MODE_INFO = {
     "text": "📝 Текст\n\nПришли вопрос — отвечу с учётом памяти и контекста чата.",
     "code": "💻 Код\n\nПришли задачу — напишу код.",
@@ -1464,12 +1486,21 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
 
         if mode == "image":
             history = db.get_history(message.from_user.id)
-            full_prompt = await refine_image_prompt(prompt, history, memory=row["memory"])
+            ref = None
+            if _SELF_REF_RE.search(prompt):
+                ref = await _bot_avatar_bytes(message.bot)
+            full_prompt = await refine_image_prompt(
+                prompt, history, memory=row["memory"],
+                ref_note=("The bot's CURRENT avatar photo is attached as the reference "
+                          "image — design the new avatar/logo based on it, keeping its "
+                          "recognizable core, unless the user asks for a completely "
+                          "different style." if ref else ""),
+            )
             db.add_history(message.from_user.id, "user", prompt)
             asyncio.create_task(_autoname_chat(message.from_user.id, f"Картинка: {prompt}"))
             img_bytes, model = await run_with_eta(
                 status,
-                create_image(full_prompt),
+                create_image(full_prompt, ref_image=ref),
                 total=eta_seconds("image", tier),
                 label=label,
             )

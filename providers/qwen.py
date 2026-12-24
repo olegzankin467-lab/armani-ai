@@ -727,7 +727,8 @@ async def _director_chat(user_content: str, system: str) -> str:
     raise last_err or ProviderError("режиссёр: все провайдеры недоступны")
 
 
-async def refine_image_prompt(prompt: str, history: list[dict], memory: str = "") -> str:
+async def refine_image_prompt(prompt: str, history: list[dict], memory: str = "",
+                              ref_note: str = "") -> str:
     """Промпт-режиссёр: запрос пользователя (даже с опечатками, по-русски) → детальный
     АНГЛИЙСКИЙ промпт для генератора изображений. Продолжения («а теперь ночью»)
     разворачивает относительно предыдущей картинки; историю использует только чтобы
@@ -739,6 +740,7 @@ async def refine_image_prompt(prompt: str, history: list[dict], memory: str = ""
         out = await _director_chat(
             (f"ПРЕДПОЧТЕНИЯ ПОЛЬЗОВАТЕЛЯ (вплети, если относятся к картинке): {memory[:300]}\n\n" if memory else "")
             + (f"ИСТОРИЯ:\n{ctx}\n\n" if history else "")
+            + (f"REFERENCE: {ref_note}\n\n" if ref_note else "")
             + f"ЗАПРОС: {prompt[:400]}",
             system=(
                 "You are an image-generation prompt director. Write ONE detailed ENGLISH "
@@ -761,7 +763,12 @@ async def refine_image_prompt(prompt: str, history: list[dict], memory: str = ""
                 "unless the user explicitly asks for an art style.\n"
                 "6. Reply with ONLY the English prompt: one coherent description, no "
                 "explanations, no quotes, no lists. You are inside the image pipeline — "
-                "never say you cannot draw, never ask to resend."
+                "never say you cannot draw, never ask to resend.\n"
+                "7. The assistant IS the Telegram bot «ARMANI AI» (AI assistant: text, "
+                "images, agent, web search). If the request is about a logo/avatar 'for "
+                "you / the bot / yourself' — design it FOR ARMANI AI: the wordmark must "
+                "read exactly 'ARMANI' or 'ARMANI AI', letter by letter. NEVER invent "
+                "different brand names."
             ).strip(),
         )
         return out or prompt

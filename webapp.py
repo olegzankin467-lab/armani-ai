@@ -976,7 +976,13 @@ async def chats_send(request: web.Request) -> web.Response:
     memory = row["memory"] if "memory" in row.keys() else ""
     history = db.get_history(uid, limit=8)
 
-    from handlers import _IMAGE_INTENT_RE, norm_tier, split_llm_answer
+    from handlers import (
+        _IMAGE_INTENT_RE,
+        _SELF_REF_RE,
+        _bot_avatar_bytes,
+        norm_tier,
+        split_llm_answer,
+    )
     from providers.qwen import ProviderError, chat as qchat
 
     is_image = bool(_IMAGE_INTENT_RE.search(text))
@@ -990,8 +996,17 @@ async def chats_send(request: web.Request) -> web.Response:
         if is_image:
             from providers.qwen import create_image, refine_image_prompt
 
-            full_prompt = await refine_image_prompt(text, history, memory)
-            img, model = await create_image(full_prompt)
+            _ref = None
+            if _SELF_REF_RE.search(text):
+                _ref = await _bot_avatar_bytes(_tg())
+            full_prompt = await refine_image_prompt(
+                text, history, memory,
+                ref_note=("The bot's CURRENT avatar photo is attached as the reference "
+                          "image — design the new avatar/logo based on it, keeping its "
+                          "recognizable core, unless the user asks for a completely "
+                          "different style." if _ref else ""),
+            )
+            img, model = await create_image(full_prompt, ref_image=_ref)
             _gpid = photos.save_photo(uid, img)
             _u1 = db.add_history(uid, "user", text)
             _a1 = db.add_history(uid, "assistant", f"[картинка:{_gpid}] {text}")
