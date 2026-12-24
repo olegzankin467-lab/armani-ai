@@ -467,6 +467,26 @@ async def _vision(
 
 _VISION_LABELS = {"gemini", "cheapdev"}  # у groq нет vision-моделей
 
+# Ответ-отписка: провайдер принял запрос, но изображение не обработал.
+# Такой ответ = ПРОВАЛ провайдера, а не готовый анализ (баг 24.12: «доступен
+# только его идентификатор» ушёл юзеру как ответ).
+_VISION_BLIND_RE = _re.compile(
+    r"(?:не\s+(?:вижу|могу\s+видеть|могу\s+просмотреть|могу\s+разобрать)|"
+    r"can'?t\s+see|cannot\s+see|unable\s+to\s+(?:see|view)|don'?t\s+have\s+access)"
+    r".{0,80}(?:содержим|идентификатор|изображени|идентификатор|image|picture|identifier)|"
+    r"(?:доступен\s+только|only)\s+(?:его\s+)?(?:идентификатор|identifier)|"
+    r"text-(?:based|only)\s+(?:model|assistant)|"
+    r"(?:не\s+имею\s+возможности|не\s+способен)\s+[^.\n]{0,40}(?:видеть|просмотреть|анализировать)",
+    _re.IGNORECASE,
+)
+
+
+def _vision_blind(text: str) -> bool:
+    """True = изображение до модели не дошло (отписка/пусто), ответ юзеру не годится."""
+    if not (text or "").strip():
+        return True
+    return bool(_VISION_BLIND_RE.search(text[:400]))
+
 
 async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
                        tier: str = "flash", history: list[dict] | None = None,
@@ -487,6 +507,8 @@ async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
             out = await _vision((base, key, model), instruction, image_bytes, memory,
                                 history=history, system_override=system_override,
                                 timeout=int(min(60, left)))
+            if _vision_blind(out):
+                raise ProviderError("модель не получила изображение (ответ-отписка)")
             prov_ok(label)
             prov_track(label, model, ok=True)
             return out

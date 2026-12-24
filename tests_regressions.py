@@ -122,6 +122,30 @@ def search_intent():
 
 
 # ------------------------------------------------------------- 4. vision не висит
+def vision_blind_failover():
+    assert qwen._vision_blind("Я не вижу содержимое фото — доступен только его идентификатор."), \
+        "детектор слепых ответов потерян (баг-отписка 24.12)"
+    assert qwen._vision_blind("I'm a text-based assistant and can't view images.")
+    assert qwen._vision_blind("")
+    assert not qwen._vision_blind("На фото тетрадь с заданиями по химии.")
+    assert not qwen._vision_blind("На фото не вижу формулы — страница обрезана."), \
+        "детектор глотает легитимный анализ"
+
+    orig_v, orig_c = qwen._vision, qwen.healthy_chain
+    async def fake_v(route, instruction, image_bytes, memory="", history=None,
+                     system_override=None, timeout=60):
+        if route[2] == "blind":
+            return "Я не вижу содержимое фото — доступен только его идентификатор."
+        return "На фото тетрадь по химии."
+    qwen._vision = fake_v
+    qwen.healthy_chain = lambda tier: [("b1", "k", "blind", "gemini"), ("b2", "k", "good", "cheapdev")]
+    try:
+        out = asyncio.run(qwen._vision_pool(b"x" * 50, "опиши"))
+    finally:
+        qwen._vision, qwen.healthy_chain = orig_v, orig_c
+    assert out.startswith("На фото тетрадь"), "фейовер после слепого ответа сломан"
+
+
 def vision_limits():
     src = open("providers/qwen.py", encoding="utf-8").read()
     assert "timeout: int = 240, retries: int = 1" in src, "_post_chat потерял дефолты"
@@ -244,6 +268,7 @@ ALL = [
     ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
     ("интент поиска («посмотри на вб»)", search_intent),
     ("vision: 60с/1 попытка/дедлайн 95с", vision_limits),
+    ("vision: слепая отписка → фейовер", vision_blind_failover),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),
