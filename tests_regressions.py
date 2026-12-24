@@ -122,17 +122,40 @@ def search_intent():
 
 
 # ------------------------------------------------------------- 4. vision не висит
-def pool_qwen_only_neon_carbon():
-    for tier in ("neon", "carbon"):
-        chain = qwen.provider_chain(tier)
-        assert "gemini" not in [r[3] for r in chain], f"{tier}: gemini вернулся в пул (решение 24.12 — только qwen)"
-        assert all("qwen" in r[2].lower() for r in chain), f"{tier}: не-qwen модель в пуле: {chain}"
-    n = [r[2] for r in qwen.provider_chain("neon")]
-    assert n == ["qwen/qwen3.8-27b", "qwen3.8-max"], n
-    c = [r[2] for r in qwen.provider_chain("carbon")]
-    assert c == ["qwen4-max", "qwen/qwen3.8-27b"], c
+def pool_full_cascade():
+    n = [(r[3], r[2]) for r in qwen.provider_chain("neon")]
+    assert n == [("groq", "qwen/qwen3.8-27b"), ("gemini", "gemini-flash-latest"),
+                 ("cheapdev", "qwen3.8-max")], f"neon: каскад изменён: {n}"
+    c = [(r[3], r[2]) for r in qwen.provider_chain("carbon")]
+    assert c == [("cheapdev", "qwen4-max"), ("groq", "openai/gpt-oss-120b"),
+                 ("gemini", "gemini-pro-latest")], f"carbon: каскад изменён: {c}"
     f = [r[2] for r in qwen.provider_chain("flash")]
-    assert f[0] == "gemini-flash-lite-latest", "flash: gemini должен остаться первым"
+    assert f[0] == "gemini-flash-lite-latest", "flash: gemini должен быть первым"
+
+
+def chat_empty_answer_failover():
+    """ГЛАВНЫЙ урок 24.12: пустой ответ = провал → каскад идёт дальше (без 90с-кулдауна)."""
+    orig = qwen._post_chat
+    calls: list = []
+
+    async def fake_post(base, key, payload, timeout=240, retries=1):
+        calls.append(payload["model"])
+        if payload["model"] == "qwen/qwen3.8-27b":
+            return {"choices": [{"message": {"content": ""}}]}
+        if payload["model"] == "gemini-flash-latest":
+            return {"choices": []}
+        return {"choices": [{"message": {"content": "окей от третьей"}}]}
+
+    qwen._post_chat = fake_post
+    qwen._PROV_COOLDOWN.clear()
+    try:
+        out = asyncio.run(qwen.chat("тест", tier="neon"))
+    finally:
+        qwen._post_chat = orig
+        qwen._PROV_COOLDOWN.clear()
+    assert out == "окей от третьей", f"фейовер на пустом ответе сломан: {out!r}"
+    assert calls == ["qwen/qwen3.8-27b", "gemini-flash-latest", "qwen3.8-max"], calls
+    assert qwen._PROV_COOLDOWN.get("groq", 0) == 0, "пустой ответ не должен вешать кулдаун"
 
 
 def vision_blind_failover():
@@ -279,7 +302,8 @@ ALL = [
     ("интент картинок: многострочное лого/ава", image_intent_multiline),
     ("промпт: правило 8 честное, без «переключился»", prompt_rule8_honest),
     ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
-    ("пул: neon/carbon только qwen, flash с gemini", pool_qwen_only_neon_carbon),
+    ("пул: полные каскады neon/carbon/flash", pool_full_cascade),
+    ("пустой ответ модели → фейовер без кулдауна", chat_empty_answer_failover),
     ("интент поиска («посмотри на вб»)", search_intent),
     ("vision: 60с/1 попытка/дедлайн 95с", vision_limits),
     ("vision: слепая отписка → фейовер", vision_blind_failover),

@@ -414,9 +414,20 @@ async def chat(
     for base, key, model, label in chain:
         try:
             data = await _post_chat(base, key, {"model": model, "messages": messages})
+            try:
+                out = data["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError) as e:
+                raise ProviderError(f"кривой ответ модели (нет content): {str(data)[:120]}") from e
+            if not (out or "").strip():
+                # пустой ответ = провал ЭТОГО запроса → следующий провайдер
+                # (без 90с-кулдауна: часто разовый сбой модели, не всего провайдера)
+                prov_track(label, model, ok=False, err="пустой ответ")
+                logging.warning("провайдер %s (tier=%s) вернул ПУСТОЙ ответ — пробую следующий", label, tier)
+                last_err = ProviderError("модель вернула пустой ответ")
+                continue
             prov_ok(label)
             prov_track(label, model, ok=True)
-            return data["choices"][0]["message"]["content"]
+            return out
         except (ProviderError, ProviderNotConfigured) as e:
             last_err = e
             prov_fail(label)
