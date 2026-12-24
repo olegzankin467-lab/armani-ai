@@ -122,6 +122,19 @@ def search_intent():
 
 
 # ------------------------------------------------------------- 4. vision не висит
+def pool_qwen_only_neon_carbon():
+    for tier in ("neon", "carbon"):
+        chain = qwen.provider_chain(tier)
+        assert "gemini" not in [r[3] for r in chain], f"{tier}: gemini вернулся в пул (решение 24.12 — только qwen)"
+        assert all("qwen" in r[2].lower() for r in chain), f"{tier}: не-qwen модель в пуле: {chain}"
+    n = [r[2] for r in qwen.provider_chain("neon")]
+    assert n == ["qwen/qwen3.8-27b", "qwen3.8-max"], n
+    c = [r[2] for r in qwen.provider_chain("carbon")]
+    assert c == ["qwen4-max", "qwen/qwen3.8-27b"], c
+    f = [r[2] for r in qwen.provider_chain("flash")]
+    assert f[0] == "gemini-flash-lite-latest", "flash: gemini должен остаться первым"
+
+
 def vision_blind_failover():
     assert qwen._vision_blind("Я не вижу содержимое фото — доступен только его идентификатор."), \
         "детектор слепых ответов потерян (баг-отписка 24.12)"
@@ -266,6 +279,7 @@ ALL = [
     ("интент картинок: многострочное лого/ава", image_intent_multiline),
     ("промпт: правило 8 честное, без «переключился»", prompt_rule8_honest),
     ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
+    ("пул: neon/carbon только qwen, flash с gemini", pool_qwen_only_neon_carbon),
     ("интент поиска («посмотри на вб»)", search_intent),
     ("vision: 60с/1 попытка/дедлайн 95с", vision_limits),
     ("vision: слепая отписка → фейовер", vision_blind_failover),

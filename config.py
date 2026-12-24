@@ -43,7 +43,8 @@ TIERS: dict = {
         "qwen": "qwen3.8-max",
         "gemini": "gemini-flash-latest",
         "groq": "qwen/qwen3.8-27b",
-        "pool": ["groq", "gemini", "cheapdev"],  # flash-latest у Google перегружен → groq первым
+        # только qwen для стабильности (решение 24.12): gemini не в пуле
+        "pool": ["groq", "cheapdev"],
     },
     "carbon": {
         "label": "Carbon",
@@ -52,8 +53,9 @@ TIERS: dict = {
         "mult": "×9",
         "qwen": "qwen4-max",
         "gemini": "gemini-pro-latest",
-        "groq": "openai/gpt-oss-120b",
-        "pool": ["groq", "gemini", "cheapdev"],  # pro у Google почти без free-квоты → бонус-слот
+        "groq": "qwen/qwen3.8-27b",
+        # только qwen для стабильности (решение 24.12): qwen4-max первым, groq-qwen резерв
+        "pool": ["cheapdev", "groq"],
     },
 }
 DEFAULT_TIER: str = "flash"
