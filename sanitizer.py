@@ -26,7 +26,12 @@ _MATH_WORDS = {
     "leq": "≤", "le": "≤", "geq": "≥", "ge": "≥", "neq": "≠", "ne": "≠",
     "approx": "≈", "equiv": "≡", "infty": "∞", "sum": "∑", "prod": "∏",
     "partial": "∂", "to": "→", "rightarrow": "→", "leftarrow": "←",
-    "Rightarrow": "⇒", "in": "∈", "notin": "∉", "subset": "⊂", "cup": "∪",
+    "Rightarrow": "⇒", "Longrightarrow": "⇒", "Longrightarrow": "⇒",
+    "longrightarrow": "→", "longleftarrow": "←", "leftrightarrow": "↔",
+    "longleftrightarrow": "↔", "Leftrightarrow": "⇔", "Longleftrightarrow": "⇔",
+    "uparrow": "↑", "downarrow": "↓", "Uparrow": "⇑", "Downarrow": "⇓",
+    "rightleftharpoons": "⇌", "leftrightharpoons": "⇌", "longrightleftharpoons": "⇌",
+    "Rrightarrow": "⇉", "in": "∈", "notin": "∉", "subset": "⊂", "cup": "∪",
     "cap": "∩", "circ": "∘", "degree": "°", "prime": "′", "ldots": "…",
     "cdots": "⋯", "dots": "…", "angle": "∠", "perp": "⊥", "parallel": "∥",
     "int": "∫", "sqrt": "√",
@@ -44,10 +49,10 @@ _MATH_WORDS = {
 
 def _math_inner(m: str) -> str:
     """LaTeX-формула → читаемый юникод: \\frac{a}{b}→(a)/(b), a^2→a², \\pi→π…"""
-    m = re.sub(r"\\left|\\right", "", m)
+    m = _unwrap_text_cmds(m)
+    m = m.replace("{,}", ",")  # LaTeX-десятичная запятая: \frac{120}{0{,}35}
     m = re.sub(r"\\sqrt\{([^{}]{1,60})\}", r"√(\1)", m)
     m = re.sub(r"\\frac\{([^{}]{1,60})\}\{([^{}]{1,60})\}", r"(\1)/(\2)", m)
-    m = _unwrap_text_cmds(m)
 
     def _cmd(mm):
         w = mm.group(1)
@@ -81,16 +86,15 @@ def _math_to_unicode(text: str) -> str:
     text = re.sub(r"\$([^\s$][^$\n]{0,118}?)\$", lambda m: _math_inner(m.group(1)), text)
     # голый LaTeX без делимитеров (модель забыла $…$) — команды однозначны, конвертим
     # порядок: изнутри наружу (сначала sqrt, потом frac), иначе вложенные {} не матчатся
+    text = _unwrap_text_cmds(text)
+    text = text.replace("{,}", ",")
     text = re.sub(r"\\sqrt\{([^{}]{1,60})\}", r"√(\1)", text)
     text = re.sub(r"\\frac\{([^{}]{1,60})\}\{([^{}]{1,60})\}", r"(\1)/(\2)", text)
-    # \text{NH}_4 / \ce{Cu^{2+}}: разворачиваем ДО степеней/индексов — иначе после }
-    # lookbehind не срабатывает и остаются «text{NH}_4» (баг 25.12, скрин IMG_2513)
-    text = _unwrap_text_cmds(text)
     text = re.sub(r"\^\{([^{}]{1,12})\}", lambda mm: mm.group(1).translate(_SUP), text)
     text = re.sub(r"_\{([^{}]{1,12})\}", lambda mm: mm.group(1).translate(_SUB), text)
     text = re.sub(r"(?<=[A-Za-zА-Яа-я0-9\)])\^(\d)",
                   lambda mm: mm.group(1).translate(_SUP), text)
-    text = re.sub(r"(?<=[A-Za-zА-Яа-я0-9])_(\d)",
+    text = re.sub(r"(?<=[A-Za-zА-Яа-я0-9\)])_(\d)",
                   lambda mm: mm.group(1).translate(_SUB), text)
     # голые команды LaTeX вне формул: \sin → sin, \gamma → γ, \left → ничего
     text = re.sub(r"\\([A-Za-z]+)", lambda mm: _MATH_WORDS.get(mm.group(1), mm.group(1)), text)

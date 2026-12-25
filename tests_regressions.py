@@ -238,7 +238,7 @@ def vision_shrink():
 
 
 def sanitizer_latex_leaks():
-    """Баг 25.12 (скрин IMG_2513): chemistry-ответ у юзеру ушёл с «text{NH}_4text{NO}_3»,
+    r"""Баг 25.12 (скрин IMG_2513): chemistry-ответ у юзеру ушёл с «text{NH}_4text{NO}_3»,
     «100\%» и «^{28}⁄_{80}»."""
     from sanitizer import _math_to_unicode
 
@@ -247,9 +247,9 @@ def sanitizer_latex_leaks():
     assert "text{" not in out and "{" not in out, f"\text не развёрнут: {out!r}"
     out2 = _math_to_unicode("Массовая доля: ^{28}⁄_{80} × 100\\% = 35\\%.")
     assert "²⁸⁄₈₀" in out2, f"дробь с ^{{}}/_{{}} не сконверчена: {out2!r}"
-    assert "100%" in out2 and "35%" in out2 and "\\" not in out2, f"\% не убран: {out2!r}"
+    assert "100%" in out2 and "35%" in out2 and "\\" not in out2, r"\% не убран: " + repr(out2)
     out3 = _math_to_unicode("• \\ce{Cu^{2+}} + 2e^- → Cu (восстановитель)")
-    assert "Cu²⁺" in out3 and "ce{" not in out3, f"\ce с вложенными скобками: {out3!r}"
+    assert "Cu²⁺" in out3 and "ce{" not in out3, r"\ce с вложенными скобками: " + repr(out3)
 
 
 def chat_stream_cascade():
@@ -356,6 +356,35 @@ def hard_tier_escalation():
     assert handlers._escalate_tier("привет, как дела?", "flash") == "flash"
     assert handlers._escalate_tier("что такое азот? (кратко)", "neon") == "neon"
     assert handlers._escalate_tier("реши что угодно", "carbon") == "carbon", "carbon не понижать"
+
+
+def sanitizer_chem_arrows():
+    r"""Баги со скрина IMG_2505 (№7-№8): \longrightarrow и \uparrow внутри $..$
+    исчезали (стрелка уравнения пропала), \frac{120}{0{,}35} давал «1200,35»,
+    )_2 после скобки не конвертился."""
+    from sanitizer import _math_to_unicode as m
+
+    out = m("$Cu + 4HNO_3 \\longrightarrow Cu(NO_3)_2 + 2NO_2\\uparrow + 2H_2O$")
+    assert "→" in out and "↑" in out and "₂" in out, f"$..$: {out!r}"
+    assert "arrow" not in out, f"\\right съедает \\rightarrow: {out!r}"
+    out2 = m("Cu + 4HNO_3 \\longrightarrow Cu(NO_3)_2 + 2NO_2\\uparrow + 2H_2O")
+    assert "→" in out2 and "↑" in out2 and "₂" in out2, f"голый путь: {out2!r}"
+    assert "⇌" in m("$N_2 + 3H_2 \\rightleftharpoons 2NH_3$"), "равновесие потеряно"
+    out3 = m("$m = \\frac{120}{0{,}35} \\approx 342{,}9$")
+    assert "(120)/(0,35)" in out3 and "342,9" in out3 and "1200,35" not in out3, f"{{,}}: {out3!r}"
+
+
+def stream_preview_clean():
+    r"""Стрим-превью не показывает сырые ** и недописанные формулы (\[ без \])."""
+    import handlers
+
+    mid = "текст с **жирным** и формула \\[\n200 \\times 60 ="
+    out = handlers._stream_preview(mid)
+    assert "**" not in out, f"сырой markdown в превью: {out!r}"
+    assert "\\[" not in out and "200" not in out, f"недописанная формула видна: {out!r}"
+    done = handlers._stream_preview("формула \\[\n200 \\cdot 2\n\\] конец, **да**")
+    assert "200 · 2" in done and "**" not in done and "\\]" not in done, f"готовая формула: {done!r}"
+    assert handlers.split_llm_answer.__defaults__[0] >= 12, "длинные листки теряют хвост (max_parts<12)"
 
 
 # ------------------------------------------------------------- 5. панель мини-апа
@@ -483,6 +512,8 @@ ALL = [
     ("фото: интент «реши» → 2 ступени", photo_solve_intent_re),
     ("фото: транскрипт → каскад-солвер", photo_solve_two_stage),
     ("эскалация: сложные → carbon (платный)", hard_tier_escalation),
+    ("санитайзер: стрелки/⇌/{,}/)_2 (IMG_2505)", sanitizer_chem_arrows),
+    ("стрим-превью: без ** и недописанных формул", stream_preview_clean),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),

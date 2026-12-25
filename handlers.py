@@ -389,7 +389,7 @@ def _split_block(lang: str, code: str) -> list[str]:
     return [_fmt_block(lang, c) for c in chunks]
 
 
-def split_llm_answer(text: str, max_parts: int = 8) -> list[str]:
+def split_llm_answer(text: str, max_parts: int = 12) -> list[str]:
     """Длинный ответ -> несколько валидных HTML-сообщений (лимит Telegram 4096)."""
     raw: list[str] = []
     pos = 0
@@ -1190,13 +1190,21 @@ def _escalate_tier(prompt: str, tier: str) -> str:
 
 
 def _stream_preview(acc: str) -> str:
-    """Живой превью-текст для стриминга: тот же санитайзер, что и финальный ответ."""
+    """Живой превью-текст для стриминга: тот же санитайзер, что и финальный ответ.
+    Сырой markdown-жирный убираем, недописанную на середине генерации формулу
+    (незакрытые \\[ / $$) не показываем — вместо неё ▌ (баг 25.12, скрин IMG_2505)."""
     try:
         s, _tok = _fractions_stash(acc, "telegram")
         s = _math_to_unicode(s)
     except Exception:
         s = acc
-    return s[:3800]
+    s = s[:3800]
+    s = re.sub(r"\*{1,2}", "", s)  # **жирный** в превью выглядит мусором
+    if s.count("\\[") > s.count("\\]"):
+        s = s[: s.rfind("\\[")]  # формула ещё пишется — не показываем половину
+    if s.count("$$") % 2:
+        s = s[: s.rfind("$$")]
+    return s + " ▌"
 
 
 async def _run_text_task(message: Message, status: Message, prompt: str, mode: str, memory: str, tier: str, label: str, uid: int | None = None):
