@@ -148,6 +148,18 @@ def ensure_user(user_id: int) -> sqlite3.Row:
 
 # ------------------------------------------------------------------- чаты
 
+def get_current_chat_token(user_id: int) -> str:
+    """Share-токен текущего чата (для публичной ссылки на фото в img2img-резерве)."""
+    with _lock:
+        conn = _get()
+        row = conn.execute(
+            "SELECT c.share_token FROM chats c "
+            "JOIN users u ON u.current_chat = c.id WHERE u.user_id = ?",
+            (user_id,),
+        ).fetchone()
+        return row["share_token"] if row else ""
+
+
 def get_current_chat(user_id: int) -> int:
     ensure_user(user_id)
     with _lock:

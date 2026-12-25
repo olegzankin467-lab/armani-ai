@@ -1384,9 +1384,17 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
             total=25,
             label="📝 Составляю промпт",
         )
+        ref_url = None
+        try:  # публичная ссылка на референс: резерв умеет img2img по URL
+            pid = photos.save_photo(uid, photo_bytes)
+            tok = db.get_current_chat_token(uid)
+            if tok:
+                ref_url = f"{config.PUBLIC_URL}/chat/{tok}/photo/{pid}"
+        except Exception as e:
+            log.warning("ref_url не собрался: %s", e)
         img_bytes, model = await run_with_eta(
             status,
-            create_image(art_prompt, ref_image=photo_bytes),
+            create_image(art_prompt, ref_image=photo_bytes, ref_url=ref_url),
             total=60,
             label="🎨 Рисую",
         )

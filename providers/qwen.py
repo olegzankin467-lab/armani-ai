@@ -770,6 +770,9 @@ async def transform_prompt(image_bytes: bytes, instruction: str, memory: str = "
         "for an image generator: describe what is in the photo (objects, pose, "
         "environment, lighting, style, colors, camera angle) and how exactly to apply "
         "the instruction to this scene, preserving the subject's identity and key details. "
+        "CRITICAL: if the photo contains any text, lettering, numbers or watermark, "
+        "quote it EXACTLY in double quotes and demand the generator reproduces it "
+        "unchanged (same wording, position and style) — never invent or replace text. "
         "Reply with the prompt only, no introductions, no quotes."
     )
     return await _vision_pool(
@@ -901,14 +904,20 @@ async def _alibaba_image(prompt: str) -> bytes:
         return r.content
 
 
-def _pollinations_url(prompt: str) -> str:
+def _pollinations_url(prompt: str, image_url: str | None = None) -> str:
+    """URL Pollinations. image_url (публичная ссылка) включает image-to-image:
+    резерв перерисовывает ИСХОДНОЕ фото, а не рисует по описанию (баг 25.12:
+    запасной канал выдавал «FLUX» вместо надписи юзера)."""
     import urllib.parse
 
-    return (
+    url = (
         "https://image.pollinations.ai/prompt/"
         + urllib.parse.quote(prompt[:500])
         + "?width=1024&height=1024&model=flux&nologo=true"
     )
+    if image_url:
+        url += "&image=" + urllib.parse.quote(image_url, safe="")
+    return url
 
 
 async def download_image(url: str) -> bytes:
@@ -1014,11 +1023,13 @@ async def refine_image_prompt(prompt: str, history: list[dict], memory: str = ""
         return prompt
 
 
-async def create_image(prompt: str, ref_image: bytes | None = None) -> tuple[bytes, str]:
+async def create_image(prompt: str, ref_image: bytes | None = None,
+                       ref_url: str | None = None) -> tuple[bytes, str]:
     """Генерация картинки с каскадом (как на сайте).
 
     Возвращает (байты JPEG, название модели).
-    ref_image — фото для редактирования (image-to-image, только Cloudflare).
+    ref_image — фото для редактирования (image-to-image, Cloudflare и резерв
+    Pollinations через ref_url — публичную ссылку на это же фото).
     """
     errors: list[str] = []
 
@@ -1040,9 +1051,13 @@ async def create_image(prompt: str, ref_image: bytes | None = None) -> tuple[byt
             errors.append(f"Alibaba: {e}")
             logging.warning("канал картинок Alibaba упал: %s", e)
 
-    # 3) Бесплатный резерв: Pollinations Flux
-    #    (без референса — но промпт уже содержит описание фото от vision)
-    logging.warning("каскад картинок: резервы %s → Pollinations", errors or "нет")
+    # 3) Бесплатный резерв: Pollinations Flux — С референсом по публичной ссылке,
+    #    если она есть; промпт от vision-режиссёра уже описывает фото.
+    if ref_url:
+        logging.warning("каскад картинок: резервы %s → Pollinations img2img", errors or "нет")
+        b = await download_image(_pollinations_url(prompt, image_url=ref_url))
+        return b, "Flux"
+    logging.warning("каскад картинок: резервы %s → Pollinations t2i (без референса)", errors or "нет")
     b = await download_image(_pollinations_url(prompt))
     return b, "Flux"
 

@@ -407,6 +407,39 @@ def photo_edit_routing():
     assert 43 not in handlers._ART_PHOTO, "TTL ожидающих фото не чистится"
 
 
+def img2img_fallback():
+    """Баг 25.12 (скрин «это воообще что????»): CF выдал перерисовку БЕЗ надписи
+    юзера (FLUX вместо «de hoh»), а резерв Pollinations рисовал без референса.
+    Фиксы: режиссёр обязан переносить текст дословно; резерв умеет img2img по URL."""
+    src = open("providers/qwen.py", encoding="utf-8").read()
+    assert "CRITICAL: if the photo contains any text" in src, \
+        "режиссёр не требует дословного переноса надписей"
+    assert "image_url" in src and "&image=" in src, "Pollinations img2img по URL потерян"
+    assert "ref_url" in src and "Pollinations t2i (без референса)" in src, \
+        "create_image не различает img2img-резерв и t2i"
+    assert "def get_current_chat_token" in open("db.py", encoding="utf-8").read()
+    hsrc = open("handlers.py", encoding="utf-8").read()
+    assert "photos.save_photo(uid, photo_bytes)" in hsrc and "ref_url" in hsrc, \
+        "публичная ссылка на референс не собирается"
+
+    orig = qwen.download_image
+    seen: list = []
+
+    async def fake_dl(url: str) -> bytes:
+        seen.append(url)
+        return b"img"
+
+    qwen.download_image = fake_dl
+    try:
+        b, model = asyncio.run(qwen.create_image("тест", ref_url="https://x/p.jpg"))
+    finally:
+        qwen.download_image = orig
+    assert model == "Flux" and b == b"img"
+    assert "image=https%3A%2F%2Fx%2Fp.jpg" in seen[0], f"URL референса не попал: {seen[0][:120]}"
+    url2 = qwen._pollinations_url("тест")
+    assert "image=" not in url2, "t2i-путь получил лишний параметр image"
+
+
 # ------------------------------------------------------------- 5. панель мини-апа
 async def _page():
     from aiohttp.test_utils import TestClient, TestServer
@@ -535,6 +568,7 @@ ALL = [
     ("санитайзер: стрелки/⇌/{,}/)_2 (IMG_2505)", sanitizer_chem_arrows),
     ("стрим-превью: без ** и недописанных формул", stream_preview_clean),
     ("картинка: фото с подписью/ожидание инструкции", photo_edit_routing),
+    ("картинка: img2img-резерв + дословный текст", img2img_fallback),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),
