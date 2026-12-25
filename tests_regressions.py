@@ -167,18 +167,18 @@ def vision_blind_failover():
     assert not qwen._vision_blind("На фото не вижу формулы — страница обрезана."), \
         "детектор глотает легитимный анализ"
 
-    orig_v, orig_c = qwen._vision, qwen.healthy_chain
+    orig_v, orig_c = qwen._vision, qwen._vision_chain
     async def fake_v(route, instruction, image_bytes, memory="", history=None,
                      system_override=None, timeout=60):
         if route[2] == "blind":
             return "Я не вижу содержимое фото — доступен только его идентификатор."
         return "На фото тетрадь по химии."
     qwen._vision = fake_v
-    qwen.healthy_chain = lambda tier: [("b1", "k", "blind", "gemini"), ("b2", "k", "good", "cheapdev")]
+    qwen._vision_chain = lambda tier: [("b1", "k", "blind", "gemini"), ("b2", "k", "good", "cheapdev")]
     try:
-        out = asyncio.run(qwen._vision_pool(b"x" * 50, "опиши"))
+        out = asyncio.run(qwen._vision_pool(b"x" * 50, "опиши", deadline_s=30, pause_s=0))
     finally:
-        qwen._vision, qwen.healthy_chain = orig_v, orig_c
+        qwen._vision, qwen._vision_chain = orig_v, orig_c
     assert out.startswith("На фото тетрадь"), "фейовер после слепого ответа сломан"
 
 
@@ -186,8 +186,55 @@ def vision_limits():
     src = open("providers/qwen.py", encoding="utf-8").read()
     assert "timeout: int = 240, retries: int = 1" in src, "_post_chat потерял дефолты"
     assert "timeout=timeout, retries=0" in src, "vision должен быть без ретраев"
-    assert "time.monotonic() + 95" in src, "потерян дедлайн vision-каскада 95с"
-    assert "int(min(60, left))" in src, "таймаут vision должен урезаться к дедлайну"
+    assert "max(15, min(60, left / max(1, routes_left)))" in src, \
+        "таймаут vision должен ДЕЛИТЬСЯ между маршрутами (инцидент: зависание съело бюджет хвоста)"
+    assert "min_left = max(20, deadline_s // 4)" in src, "потран порог второго прохода"
+    assert "await asyncio.sleep(pause_s)" in src, "потеряна пауза между проходами vision"
+    assert '"image/png" if image_bytes[:8]' in src, "MIME должен определяться по сигнатуре байтов"
+
+
+def vision_two_pass():
+    """Инцидент 14:38 (все маршруты разом упали) теперь лечится ВНУТРИ пула:
+    1-й проход все упали (429/таймаут) → пауза → 2-й проход успешен."""
+    orig_v, orig_c, orig_sh = qwen._vision, qwen._vision_chain, qwen._shrink_for_vision
+    calls: list = []
+
+    async def fake_v(route, instruction, image_bytes, memory="", history=None,
+                     system_override=None, timeout=60):
+        calls.append(route[2])
+        if len(calls) <= 4:  # первый проход весь + 1-й маршрут 2-го прохода падают
+            raise qwen.ProviderError("HTTP 429: квота")
+        return "На фото тетрадь по химии."
+
+    qwen._vision = fake_v
+    qwen._vision_chain = lambda tier: [("b", "k", "m1", "gemini"), ("b", "k", "m2", "gemini"),
+                                       ("b", "k", "m3", "cheapdev")]
+    qwen._shrink_for_vision = lambda data: data
+    try:
+        out = asyncio.run(qwen._vision_pool(b"x" * 50, "опиши", deadline_s=60, pause_s=0))
+    finally:
+        qwen._vision, qwen._vision_chain, qwen._shrink_for_vision = orig_v, orig_c, orig_sh
+    assert out == "На фото тетрадь по химии.", "второй проход не сработал"
+    assert calls == ["m1", "m2", "m3", "m1", "m2"], f"2-й проход должен идти по цепочке: {calls}"
+
+
+def vision_shrink():
+    """Сжатие: большое фото уменьшается ≤1280px и легче; уже сжатое не перекодируется."""
+    import io
+    from PIL import Image
+
+    big = Image.new("RGB", (2400, 1800), (200, 180, 160))
+    buf = io.BytesIO()
+    big.save(buf, "JPEG", quality=95)
+    src = buf.getvalue()
+    out = qwen._shrink_for_vision(src)
+    im = Image.open(io.BytesIO(out))
+    assert max(im.size) <= 1280, f"размер не ужат: {im.size}"
+    assert len(out) < len(src), "сжатие не уменьшило объём"
+    assert qwen._shrink_for_vision(out) == out, "маленький JPEG перекодируется повторно"
+    assert qwen._shrink_for_vision(b"") == b"", "пустые байты ломают shrink"
+    assert qwen._shrink_for_vision(b"not an image at all") == b"not an image at all", \
+        "битые байты должны проходить насквозь"
 
 
 # ------------------------------------------------------------- 5. панель мини-апа
@@ -305,8 +352,10 @@ ALL = [
     ("пул: полные каскады neon/carbon/flash", pool_full_cascade),
     ("пустой ответ модели → фейовер без кулдауна", chat_empty_answer_failover),
     ("интент поиска («посмотри на вб»)", search_intent),
-    ("vision: 60с/1 попытка/дедлайн 95с", vision_limits),
+    ("vision: делёж таймаута + 2 прохода + MIME", vision_limits),
     ("vision: слепая отписка → фейовер", vision_blind_failover),
+    ("vision: 2 прохода при общем падении", vision_two_pass),
+    ("vision: сжатие фото ≤1280px", vision_shrink),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),

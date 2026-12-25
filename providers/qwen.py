@@ -444,11 +444,12 @@ async def _vision(
     memory: str = "",
     history: list[dict] | None = None,
     system_override: str | None = None,
-    timeout: int = 60,
+    timeout: int = 75,
 ) -> str:
     base, key, model = route
     b64 = base64.b64encode(image_bytes).decode()
-    data_url = f"data:image/jpeg;base64,{b64}"
+    mime = "image/png" if image_bytes[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+    data_url = f"data:{mime};base64,{b64}"
     messages: list[dict] = [{
         "role": "system",
         "content": system_override if system_override else _system("text", memory),
@@ -499,36 +500,98 @@ def _vision_blind(text: str) -> bool:
     return bool(_VISION_BLIND_RE.search(text[:400]))
 
 
+def _vision_chain(tier: str) -> list[tuple[str, str, str, str]]:
+    """Vision-цепочка НЕ зависит от тира: gemini-flash-lite (самая живучая free-квота)
+    всегда первым, затем tier-gemini (если другая), затем cheapdev с моделью тира.
+    /addapi-провайдеры админа — как в обычном пуле, первыми. groq исключён (нет vision)."""
+    full = provider_chain(tier)
+    extras = [r for r in full if r[3] not in ("gemini", "groq", "cheapdev")]
+    t = config.TIERS.get(tier) or config.TIERS[config.DEFAULT_TIER]
+    out: list[tuple[str, str, str, str]] = list(extras)
+    if config.GEMINI_READY:
+        out.append((config.GEMINI_BASE, config.GEMINI_API_KEY, "gemini-flash-lite-latest", "gemini"))
+        tier_gem = t.get("gemini")
+        if tier_gem and tier_gem != "gemini-flash-lite-latest":
+            out.append((config.GEMINI_BASE, config.GEMINI_API_KEY, tier_gem, "gemini"))
+    if config.TEXT_READY:
+        out.append((config.TEXT_API_BASE, effective_text_key(), t.get("qwen") or "qwen3.8-flash", "cheapdev"))
+    seen: set[tuple[str, str]] = set()
+    uniq: list[tuple[str, str, str, str]] = []
+    for r in out:
+        if (r[0], r[2]) in seen:
+            continue
+        seen.add((r[0], r[2]))
+        uniq.append(r)
+    return uniq
+
+
+def _shrink_for_vision(data: bytes) -> bytes:
+    """Сжимает фото перед vision: максимум 1280px, JPEG q82. Большие тетрадные
+    фото (1-3 МБ) давали ReadTimeout и лишние токены. Уже сжатое — не трогает."""
+    if not data:
+        return data
+    try:
+        import io
+        from PIL import Image
+
+        im = Image.open(io.BytesIO(data))
+        if max(im.size) <= 1280 and im.format == "JPEG":
+            return data  # уже подходящее — без перекодировки
+        im = im.convert("RGB")
+        if max(im.size) > 1280:
+            im.thumbnail((1280, 1280))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=82, optimize=True)
+        out = buf.getvalue()
+        return out if len(out) < len(data) else data
+    except Exception:
+        return data
+
+
 async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
                        tier: str = "flash", history: list[dict] | None = None,
-                       system_override: str | None = None) -> str:
-    """Vision через пул: провайдер упал → пробуем следующий."""
-    chain = [r for r in healthy_chain(tier) if r[3] in _VISION_LABELS]
-    if not chain:
-        chain = healthy_chain(tier)  # совсем без vision-провайдеров — пробуем всех
+                       system_override: str | None = None, *,
+                       passes: int = 2, deadline_s: int = 190, pause_s: int = 20) -> str:
+    """Vision через пул. Устойчивость (инцидент 14:38: все маршруты разом упали):
+    1) таймаут ДЕЛИТСЯ между маршрутами — зависание одного не оставляет хвост без попытки;
+    2) после неудачного прохода пауза pause_s и ВТОРОЙ ПРОХОД — поминутные квоты
+       (gemini 429) успевают обновиться; работает и для «Картинки», не только анализа.
+    Слепые отписки и пустые ответы = провал маршрута (см. _vision_blind)."""
+    chain = _vision_chain(tier)
     if not chain:
         raise ProviderNotConfigured()
+    image_bytes = _shrink_for_vision(image_bytes)
     last_err: Exception | None = None
-    deadline = time.monotonic() + 95  # визион не может висеть минутами
-    for base, key, model, label in chain:
-        left = deadline - time.monotonic()
-        if left < 8:
-            break  # время вышло — честная ошибка вместо вечного «финализирую»
-        try:
-            out = await _vision((base, key, model), instruction, image_bytes, memory,
-                                history=history, system_override=system_override,
-                                timeout=int(min(60, left)))
-            if _vision_blind(out):
-                raise ProviderError("модель не получила изображение (ответ-отписка)")
-            prov_ok(label)
-            prov_track(label, model, ok=True)
-            return out
-        except (ProviderError, ProviderNotConfigured) as e:
-            last_err = e
-            prov_fail(label)
-            prov_track(label, model, ok=False, err=str(e))
-            logging.warning("vision: провайдер %s упал: %s — следующий", label, e)
-            continue
+    deadline = time.monotonic() + deadline_s
+    min_left = max(20, deadline_s // 4)  # меньше этого — второй проход не начинать
+    for p in range(max(1, passes)):
+        if p:
+            left = deadline - time.monotonic()
+            if left < min_left:
+                break
+            await asyncio.sleep(pause_s)
+        routes_left = len(chain)
+        for base, key, model, label in chain:
+            left = deadline - time.monotonic()
+            if left < 15:
+                break  # время вышло — честная ошибка вместо вечного «финализирую»
+            tmo = int(max(15, min(60, left / max(1, routes_left))))
+            routes_left -= 1
+            try:
+                out = await _vision((base, key, model), instruction, image_bytes, memory,
+                                    history=history, system_override=system_override,
+                                    timeout=tmo)
+                if _vision_blind(out):
+                    raise ProviderError("модель не получила изображение (ответ-отписка)")
+                prov_ok(label)
+                prov_track(label, model, ok=True)
+                return out
+            except (ProviderError, ProviderNotConfigured) as e:
+                last_err = e
+                prov_fail(label)
+                prov_track(label, model, ok=False, err=str(e))
+                logging.warning("vision: провайдер %s упал: %s — следующий", label, e)
+                continue
     raise last_err or ProviderError("Все провайдеры пула недоступны")
 
 

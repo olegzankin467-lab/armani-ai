@@ -1087,6 +1087,9 @@ async def cb_mode(cb: CallbackQuery, state: FSMContext):
 
 # ------------------------------------------------------------- утилиты фото
 
+from providers.qwen import _shrink_for_vision  # сжатие ≤1280px JPEG: и в пуле, и до отправки
+
+
 async def _download_photo_message(message: Message, bot: Bot) -> bytes:
     photo = message.photo[-1]
     buf = await bot.download(photo, destination=None)
@@ -1301,7 +1304,7 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext):
     user_row = db.ensure_user(message.from_user.id)
     status: Message = await message.answer("🎨 Смотрю фото…")
     try:
-        photo_bytes = await _download_photo_message(message, bot)
+        photo_bytes = _shrink_for_vision(await _download_photo_message(message, bot))
         instr = (message.caption or "").strip() or (message.text or "").strip()
         if not instr:
             await state.update_data(mode="photoedit", art_photo_ready=True)
@@ -1338,12 +1341,43 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext):
         )
 
 
+async def _photo_auto_retry(message: Message, status: Message, image_bytes: bytes,
+                            q: str, row, tier: str) -> None:
+    """Одна фоновая попытка анализа фото через ~42с после исчерпания каскада."""
+    from providers.qwen import ProviderError, analyze_photo
+
+    await asyncio.sleep(42)
+    try:
+        result = await run_with_eta(
+            status,
+            analyze_photo(image_bytes, q, memory=row["memory"], tier=tier,
+                          history=db.get_history(message.from_user.id)),
+            total=120, label="🔍 Вторая попытка",
+        )
+        db.add_history(message.from_user.id, "user", f"[фото] {q}")
+        db.add_history(message.from_user.id, "assistant", result)
+        parts = split_llm_answer(result)
+        await _edit_html(status, parts[0])
+        for p in parts[1:]:
+            await _send_html(message, p)
+        await _follow_up(message)
+    except Exception as e:
+        logging.warning("Фото-ретрай тоже исчерпан: %s", e)
+        try:
+            await status.edit_text(
+                "🔍 Не получилось рассмотреть фото и со второй попытки.\n"
+                "Отправь его ещё раз через пару минут."
+            )
+        except Exception:
+            pass
+
+
 async def _handle_photo_analysis(message: Message, bot: Bot | None = None):
     bot = bot or message.bot
     row = db.ensure_user(message.from_user.id)
     status: Message = await message.answer("⏳ Смотрю…")
     try:
-        image_bytes = await _download_photo_message(message, bot)
+        image_bytes = _shrink_for_vision(await _download_photo_message(message, bot))
         q = (message.caption or "").strip() or "Опиши, что на изображении, и дай полезные комментарии."
         tier = norm_tier(row["model"])
         history = db.get_history(message.from_user.id)  # контекст диалога!
@@ -1364,10 +1398,10 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None):
         await _follow_up(message)
     except ProviderError as e:
         logging.warning("Vision-каскад исчерпан: %s", e)
-        await status.edit_text(
-            "🔍 Нейросети сейчас перегружены, не получилось рассмотреть фото.\n"
-            "Отправь его ещё раз через минуту."
-        )
+        # авто-ретрай через ~42с: квоты gemini обновляются поминутно, дешёвые
+        # модели успевают отдохнуть — чаще всего вторая попытка отвечает
+        await status.edit_text("🔍 Нейросети перегружены — попробую ещё раз сам через ~40 с…")
+        asyncio.create_task(_photo_auto_retry(message, status, image_bytes, q, row, tier))
     except Exception as e:
         logging.warning("Сбой анализа фото: %s", e)
         await status.edit_text(
