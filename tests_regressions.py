@@ -295,6 +295,54 @@ def chat_stream_midstream_fail():
         qwen._PROV_COOLDOWN.clear()
 
 
+def photo_solve_intent_re():
+    """Подписи-«решить» идут через двухступенчатый конвейер; обычные фото — нет."""
+    for q in ("Реши быстро и правильно", "вычисли массовую долю азота", "задание 5",
+              "расставь коэффициенты", "№ 3 и 7", "помоги с задачей", "сколько грамм селитры"):
+        assert qwen._SOLVE_INTENT_RE.search(q.lower()), f"интент не распознан: {q}"
+    for q in ("что на фото?", "опиши изображение", "кто это?", "какое растение?"):
+        assert not qwen._SOLVE_INTENT_RE.search(q.lower()), f"ложный интент: {q}"
+
+
+def photo_solve_two_stage():
+    """«Реши»-фото: зрение ТОЛЬКО переписывает, решает полный текстовый каскад,
+    транскрипт и запрос попадают в промпт солвера целиком (баг №2 без углерода)."""
+    orig_vp, orig_chat = qwen._vision_pool, qwen.chat
+    calls: list = []
+
+    async def fake_vp(img, instr, memory="", tier="flash", history=None, system_override=None):
+        calls.append(("vision", instr))
+        return "2. Расположите в порядке уменьшения: 1) азот 2) кислород 3) углерод 4) бор"
+
+    async def fake_chat(prompt, mode="text", memory="", history=None, tier="flash", system_override=None):
+        calls.append(("chat", prompt))
+        return "Ответ: 2134"
+
+    qwen._vision_pool, qwen.chat = fake_vp, fake_chat
+    try:
+        out = asyncio.run(qwen.analyze_photo(b"img", "Реши быстро и правильно"))
+    finally:
+        qwen._vision_pool, qwen.chat = orig_vp, orig_chat
+    assert out == "Ответ: 2134"
+    assert [c[0] for c in calls] == ["vision", "chat"], f"порядок ступеней: {calls}"
+    solver_prompt = calls[1][1]
+    assert "углерод" in solver_prompt, "транскрипт не попал в промпт солвера целиком"
+    assert "Реши быстро" in solver_prompt, "запрос юзера не попал в промпт солвера"
+    # обычное фото остаётся прямым vision-путём
+    calls.clear()
+
+    async def fake_vp2(img, instr, memory="", tier="flash", history=None, system_override=None):
+        calls.append(("vision", instr))
+        return "На фото кот."
+
+    qwen._vision_pool = fake_vp2
+    try:
+        out2 = asyncio.run(qwen.analyze_photo(b"img", "кто это?"))
+    finally:
+        qwen._vision_pool = orig_vp
+    assert out2 == "На фото кот." and [c[0] for c in calls] == ["vision"], "прямой путь сломан"
+
+
 # ------------------------------------------------------------- 5. панель мини-апа
 async def _page():
     from aiohttp.test_utils import TestClient, TestServer
@@ -417,6 +465,8 @@ ALL = [
     ("санитайзер: \\text, \\%, ^{n}⁄_{m} (скрин IMG_2513)", sanitizer_latex_leaks),
     ("стрим: каскад + живой on_chunk", chat_stream_cascade),
     ("стрим: обрыв середины → ProviderError", chat_stream_midstream_fail),
+    ("фото: интент «реши» → 2 ступени", photo_solve_intent_re),
+    ("фото: транскрипт → каскад-солвер", photo_solve_two_stage),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),
