@@ -1168,6 +1168,27 @@ async def _safe_edit(status: Message, text: str, kb=None) -> None:
         log.warning("safe_edit fail: %s", e)
 
 
+# Сложные задачи: решение задач/уравнений, код и отладка, эссе/курсовые,
+# алгоритмы, презентации, «напиши программу/стих» — тут бесплатные модели
+# проседают, платим за результат (решение юзера 25.12).
+_HARD_TASK_RE = re.compile(
+    r"(реши|задач|уравнени|вычисли|докажи|проанализ|эссе|сочинени|курсов|диплом|реферат"
+    r"|презентац|алгоритм|програ|отлад|регулярн|диаграмм|моделирован)"
+    r"|(напиши\w*\s+(код|программ|скрипт|бот|функци|парсер|запрос|компонент|сайт|тест|стих|песн))"
+    r"|(\b(python|javascript|typescript|sql|html|css|react|docker|regex)\b)",
+    re.IGNORECASE,
+)
+
+
+def _escalate_tier(prompt: str, tier: str) -> str:
+    """Сложная задача (регекс или >700 символов) с flash/neon автоматически
+    поднимается до carbon: платный qwen4-max первым, gpt-oss-120b и gemini-pro
+    подстраховкой. Выбранный carbon не трогаем, простые запросы не удорожаем."""
+    if tier in ("flash", "neon") and (_HARD_TASK_RE.search(prompt) or len(prompt) > 700):
+        return "carbon"
+    return tier
+
+
 def _stream_preview(acc: str) -> str:
     """Живой превью-текст для стриминга: тот же санитайзер, что и финальный ответ."""
     try:
@@ -1181,8 +1202,9 @@ def _stream_preview(acc: str) -> str:
 async def _run_text_task(message: Message, status: Message, prompt: str, mode: str, memory: str, tier: str, label: str, uid: int | None = None):
     """Полный текстовый цикл: запрос -> СТРИМ (живой набор по мере генерации)
     -> история -> доставка. Срыв стрима (в т.ч. на середине) → надёжный
-    непотоковый путь каскада."""
+    непотоковый путь каскада. Сложные задачи авто-эскалируются на carbon."""
     uid = uid or message.from_user.id
+    tier = _escalate_tier(prompt, tier)
     last_edit = 0.0
 
     def on_chunk(acc: str) -> None:
@@ -1222,8 +1244,10 @@ async def _run_text_task(message: Message, status: Message, prompt: str, mode: s
 
 
 async def _run_agent_task(message: Message, status: Message, prompt: str, tier: str, label: str, uid: int | None = None):
-    """Полный агентный цикл: задача -> шаги -> финал. ВСЁ со страховками."""
+    """Полный агентный цикл: задача -> шаги -> финал. ВСЁ со страховками.
+    Агентные задачи сложные по определению — эскалация на carbon."""
     uid = uid or message.from_user.id
+    tier = _escalate_tier(prompt, tier)
     snap = _ws_snapshot(uid)
     try:
         result, steps = await run_with_eta(

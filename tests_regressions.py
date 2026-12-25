@@ -315,7 +315,7 @@ def photo_solve_two_stage():
         return "2. Расположите в порядке уменьшения: 1) азот 2) кислород 3) углерод 4) бор"
 
     async def fake_chat(prompt, mode="text", memory="", history=None, tier="flash", system_override=None):
-        calls.append(("chat", prompt))
+        calls.append(("chat", prompt, tier))
         return "Ответ: 2134"
 
     qwen._vision_pool, qwen.chat = fake_vp, fake_chat
@@ -325,6 +325,7 @@ def photo_solve_two_stage():
         qwen._vision_pool, qwen.chat = orig_vp, orig_chat
     assert out == "Ответ: 2134"
     assert [c[0] for c in calls] == ["vision", "chat"], f"порядок ступеней: {calls}"
+    assert calls[1][2] == "carbon", f"фото-солвер должен решать платной мощной цепочкой: {calls[1][2]}"
     solver_prompt = calls[1][1]
     assert "углерод" in solver_prompt, "транскрипт не попал в промпт солвера целиком"
     assert "Реши быстро" in solver_prompt, "запрос юзера не попал в промпт солвера"
@@ -341,6 +342,20 @@ def photo_solve_two_stage():
     finally:
         qwen._vision_pool = orig_vp
     assert out2 == "На фото кот." and [c[0] for c in calls] == ["vision"], "прямой путь сломан"
+
+
+def hard_tier_escalation():
+    """Решение юзера 25.12: сложные задачи (где проседают бесплатные) → carbon
+    (платный qwen4-max первым). Простые запросы и явный carbon не трогаются."""
+    import handlers
+
+    assert handlers._escalate_tier("реши задачу по химии", "flash") == "carbon"
+    assert handlers._escalate_tier("напиши код парсера на python", "flash") == "carbon"
+    assert handlers._escalate_tier("составь презентацию по маркетингу", "neon") == "carbon"
+    assert handlers._escalate_tier("объясни " + "подробно " * 100, "flash") == "carbon", ">700 символов"
+    assert handlers._escalate_tier("привет, как дела?", "flash") == "flash"
+    assert handlers._escalate_tier("что такое азот? (кратко)", "neon") == "neon"
+    assert handlers._escalate_tier("реши что угодно", "carbon") == "carbon", "carbon не понижать"
 
 
 # ------------------------------------------------------------- 5. панель мини-апа
@@ -467,6 +482,7 @@ ALL = [
     ("стрим: обрыв середины → ProviderError", chat_stream_midstream_fail),
     ("фото: интент «реши» → 2 ступени", photo_solve_intent_re),
     ("фото: транскрипт → каскад-солвер", photo_solve_two_stage),
+    ("эскалация: сложные → carbon (платный)", hard_tier_escalation),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),

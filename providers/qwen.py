@@ -740,8 +740,10 @@ async def analyze_photo(
     q = (question or "").strip() or "Опиши, что на изображении, и дай полезные комментарии."
     if _SOLVE_INTENT_RE.search(q.lower()):
         transcript = (await _vision_pool(image_bytes, _OCR_TRANSCRIBE_INSTR, memory, tier, None)).strip()
+        # решение по транскрипту — всегда мощная цепочка (платный qwen4-max первым):
+        # именно здесь бесплатные модели проседали (потеря вариантов, кривые формулы)
         return await chat(_solve_prompt(transcript, q), mode="text", memory=memory,
-                          history=history, tier=tier)
+                          history=history, tier="carbon")
     if history:
         ctx_note = (
             "Ниже — предыдущий диалог пользователя с тобой. Проанализируй фото "
