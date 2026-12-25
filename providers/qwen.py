@@ -7,6 +7,7 @@
 
 import asyncio
 import base64
+import json
 import logging
 import time
 import html as _html
@@ -72,6 +73,45 @@ async def _post_chat(base: str, key: str, payload: dict, timeout: int = 240, ret
             continue
         raise ProviderError(last)
     raise ProviderError(last)
+
+
+async def _post_chat_stream(base: str, key: str, payload: dict, timeout: int = 240):
+    """POST /chat/completions со stream=True: async-генератор дельт контента.
+    Провайдер без поддержки stream отдаст обычный JSON — он уходит одной дельтой."""
+    url = f"{base}/chat/completions"
+    payload = {**payload, "stream": True}
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        async with client.stream("POST", url, json=payload, headers=_headers(key)) as r:
+            if r.status_code != 200:
+                body = (await r.aread())[:250].decode("utf-8", "ignore")
+                raise ProviderError(f"HTTP {r.status_code}: {body}")
+            note_ratelimit(dict(r.headers))
+            if "text/event-stream" not in (r.headers.get("content-type") or ""):
+                data = await r.aread()
+                try:
+                    obj = json.loads(data)
+                    c = obj["choices"][0]["message"]["content"] or ""
+                except Exception as e:
+                    raise ProviderError(f"кривой ответ модели: {data[:120]!r}") from e
+                if c:
+                    yield c
+                return
+            async for line in r.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data:
+                    continue
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except Exception:
+                    continue
+                ch = (obj.get("choices") or [{}])[0]
+                delta = (ch.get("delta") or {}).get("content") or (ch.get("message") or {}).get("content")
+                if delta:
+                    yield delta
 
 
 _UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
@@ -433,6 +473,61 @@ async def chat(
             prov_fail(label)
             prov_track(label, model, ok=False, err=str(e))
             logging.warning("провайдер %s (tier=%s) упал: %s — пробую следующий", label, tier, e)
+            continue
+    raise last_err or ProviderError("Все провайдеры пула недоступны")
+
+
+async def chat_stream(
+    prompt: str,
+    mode: str = "text",
+    memory: str = "",
+    history: list[dict] | None = None,
+    tier: str = "flash",
+    system_override: str | None = None,
+    on_chunk=None,
+) -> str:
+    """Как chat(), но ответ появляется ПО МЕРЕ ГЕНЕРАЦИИ: on_chunk(текст_пока)
+    вызывается на каждой дельте. Каскад тот же: провайдер не начал отдавать
+    контент → следующий; оборвался СЕРЕДИНЫ стрима → ProviderError (частичный
+    текст уже показан — вызов обязан перегенерировать ответ целиком)."""
+    chain = healthy_chain(tier)
+    if not chain:
+        raise ProviderNotConfigured()
+    system = system_override if system_override else _system(mode, memory)
+    messages: list[dict] = [{"role": "system", "content": system}]
+    if history:
+        messages.extend(history)
+    messages.append({"role": "user", "content": prompt})
+
+    last_err: Exception | None = None
+    for base, key, model, label in chain:
+        acc: list[str] = []
+        try:
+            async for delta in _post_chat_stream(base, key, {"model": model, "messages": messages}):
+                acc.append(delta)
+                if on_chunk:
+                    try:
+                        on_chunk("".join(acc))
+                    except Exception:
+                        pass
+            out = "".join(acc)
+            if not out.strip():
+                # пустой стрим = провал ЭТОГО запроса → следующий провайдер без кулдауна
+                prov_track(label, model, ok=False, err="пустой ответ")
+                logging.warning("провайдер %s (tier=%s) вернул ПУСТОЙ стрим — пробую следующий", label, tier)
+                last_err = ProviderError("модель вернула пустой ответ")
+                continue
+            prov_ok(label)
+            prov_track(label, model, ok=True)
+            return out
+        except (ProviderError, ProviderNotConfigured) as e:
+            last_err = e
+            prov_fail(label)
+            prov_track(label, model, ok=False, err=str(e))
+            logging.warning("провайдер %s (tier=%s) упал в стриме: %s — пробую следующий", label, tier, e)
+            if acc:
+                # частичный текст уже ушёл юзеру — дорисовывать поверх нельзя, нужна чистая перегенерация
+                raise ProviderError(f"стрим оборвался на середине: {e}") from e
             continue
     raise last_err or ProviderError("Все провайдеры пула недоступны")
 

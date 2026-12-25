@@ -237,6 +237,64 @@ def vision_shrink():
         "битые байты должны проходить насквозь"
 
 
+def sanitizer_latex_leaks():
+    """Баг 25.12 (скрин IMG_2513): chemistry-ответ у юзеру ушёл с «text{NH}_4text{NO}_3»,
+    «100\%» и «^{28}⁄_{80}»."""
+    from sanitizer import _math_to_unicode
+
+    out = _math_to_unicode("Формула: M(\\text{NH}_4\\text{NO}_3) = 14 + 4×1 + 14 + 3×16 = 80 г/моль.")
+    assert "NH₄NO₃" in out, f"индексы потеряны: {out!r}"
+    assert "text{" not in out and "{" not in out, f"\text не развёрнут: {out!r}"
+    out2 = _math_to_unicode("Массовая доля: ^{28}⁄_{80} × 100\\% = 35\\%.")
+    assert "²⁸⁄₈₀" in out2, f"дробь с ^{{}}/_{{}} не сконверчена: {out2!r}"
+    assert "100%" in out2 and "35%" in out2 and "\\" not in out2, f"\% не убран: {out2!r}"
+    out3 = _math_to_unicode("• \\ce{Cu^{2+}} + 2e^- → Cu (восстановитель)")
+    assert "Cu²⁺" in out3 and "ce{" not in out3, f"\ce с вложенными скобками: {out3!r}"
+
+
+def chat_stream_cascade():
+    """Стриминг с каскадом: 1-й провайдер упал ДО контента → 2-й стримит; дельты идут в on_chunk."""
+    orig = qwen._post_chat_stream
+
+    async def fake_stream(base, key, payload, timeout=240):
+        if payload["model"] == "qwen/qwen3.8-27b":
+            raise qwen.ProviderError("HTTP 429: квота")
+        for w in ("Привет", ", мир"):
+            yield w
+
+    qwen._post_chat_stream = fake_stream
+    qwen._PROV_COOLDOWN.clear()
+    chunks: list = []
+    try:
+        out = asyncio.run(qwen.chat_stream("тест", tier="neon", on_chunk=lambda acc: chunks.append(acc)))
+    finally:
+        qwen._post_chat_stream = orig
+        qwen._PROV_COOLDOWN.clear()
+    assert out == "Привет, мир", f"итоговый текст стрима: {out!r}"
+    assert chunks == ["Привет", "Привет, мир"], f"on_chunk не получил дельты: {chunks}"
+
+
+def chat_stream_midstream_fail():
+    """Обрыв СЕРЕДИНЫ стрима (частичный текст уже у юзера) = провал всего запроса,
+    а не тихое продолжение: вызов обязан перегенерировать ответ целиком."""
+    orig = qwen._post_chat_stream
+
+    async def fake_stream(base, key, payload, timeout=240):
+        yield "часть1 "
+        raise qwen.ProviderError("соединение оборвалось")
+
+    qwen._post_chat_stream = fake_stream
+    qwen._PROV_COOLDOWN.clear()
+    try:
+        asyncio.run(qwen.chat_stream("тест", tier="neon"))
+        raise AssertionError("ожид ProviderError при обрыве середины стрима")
+    except qwen.ProviderError:
+        pass
+    finally:
+        qwen._post_chat_stream = orig
+        qwen._PROV_COOLDOWN.clear()
+
+
 # ------------------------------------------------------------- 5. панель мини-апа
 async def _page():
     from aiohttp.test_utils import TestClient, TestServer
@@ -356,6 +414,9 @@ ALL = [
     ("vision: слепая отписка → фейовер", vision_blind_failover),
     ("vision: 2 прохода при общем падении", vision_two_pass),
     ("vision: сжатие фото ≤1280px", vision_shrink),
+    ("санитайзер: \\text, \\%, ^{n}⁄_{m} (скрин IMG_2513)", sanitizer_latex_leaks),
+    ("стрим: каскад + живой on_chunk", chat_stream_cascade),
+    ("стрим: обрыв середины → ProviderError", chat_stream_midstream_fail),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),

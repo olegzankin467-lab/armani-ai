@@ -47,7 +47,7 @@ def _math_inner(m: str) -> str:
     m = re.sub(r"\\left|\\right", "", m)
     m = re.sub(r"\\sqrt\{([^{}]{1,60})\}", r"√(\1)", m)
     m = re.sub(r"\\frac\{([^{}]{1,60})\}\{([^{}]{1,60})\}", r"(\1)/(\2)", m)
-    m = re.sub(r"\\(?:text|mathrm|mathbf|mathbb|mathit|operatorname)\{([^{}]{1,80})\}", r"\1", m)
+    m = _unwrap_text_cmds(m)
 
     def _cmd(mm):
         w = mm.group(1)
@@ -83,8 +83,11 @@ def _math_to_unicode(text: str) -> str:
     # порядок: изнутри наружу (сначала sqrt, потом frac), иначе вложенные {} не матчатся
     text = re.sub(r"\\sqrt\{([^{}]{1,60})\}", r"√(\1)", text)
     text = re.sub(r"\\frac\{([^{}]{1,60})\}\{([^{}]{1,60})\}", r"(\1)/(\2)", text)
-    text = re.sub(r"(?<=[A-Za-zА-Яа-я0-9\)])\^\{([^{}]{1,12})\}",
-                  lambda mm: mm.group(1).translate(_SUP), text)
+    # \text{NH}_4 / \ce{Cu^{2+}}: разворачиваем ДО степеней/индексов — иначе после }
+    # lookbehind не срабатывает и остаются «text{NH}_4» (баг 25.12, скрин IMG_2513)
+    text = _unwrap_text_cmds(text)
+    text = re.sub(r"\^\{([^{}]{1,12})\}", lambda mm: mm.group(1).translate(_SUP), text)
+    text = re.sub(r"_\{([^{}]{1,12})\}", lambda mm: mm.group(1).translate(_SUB), text)
     text = re.sub(r"(?<=[A-Za-zА-Яа-я0-9\)])\^(\d)",
                   lambda mm: mm.group(1).translate(_SUP), text)
     text = re.sub(r"(?<=[A-Za-zА-Яа-я0-9])_(\d)",
@@ -92,6 +95,8 @@ def _math_to_unicode(text: str) -> str:
     # голые команды LaTeX вне формул: \sin → sin, \gamma → γ, \left → ничего
     text = re.sub(r"\\([A-Za-z]+)", lambda mm: _MATH_WORDS.get(mm.group(1), mm.group(1)), text)
     text = re.sub(r"\\[,;! ]", " ", text)
+    # escaped-пунктуация: 100\% → 100%, \& → &, \_ → _ (после $-конвертации — безопасно)
+    text = re.sub(r"\\([%&#_{}$])", r"\1", text)
     text = re.sub(chr(2) + r"(\d+)" + chr(2), lambda m: _codes[int(m.group(1))], text)
     # маркеры списков * → •
     text = re.sub(r"(?m)^\s*\*\s+", "• ", text)
@@ -134,6 +139,30 @@ _VULGAR = {
     ("4", "5"): "⅘", ("1", "6"): "⅙", ("5", "6"): "⅚", ("1", "8"): "⅛",
     ("3", "8"): "⅜", ("5", "8"): "⅝", ("7", "8"): "⅞",
 }
+_TEXT_CMDS = ("text", "mathrm", "mathbf", "mathbb", "mathit", "bm", "boldsymbol", "operatorname", "ce")
+_BS = chr(92)
+
+
+def _unwrap_text_cmds(text: str) -> str:
+    r"""Разворачивает \text{...}, \mathrm{...}, \ce{...} (в т.ч. вложенные скобки:
+    \ce{Cu^{2+}} → Cu^{2+}, дальше степени обработает sup/sub-проход)."""
+    for _ in range(6):
+        best = None
+        for w in _TEXT_CMDS:
+            needle = _BS + w + "{"
+            j = text.find(needle)
+            if j >= 0 and (best is None or j < best[0]):
+                best = (j, needle)
+        if best is None:
+            return text
+        j, needle = best
+        k = _match_brace(text, j + len(needle) - 1)
+        if k < 0:
+            return text  # незакрытая скобка — не трогаем, пусть live-текст ждёт хвост
+        text = text[:j] + text[j + len(needle):k] + text[k + 1:]
+    return text
+
+
 _INT_RE = re.compile(r"^\d{1,3}$")
 _FRAC_SLASH = chr(0x2044)
 

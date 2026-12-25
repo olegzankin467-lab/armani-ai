@@ -45,6 +45,7 @@ from providers import (
     ProviderNotConfigured,
     analyze_photo,
     chat,
+    chat_stream,
     create_image,
     refine_image_prompt,
     transcribe_voice,
@@ -1167,15 +1168,43 @@ async def _safe_edit(status: Message, text: str, kb=None) -> None:
         log.warning("safe_edit fail: %s", e)
 
 
+def _stream_preview(acc: str) -> str:
+    """Живой превью-текст для стриминга: тот же санитайзер, что и финальный ответ."""
+    try:
+        s, _tok = _fractions_stash(acc, "telegram")
+        s = _math_to_unicode(s)
+    except Exception:
+        s = acc
+    return s[:3800]
+
+
 async def _run_text_task(message: Message, status: Message, prompt: str, mode: str, memory: str, tier: str, label: str, uid: int | None = None):
-    """Полный текстовый цикл: запрос -> ответ -> история -> доставка."""
+    """Полный текстовый цикл: запрос -> СТРИМ (живой набор по мере генерации)
+    -> история -> доставка. Срыв стрима (в т.ч. на середине) → надёжный
+    непотоковый путь каскада."""
     uid = uid or message.from_user.id
-    result = await run_with_eta(
-        status,
-        chat(prompt, mode=mode, memory=memory, history=db.get_history(uid), tier=tier),
-        total=eta_seconds(mode, tier),
-        label=label,
-    )
+    last_edit = 0.0
+
+    def on_chunk(acc: str) -> None:
+        nonlocal last_edit
+        now = time.monotonic()
+        if now - last_edit < 1.6:  # троттлинг правок: Telegram не любит частые edit
+            return
+        last_edit = now
+        asyncio.create_task(_safe_edit(status, _stream_preview(acc) + " ▌"))
+
+    try:
+        result = await chat_stream(
+            prompt, mode=mode, memory=memory, history=db.get_history(uid), tier=tier,
+            on_chunk=on_chunk,
+        )
+    except (ProviderError, ProviderNotConfigured):
+        result = await run_with_eta(
+            status,
+            chat(prompt, mode=mode, memory=memory, history=db.get_history(uid), tier=tier),
+            total=eta_seconds(mode, tier),
+            label=label,
+        )
     db.add_history(uid, "user", prompt)
     db.add_history(uid, "assistant", result)
     asyncio.create_task(_autoname_chat(uid, prompt))
@@ -1277,20 +1306,6 @@ async def _deliver_llm(message: Message, status: Message, request: str, result: 
         except TelegramBadRequest:
             pass  # фолбэк ниже: разрежем в чат
 
-    # стриминг: короткий ответ проявляется «живым набором», затем финальная вёрстка
-    full = parts[0]
-    plain = html.unescape(_preview_html(full))
-    plain = re.sub(r"<[^>]+>", "", plain)
-    if 120 < len(plain) <= 1500:
-        step = max(40, len(plain) // 8)
-        shown = 0
-        try:
-            for _ in range(8):
-                shown = min(len(plain), shown + step)
-                await status.edit_text(plain[:shown] + " ▌")
-                await asyncio.sleep(0.3)
-        except TelegramBadRequest:
-            pass
     await _edit_html(status, parts[0])
     for p in parts[1:]:
         await asyncio.sleep(0.35)

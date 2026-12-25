@@ -5,6 +5,7 @@ from .qwen import (
     ProviderNotConfigured,
     analyze_photo,
     chat,
+    chat_stream,
     create_image,
     effective_text_key,
     refine_image_prompt,
