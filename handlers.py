@@ -1346,14 +1346,32 @@ async def _deliver_llm(message: Message, status: Message, request: str, result: 
 
 # ---------------------------------------------------- фото-потоки (анализ/арт)
 
-async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext):
-    """Режим Фото→Арт: фото + инструкция -> трансформация (image-to-image)."""
-    user_row = db.ensure_user(message.from_user.id)
+# Фото, ждущее текстовой инструкции (режим Картинка, фото пришло без подписи).
+# uid -> (байты ≤1280px JPEG, monotonic-время). TTL 10 минут (баг 25.12:
+# art_photo_ready ставился, но нигде не читался — инструкция уходила в чат).
+_ART_PHOTO: dict[int, tuple[bytes, float]] = {}
+
+
+def _art_photo_put(uid: int, data: bytes) -> None:
+    now = time.monotonic()
+    for k in [k for k, (_, t) in _ART_PHOTO.items() if now - t > 600]:
+        _ART_PHOTO.pop(k, None)
+    _ART_PHOTO[uid] = (data, now)
+
+
+async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
+                             photo_bytes: bytes | None = None, instr: str | None = None):
+    """Режим Фото→Арт: фото + инструкция -> трансформация (image-to-image).
+    photo_bytes/instr — если фото пришло раньше, а инструкция текстом следом."""
+    uid = message.from_user.id
+    user_row = db.ensure_user(uid)
     status: Message = await message.answer("🎨 Смотрю фото…")
     try:
-        photo_bytes = _shrink_for_vision(await _download_photo_message(message, bot))
-        instr = (message.caption or "").strip() or (message.text or "").strip()
+        if photo_bytes is None:
+            photo_bytes = _shrink_for_vision(await _download_photo_message(message, bot))
+        instr = (instr or (message.caption or "") or (message.text or "")).strip()
         if not instr:
+            _art_photo_put(uid, photo_bytes)
             await state.update_data(mode="photoedit", art_photo_ready=True)
             await status.delete()
             await message.answer("Фото получено. Напиши, что с ним сделать.")
@@ -1510,9 +1528,21 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
     tier = norm_tier(row["model"])
 
     # фото: в режиме картинок — перерисовка (бывший Фото→Арт), иначе — анализ
-    if message.photo and mode != "image":
-        await _handle_photo_analysis(message, bot)
+    if message.photo:
+        if mode == "image":
+            await _handle_photo_edit(message, bot, state)
+        else:
+            await _handle_photo_analysis(message, bot)
         return
+
+    # инструкция к фото, которое пришло БЕЗ подписи (Картинка: фото, потом текст):
+    # раньше art_photo_ready ставился, но нигде не читался — текст уходил в чат
+    if data.get("art_photo_ready") and (message.text or "").strip():
+        pend = _ART_PHOTO.pop(message.from_user.id, None)
+        if pend:
+            await _handle_photo_edit(message, bot, state, photo_bytes=pend[0],
+                                     instr=(message.text or "").strip())
+            return
 
     prompt = (message.text or "").strip()
     if not prompt:
@@ -1612,7 +1642,8 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
 @router.message(F.photo)
 async def on_photo(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
-    if data.get("mode") == "image":
+    mode = data.get("mode") or db.get_mode(message.from_user.id)
+    if mode == "image":
         # слияние Фото→Арт: в режиме Картинка фото с подписью перерисовывается
         await _handle_photo_edit(message, bot, state)
         return

@@ -387,6 +387,26 @@ def stream_preview_clean():
     assert handlers.split_llm_answer.__defaults__[0] >= 12, "длинные листки теряют хвост (max_parts<12)"
 
 
+def photo_edit_routing():
+    """Баг 25.12 (IMG_2513-кейс юзера): в режиме Картинка фото с подписью из стейта
+    Wait.prompt падало в «Пришли промпт текстом»; фото без подписи получало
+    art_photo_ready, но нигде не читалось (инструкция уходила в чат)."""
+    src = open("handlers.py", encoding="utf-8").read()
+    assert ('if message.photo:' + chr(10) + '        if mode == "image":') in src, \
+        "фото в режиме Картинка из Wait.prompt не идёт на перерисовку"
+    assert "_ART_PHOTO.pop(" in src, "инструкция к ожидающему фото не потребляется"
+    assert "_art_photo_put(uid, photo_bytes)" in src, "ожидающее фото не сохраняется"
+    assert ('mode = data.get("mode") or db.get_mode(') in src, \
+        "on_photo теряет режим после очистки стейта"
+    assert "def get_mode" in open("db.py", encoding="utf-8").read(), "db.get_mode потерян"
+    import handlers, time
+    handlers._art_photo_put(42, b"img")
+    handlers._ART_PHOTO[43] = (b"old", time.monotonic() - 700)
+    handlers._art_photo_put(44, b"new")
+    assert handlers._ART_PHOTO[42][0] == b"img" and handlers._ART_PHOTO[44][0] == b"new"
+    assert 43 not in handlers._ART_PHOTO, "TTL ожидающих фото не чистится"
+
+
 # ------------------------------------------------------------- 5. панель мини-апа
 async def _page():
     from aiohttp.test_utils import TestClient, TestServer
@@ -514,6 +534,7 @@ ALL = [
     ("эскалация: сложные → carbon (платный)", hard_tier_escalation),
     ("санитайзер: стрелки/⇌/{,}/)_2 (IMG_2505)", sanitizer_chem_arrows),
     ("стрим-превью: без ** и недописанных формул", stream_preview_clean),
+    ("картинка: фото с подписью/ожидание инструкции", photo_edit_routing),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),

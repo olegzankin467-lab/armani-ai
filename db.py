@@ -596,6 +596,14 @@ def set_mode(user_id: int, mode: str) -> None:
         conn.commit()
 
 
+def get_mode(user_id: int) -> str:
+    """Активный режим юзера: FSM-стейт очищен, а режим живёт в БД."""
+    with _lock:
+        conn = _get()
+        row = conn.execute("SELECT mode FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        return (row[0] if row and row[0] else "text")
+
+
 # ------------------------------------------------------------------ доступ
 
 def is_approved(user_id: int) -> bool:
