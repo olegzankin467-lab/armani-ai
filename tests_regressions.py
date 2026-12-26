@@ -530,6 +530,25 @@ def imagetools_up_and_routing():
     assert '"imgtool:up"' in src and "_ART_LAST" in src, "кнопки-цепочки после результата потеряны"
 
 
+def system_date_and_recency():
+    """Скрин IMG_2539: бот уверенно отрицал iOS 27.3.1 («не существует, максимум
+    iOS 18») — не знал дату и отрицал новое. Теперь: дата в промпте + правило 10."""
+    sys_txt = qwen._system("text", "")
+    assert sys_txt.startswith("Сегодня ") and " года." in sys_txt[:40], "даты в промпте нет"
+    assert "АКТУАЛЬНОСТЬ (критично)" in sys_txt, "правило 10 потеряно"
+    assert "ЗАПРЕЩЕНО писать «не существует»" in sys_txt, "запрет отрицания потерян"
+    assert "выше известного тебе — считай" in sys_txt, "правило про версию из настроек потеряно"
+    assert "iOS 18 → 26 → 27" in sys_txt, "пример нумерации потерян"
+    assert "🤖 Агента" in sys_txt, "предложение Агента потеряно"
+    assert "могло выйти ПОСЛЕ твоей тренировки" in sys_txt, "объяснение устаревания потеряно"
+    # бэкслеши легитимны только в правиле 7 (\frac/\sqrt — команды, которые модель
+    # обязана писать буквально); после правила 9 мусорных \n-литералов быть не должно
+    tail = sys_txt[sys_txt.find("не давай одну ссылку"):]
+    assert chr(92) + "n" not in tail, f"мусорные бэкслеши после правила 9: {tail[:80]!r}"
+    for mode in ("text", "code", "image", "agent"):
+        assert qwen._system(mode, "").startswith("Сегодня "), f"даты нет в режиме {mode}"
+
+
 # ------------------------------------------------------------- 5. панель мини-апа
 async def _page():
     from aiohttp.test_utils import TestClient, TestServer
@@ -663,6 +682,7 @@ ALL = [
     ("ссылки: md→<a> + правило 9 прямых ссылок", md_links_and_direct_urls),
     ("инструменты: убрать фон → прозрачный PNG", imagetools_bg),
     ("инструменты: апскейл ×2 + гейт-интенты", imagetools_up_and_routing),
+    ("систем-промпт: дата + актуальность (IMG_2539)", system_date_and_recency),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),
