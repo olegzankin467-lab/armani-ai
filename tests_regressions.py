@@ -392,8 +392,8 @@ def photo_edit_routing():
     Wait.prompt падало в «Пришли промпт текстом»; фото без подписи получало
     art_photo_ready, но нигде не читалось (инструкция уходила в чат)."""
     src = open("handlers.py", encoding="utf-8").read()
-    assert ('if message.photo:' + chr(10) + '        if mode == "image":') in src, \
-        "фото в режиме Картинка из Wait.prompt не идёт на перерисовку"
+    assert ('if message.photo:' + chr(10) + '        if await _try_photo_tool') in src, \
+        "гейт инструментов не подключён в on_prompt"
     assert "_ART_PHOTO.pop(" in src, "инструкция к ожидающему фото не потребляется"
     assert "_art_photo_put(uid, photo_bytes)" in src, "ожидающее фото не сохраняется"
     assert ('mode = data.get("mode") or db.get_mode(') in src, \
@@ -475,6 +475,59 @@ def md_links_and_direct_urls():
     assert "ПРЯМЫЕ ССЫЛКИ" in sys_txt, "правило 9 потеряно"
     assert "ozon.ru/search/?text=" in sys_txt and "wildberries.ru/search?query=" in sys_txt
     assert "НИКОГДА не выдумывай URL конкретных товаров" in sys_txt
+
+
+def imagetools_bg():
+    """Инструмент «убрать фон» (аналог AI BG Eraser, бесплатно): однотонный фон →
+    прозрачный PNG, объект не тронут; пёстрый фон → честный None."""
+    import io
+    from PIL import Image, ImageDraw
+    from imagetools import remove_bg
+
+    im = Image.new("RGB", (600, 450), (34, 177, 76))
+    d = ImageDraw.Draw(im)
+    d.ellipse((200, 120, 400, 320), fill=(230, 40, 40))
+    buf = io.BytesIO(); im.save(buf, "JPEG", quality=92)
+    out = remove_bg(buf.getvalue())
+    assert out, "remove_bg не сработал на простом фоне"
+    res = Image.open(io.BytesIO(out))
+    assert res.mode == "RGBA" and res.format == "PNG", (res.mode, res.format)
+    rgba = res.load()
+    assert rgba[3, 3][3] == 0 and rgba[596, 446][3] == 0, "углы не прозрачные"
+    assert rgba[300, 220][:3] == (230, 40, 40) and rgba[300, 220][3] == 255, "объект повреждён"
+    import random
+
+    random.seed(1)
+    noisy = Image.new("RGB", (400, 400))
+    d = ImageDraw.Draw(noisy)
+    for x in range(0, 400, 4):
+        for y in range(0, 400, 4):
+            d.rectangle([x, y, x + 3, y + 3], fill=(random.randint(0, 255),) * 3)
+    buf3 = io.BytesIO(); noisy.save(buf3, "JPEG", quality=92)
+    assert remove_bg(buf3.getvalue()) is None, "пёстрый фон должен честно отказывать"
+
+
+def imagetools_up_and_routing():
+    """Инструмент «улучшить качество» (аналог апскейлеров $69-199/год, бесплатно):
+    апскейл ×2 LANCZOS + резкость. Гейт-интенты: bg/фразы, up — вне режима image."""
+    import io
+    from PIL import Image, ImageDraw
+    from imagetools import enhance_image
+
+    im = Image.new("RGB", (320, 200), (10, 10, 30))
+    d = ImageDraw.Draw(im)
+    d.text((80, 90), "test", fill=(240, 240, 255))
+    buf = io.BytesIO(); im.save(buf, "JPEG", quality=60)
+    res = Image.open(io.BytesIO(enhance_image(buf.getvalue())))
+    assert res.size == (640, 400) and res.format == "JPEG", res.size
+    for cap in ("убери фон", "вырежи объект", "сделай фон прозрачным", "убрать фон"):
+        assert handlers._TOOL_BG_RE.search(cap), f"bg-интент не распознан: {cap}"
+    for cap in ("улучшай качество", "апскейл", "сделай четче", "увеличи разрешение"):
+        assert handlers._TOOL_UP_RE.search(cap), f"up-интент не распознан: {cap}"
+    src = open("handlers.py", encoding="utf-8").read()
+    assert "if await _try_photo_tool(message, bot, mode):" in src, "гейт не подключён в маршруты"
+    assert src.count("if await _try_photo_tool(message, bot, mode):") == 2, "гейт должен быть в on_prompt и on_photo"
+    assert '"imgtool:up"' in src and "_ART_LAST" in src, "кнопки-цепочки после результата потеряны"
 
 
 # ------------------------------------------------------------- 5. панель мини-апа
@@ -608,6 +661,8 @@ ALL = [
     ("картинка: img2img-резерв + дословный текст", img2img_fallback),
     ("картинка: итеративная правка (память контекста)", image_edit_continuity),
     ("ссылки: md→<a> + правило 9 прямых ссылок", md_links_and_direct_urls),
+    ("инструменты: убрать фон → прозрачный PNG", imagetools_bg),
+    ("инструменты: апскейл ×2 + гейт-интенты", imagetools_up_and_routing),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),

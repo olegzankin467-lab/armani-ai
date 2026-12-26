@@ -1102,6 +1102,7 @@ async def cb_mode(cb: CallbackQuery, state: FSMContext):
 # ------------------------------------------------------------- утилиты фото
 
 from providers.qwen import _shrink_for_vision  # сжатие ≤1280px JPEG: и в пуле, и до отправки
+from imagetools import remove_bg, enhance_image  # бесплатные инструменты изображений
 
 
 async def _download_photo_message(message: Message, bot: Bot) -> bytes:
@@ -1384,6 +1385,84 @@ def _art_last_put(uid: int, data: bytes) -> None:
     _ART_LAST[uid] = (data, now)
 
 
+# --- бесплатные инструменты изображений (аналог утилит «списка», урок 21) ---
+_TOOL_BG_RE = re.compile(
+    r"(убр\w*\s+(этот\s+)?фон|убер\w*\s+(этот\s+)?фон|удал\w*\s+(этот\s+)?фон|без\s+фона|выреж\w*|"
+    r"сдела\w*\s+прозрачн\w*|прозрачн\w*\s+фон|фон\s+прозрачн)", re.IGNORECASE)
+_TOOL_UP_RE = re.compile(
+    r"(улучш\w*|повыс\w*\s+качеств|апскейл|upscale|сдела\w*\s+четче|детализ|"
+    r"увелич\w*\s+(разрешен\w*|качеств\w*))", re.IGNORECASE)
+
+_TOOL_KB = InlineKeyboardMarkup(inline_keyboard=[[
+    InlineKeyboardButton(text="✨ Улучшить", callback_data="imgtool:up"),
+    InlineKeyboardButton(text="🧹 Убрать фон", callback_data="imgtool:bg"),
+]])
+
+
+async def _run_photo_tool(message: Message, uid: int, kind: str, data: bytes) -> None:
+    """Выполняет инструмент и отправляет результат (PNG-документом для альфы)."""
+    status: Message = await message.answer("🧹 Убираю фон…" if kind == "bg" else "✨ Улучшаю качество…")
+    if kind == "bg":
+        out = await asyncio.to_thread(remove_bg, data)
+        if not out:
+            await status.edit_text(
+                "🧹 Фон слишком пёстрый — вырезать без косяков не смогу.\n"
+                "Попробуй фото с однотонным фоном или пришли это же фото в режиме 🖼 Картинка."
+            )
+            return
+        await status.delete()
+        await message.answer_document(
+            BufferedInputFile(out, filename="transparent.png"),
+            caption="🧹 Фон убран — PNG с прозрачностью",
+            reply_markup=_TOOL_KB,
+        )
+    else:
+        out = await asyncio.to_thread(enhance_image, data)
+        await status.delete()
+        await message.answer_photo(
+            BufferedInputFile(out, filename="enhanced.jpg"),
+            caption="✨ Готово: апскейл ×2 + детализация",
+            reply_markup=_TOOL_KB,
+        )
+    _art_last_put(uid, out)  # результат доступен следующему инструменту/правке
+
+
+async def _try_photo_tool(message: Message, bot: Bot, mode: str) -> bool:
+    """Фото с подписью-командой инструмента? («убери фон», «улучши качество»).
+    True = обработано. В режиме 🖼 Картинка «улучш…» не перехватываем — там
+    полноценная AI-перерисовка; «убери фон» работает всегда."""
+    cap = (message.caption or "").strip()
+    if not (message.photo and cap):
+        return False
+    is_bg = bool(_TOOL_BG_RE.search(cap))
+    is_up = bool(_TOOL_UP_RE.search(cap)) and mode != "image"
+    if not (is_bg or is_up):
+        return False
+    uid = message.from_user.id
+    raw = _shrink_for_vision(await _download_photo_message(message, bot))
+    await _run_photo_tool(message, uid, "bg" if is_bg else "up", raw)
+    return True
+
+
+@router.callback_query(F.data.in_({"imgtool:bg", "imgtool:up"}))
+async def cb_imgtool(cb: CallbackQuery, state: FSMContext):
+    kind = cb.data.split(":", 1)[1]
+    uid = cb.from_user.id
+    src = _ART_LAST.get(uid)
+    if not src:
+        await cb.answer("Фото не найдено — пришли его заново (или прошло >30 мин)", show_alert=True)
+        return
+    await cb.answer()
+    await state.set_state(Wait.prompt)
+    await state.update_data(mode="text")
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)  # кнопка одноразовая
+    except TelegramBadRequest:
+        pass
+    msg = cb.message.model_copy(update={"from_user": cb.from_user, "photo": None, "caption": None, "text": None, "voice": None, "audio": None})
+    await _run_photo_tool(msg, uid, kind, src[0])
+
+
 async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
                              photo_bytes: bytes | None = None, instr: str | None = None):
     """Режим Фото→Арт: фото + инструкция -> трансформация (image-to-image).
@@ -1564,8 +1643,10 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
     row = db.ensure_user(message.from_user.id)
     tier = norm_tier(row["model"])
 
-    # фото: в режиме картинок — перерисовка (бывший Фото→Арт), иначе — анализ
+    # фото: инструменты («убери фон»/«улучши») раньше всего, затем перерисовка/анализ
     if message.photo:
+        if await _try_photo_tool(message, bot, mode):
+            return
         if mode == "image":
             await _handle_photo_edit(message, bot, state)
         else:
@@ -1687,6 +1768,8 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
 async def on_photo(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     mode = data.get("mode") or db.get_mode(message.from_user.id)
+    if await _try_photo_tool(message, bot, mode):
+        return
     if mode == "image":
         # слияние Фото→Арт: в режиме Картинка фото с подписью перерисовывается
         await _handle_photo_edit(message, bot, state)
