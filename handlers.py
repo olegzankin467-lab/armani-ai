@@ -342,6 +342,14 @@ def _md_to_html(plain: str) -> str:
     s = MD_HEAD.sub(_stash("b"), s)
     s = MD_BOLD.sub(_stash("b"), s)
     s = MD_ITAL.sub(_stash("i"), s)
+
+    def _link(m):  # [метка](URL) → кликабельная ссылка Telegram (баг 25.12:
+        # «[Znamenyashchik](https://…») утекал сырым markdown)
+        label, url = m.group(1).strip(), m.group(2).strip()
+        tokens.append('<a href="' + html.escape(url, quote=True) + '">' + html.escape(label) + "</a>")
+        return f"\x01{len(tokens) - 1}\x01"
+
+    s = re.sub(r"\[([^\]\n]{1,80})\]\((https?://[^)\s]{1,300})\)", _link, s)
     s = html.escape(s)
     s = re.sub(r"\x01(\d+)\x01", lambda m: tokens[int(m.group(1))], s)
     return re.sub(r"\x03(\d+)\x03", lambda m: frac_tokens[int(m.group(1))], s)

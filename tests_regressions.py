@@ -462,6 +462,21 @@ def image_edit_continuity():
     assert handlers._ART_LAST[11][0] == b"res3", "итерации не обновляют контекст"
 
 
+def md_links_and_direct_urls():
+    """Скрин IMG_2534: [метка](URL) утекала сырым markdown в чат; ссылка была
+    одна с латинской абракадаброй в метке. Правило 9: прямая ссылка на каждую
+    позицию, только детерминированные поисковые схемы."""
+    out = handlers._md_to_html("[Латунный замок](https://www.ozon.ru/search/?text=замок%20врезной)")
+    assert ('<a href="https://www.ozon.ru/search/?text=замок%20врезной">Латунный замок</a>') in out, out
+    assert "](" not in out, "markdown-ссылка утекла сырым текстом"
+    out2 = handlers._md_to_html("[А](https://a.ru/x?y=1&z=2)")
+    assert "&amp;z=2" in out2 and out2.count("<a href=") == 1, "URL не экранирован/не сконвертирован"
+    sys_txt = qwen._system("text", "")
+    assert "ПРЯМЫЕ ССЫЛКИ" in sys_txt, "правило 9 потеряно"
+    assert "ozon.ru/search/?text=" in sys_txt and "wildberries.ru/search?query=" in sys_txt
+    assert "НИКОГДА не выдумывай URL конкретных товаров" in sys_txt
+
+
 # ------------------------------------------------------------- 5. панель мини-апа
 async def _page():
     from aiohttp.test_utils import TestClient, TestServer
@@ -592,6 +607,7 @@ ALL = [
     ("картинка: фото с подписью/ожидание инструкции", photo_edit_routing),
     ("картинка: img2img-резерв + дословный текст", img2img_fallback),
     ("картинка: итеративная правка (память контекста)", image_edit_continuity),
+    ("ссылки: md→<a> + правило 9 прямых ссылок", md_links_and_direct_urls),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),
