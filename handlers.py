@@ -551,6 +551,7 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject)
 async def cmd_new(message: Message, state: FSMContext):
     cid = db.create_chat(message.from_user.id)
     chat = db.get_chat(cid)
+    _ART_LAST.pop(message.from_user.id, None)
     db.set_mode(message.from_user.id, "text")
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
@@ -829,6 +830,7 @@ async def cb_follow_stay(cb: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "follow:new")
 async def cb_follow_new(cb: CallbackQuery, state: FSMContext):
     cid = db.create_chat(cb.from_user.id)
+    _ART_LAST.pop(cb.from_user.id, None)
     db.set_mode(cb.from_user.id, "text")
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
@@ -923,6 +925,7 @@ async def cb_chatnew(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     cid = db.create_chat(cb.from_user.id)
     chat = db.get_chat(cid)
+    _ART_LAST.pop(cb.from_user.id, None)
     db.set_mode(cb.from_user.id, "text")
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
@@ -1076,6 +1079,8 @@ async def cb_mode(cb: CallbackQuery, state: FSMContext):
     if mode not in MODE_INFO:
         await cb.answer("Неизвестный режим", show_alert=True)
         return
+    if mode != "image":
+        _ART_LAST.pop(cb.from_user.id, None)  # смена режима = контекст правки закрыт
     await state.set_state(Wait.prompt)
     await state.update_data(mode=mode)
     db.set_mode(cb.from_user.id, mode)
@@ -1359,6 +1364,18 @@ def _art_photo_put(uid: int, data: bytes) -> None:
     _ART_PHOTO[uid] = (data, now)
 
 
+# Последний результат перерисовки («Картинка» помнит контекст, одобрено юзером):
+# следующая текстовая инструкция («И фотореализма добавь») продолжает правку.
+_ART_LAST: dict[int, tuple[bytes, float]] = {}
+
+
+def _art_last_put(uid: int, data: bytes) -> None:
+    now = time.monotonic()
+    for k in [k for k, (_, t) in _ART_LAST.items() if now - t > 1800]:
+        _ART_LAST.pop(k, None)
+    _ART_LAST[uid] = (data, now)
+
+
 async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
                              photo_bytes: bytes | None = None, instr: str | None = None):
     """Режим Фото→Арт: фото + инструкция -> трансформация (image-to-image).
@@ -1399,7 +1416,11 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
             label="🎨 Рисую",
         )
         await _send_picture(message, status, img_bytes, model, instr)
-        await state.clear()
+        _art_last_put(uid, img_bytes)  # следующая инструкция продолжает эту правку
+        # остаёмся в режиме Картинка (раньше state.clear() выкидывал юзера из потока:
+        # «И фотореализма добавь» уходило в текстовый чат — скрин IMG_2531)
+        await state.set_state(Wait.prompt)
+        await state.update_data(mode="image")
     except ProviderError as e:
         logging.warning("Каскад картинок исчерпан: %s", e)
         await status.edit_text(
@@ -1604,6 +1625,13 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
             return
 
         if mode == "image":
+            # «Картинка» помнит контекст: есть последняя правка → текст продолжает её
+            # («И фотореализма добавь» — новая итерация поверх результата, скрин IMG_2531)
+            last = _ART_LAST.get(message.from_user.id)
+            if last and time.monotonic() - last[1] <= 1800:
+                await _handle_photo_edit(message, bot, state,
+                                         photo_bytes=last[0], instr=prompt)
+                return
             history = db.get_history(message.from_user.id)
             ref = None
             if _SELF_REF_RE.search(prompt):

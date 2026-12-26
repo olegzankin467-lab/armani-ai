@@ -440,6 +440,28 @@ def img2img_fallback():
     assert "image=" not in url2, "t2i-путь получил лишний параметр image"
 
 
+def image_edit_continuity():
+    """Скрин IMG_2531: после успешной перерисовки state.clear() выкидывал юзера
+    из режима Картинка — «И фотореализма добавь» уходило в текстовый чат и
+    получало «выбери режим Картинка». Теперь правка итеративна (помнит контекст)."""
+    src = open("handlers.py", encoding="utf-8").read()
+    assert "_art_last_put(uid, img_bytes)" in src, "результат правки не запоминается"
+    assert "await state.set_state(Wait.prompt)" in src and "_ART_LAST" in src, \
+        "после правки юзер должен оставаться в режиме Картинка"
+    assert "_ART_LAST.get(message.from_user.id)" in src, \
+        "текст в режиме Картинка не продолжает последнюю правку"
+    assert src.count("_ART_LAST.pop(") >= 5, \
+        "контекст правки не чистится при смене режима/новом чате"
+    import handlers, time
+    handlers._ART_LAST[10] = (b"old", time.monotonic() - 1900)
+    handlers._art_last_put(11, b"res1")
+    handlers._art_last_put(12, b"res2")
+    assert 10 not in handlers._ART_LAST, "TTL последней правки не чистится"
+    assert handlers._ART_LAST[11][0] == b"res1" and handlers._ART_LAST[12][0] == b"res2"
+    handlers._art_last_put(11, b"res3")  # итерация перезаписывает результат
+    assert handlers._ART_LAST[11][0] == b"res3", "итерации не обновляют контекст"
+
+
 # ------------------------------------------------------------- 5. панель мини-апа
 async def _page():
     from aiohttp.test_utils import TestClient, TestServer
@@ -569,6 +591,7 @@ ALL = [
     ("стрим-превью: без ** и недописанных формул", stream_preview_clean),
     ("картинка: фото с подписью/ожидание инструкции", photo_edit_routing),
     ("картинка: img2img-резерв + дословный текст", img2img_fallback),
+    ("картинка: итеративная правка (память контекста)", image_edit_continuity),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),
