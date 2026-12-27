@@ -123,14 +123,15 @@ def search_intent():
 
 # ------------------------------------------------------------- 4. vision не висит
 def pool_full_cascade():
+    """Финальное решение юзера 27.12: neon/carbon — ТОЛЬКО платные qwen (каскадов
+    на бесплатных нет), flash — только gemini. Суперседес решение 24.12."""
     n = [(r[3], r[2]) for r in qwen.provider_chain("neon")]
-    assert n == [("groq", "qwen/qwen3.8-27b"), ("gemini", "gemini-flash-latest"),
-                 ("cheapdev", "qwen3.8-max")], f"neon: каскад изменён: {n}"
+    assert n == [("cheapdev", "qwen3.8-flash")], f"neon: ожидалась платная qwen3.8-flash: {n}"
     c = [(r[3], r[2]) for r in qwen.provider_chain("carbon")]
-    assert c == [("cheapdev", "qwen4-max"), ("groq", "openai/gpt-oss-120b"),
-                 ("gemini", "gemini-pro-latest")], f"carbon: каскад изменён: {c}"
-    f = [r[2] for r in qwen.provider_chain("flash")]
-    assert f[0] == "gemini-flash-lite-latest", "flash: gemini должен быть первым"
+    assert c == [("cheapdev", "qwen3.8-max"), ("cheapdev", "qwen4-max")], \
+        f"carbon: ожидался каскад двух платных qwen: {c}"
+    f = [(r[3], r[2]) for r in qwen.provider_chain("flash")]
+    assert f == [("gemini", "gemini-flash-lite-latest")], f"flash: только gemini: {f}"
 
 
 def chat_empty_answer_failover():
@@ -140,22 +141,20 @@ def chat_empty_answer_failover():
 
     async def fake_post(base, key, payload, timeout=240, retries=1):
         calls.append(payload["model"])
-        if payload["model"] == "qwen/qwen3.8-27b":
-            return {"choices": [{"message": {"content": ""}}]}
-        if payload["model"] == "gemini-flash-latest":
-            return {"choices": []}
-        return {"choices": [{"message": {"content": "окей от третьей"}}]}
+        if len(calls) == 1:
+            return {"choices": [{"message": {"content": ""}}]}  # первый qwen3.8-max пуст
+        return {"choices": [{"message": {"content": "окей от второго"}}]}
 
     qwen._post_chat = fake_post
     qwen._PROV_COOLDOWN.clear()
     try:
-        out = asyncio.run(qwen.chat("тест", tier="neon"))
+        out = asyncio.run(qwen.chat("тест", tier="carbon"))
     finally:
         qwen._post_chat = orig
         qwen._PROV_COOLDOWN.clear()
-    assert out == "окей от третьей", f"фейовер на пустом ответе сломан: {out!r}"
-    assert calls == ["qwen/qwen3.8-27b", "gemini-flash-latest", "qwen3.8-max"], calls
-    assert qwen._PROV_COOLDOWN.get("groq", 0) == 0, "пустой ответ не должен вешать кулдаун"
+    assert out == "окей от второго", f"фейовер на пустом ответе сломан: {out!r}"
+    assert calls == ["qwen3.8-max", "qwen4-max"], calls
+    assert qwen._PROV_COOLDOWN.get("cheapdev", 0) == 0, "пустой ответ не должен вешать кулдаун"
 
 
 def vision_blind_failover():
@@ -257,8 +256,6 @@ def chat_stream_cascade():
     orig = qwen._post_chat_stream
 
     async def fake_stream(base, key, payload, timeout=240):
-        if payload["model"] == "qwen/qwen3.8-27b":
-            raise qwen.ProviderError("HTTP 429: квота")
         for w in ("Привет", ", мир"):
             yield w
 

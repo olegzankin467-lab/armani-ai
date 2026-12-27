@@ -29,33 +29,35 @@ TIERS: dict = {
     "flash": {
         "label": "Flash",
         "emoji": "⚡",
-        "desc": "быстрый и экономный — для повседневных вопросов",
+        "desc": "быстрый — для повседневных вопросов",
         "mult": "×1",
         "qwen": "qwen3.8-flash",
         "gemini": "gemini-flash-lite-latest",
         "groq": "qwen/qwen3.8-27b",
+        # решение 27.12: только Gemini (без бесплатных резервов)
+        "pool": ["gemini"],
     },
     "neon": {
         "label": "Neon",
         "emoji": "🌟",
         "desc": "умнее и креативнее — для сложных задач",
         "mult": "×2",
-        "qwen": "qwen3.8-max",
+        # решение 27.12: сразу ПЛАТНАЯ qwen3.8-flash, без каскада на бесплатных
+        "qwen": "qwen3.8-flash",
         "gemini": "gemini-flash-latest",
         "groq": "qwen/qwen3.8-27b",
-        # непрерывный каскад: qwen → gemini → qwen-max (пустой/ошибочный ответ → следующий)
-        "pool": ["groq", "gemini", "cheapdev"],
+        "pool": ["cheapdev"],
     },
     "carbon": {
         "label": "Carbon",
         "emoji": "💠",
         "desc": "максимальное качество и глубокие рассуждения",
         "mult": "×9",
-        "qwen": "qwen4-max",
+        # решение 27.12: каскад из двух ПЛАТНЫХ qwen (3.8-max → 4-max)
+        "qwen": "qwen3.8-max",
         "gemini": "gemini-pro-latest",
         "groq": "openai/gpt-oss-120b",
-        # непрерывный каскад: qwen4-max → gpt-oss-120b → gemini-pro
-        "pool": ["cheapdev", "groq", "gemini"],
+        "pool": ["cheapdev@qwen3.8-max", "cheapdev@qwen4-max"],
     },
 }
 DEFAULT_TIER: str = "flash"

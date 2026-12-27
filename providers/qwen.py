@@ -272,9 +272,16 @@ def provider_chain(tier: str) -> list[tuple[str, str, str, str]]:
         builtin["groq"] = (config.GROQ_BASE, config.GROQ_API_KEY, t["groq"])
     if config.TEXT_READY:
         builtin["cheapdev"] = (config.TEXT_API_BASE, effective_text_key(), t["qwen"])
-    for lbl in t.get("pool") or ("gemini", "groq", "cheapdev"):
-        if lbl in builtin and lbl not in seen:
-            out.append(builtin[lbl] + (lbl,))
+    for raw in t.get("pool") or ("gemini", "groq", "cheapdev"):
+        lbl, override = raw, None
+        if "@" in raw:  # «cheapdev@qwen4-max»: та же платформа, другая модель
+            lbl, override = raw.split("@", 1)
+        if lbl in builtin and raw not in seen:
+            entry = builtin[lbl]
+            if override:
+                entry = (entry[0], entry[1], override)
+            out.append(entry + (lbl,))
+            seen.add(raw)
     return out
 
 
@@ -309,23 +316,21 @@ def pool_status() -> str:
     now = time.monotonic()
     extras = _db_extra_providers()
     lines = ["🔗 <b>Пул нейросетей</b> (автопереключение при сбоях)\n"]
-    order = ([p["label"] for p in extras]
-             + (["gemini"] if config.GEMINI_READY else [])
-             + (["groq"] if config.GROQ_READY else [])
-             + (["cheapdev"] if config.TEXT_READY else []))
+    extra_map = {p["label"]: p for p in extras}
     for tier_id, t in config.TIERS.items():
         rows = []
-        for lbl in order:
+        for raw in t.get("pool") or ():
+            lbl = raw.split("@", 1)[0]
             cd = _PROV_COOLDOWN.get(lbl, 0)
             mark = "⏳" if cd > now else "✓"
-            if lbl == "gemini":
-                model = t["gemini"]
-            elif lbl == "groq":
-                model = t["groq"]
-            elif lbl == "cheapdev":
-                model = t["qwen"]
+            if lbl in extra_map:
+                model = (extra_map[lbl].get("models") or {}).get(tier_id) or "—"
+            elif "@" in raw:
+                model = raw.split("@", 1)[1]
+            elif lbl in t:
+                model = t[lbl]
             else:
-                model = (next(p for p in extras if p["label"] == lbl)["models"] or {}).get(tier_id) or "—"
+                model = "—"
             rows.append(f"  {mark} {_html.escape(lbl)} · <code>{_html.escape(str(model))}</code>")
         lines.append(f"\n<b>{t['emoji']} {t['label']}</b> ({t['mult']}):\n" + "\n".join(rows))
     lines.append("\nПриоритет: сверху вниз → при сбое запрос уходит ниже автоматически.")
