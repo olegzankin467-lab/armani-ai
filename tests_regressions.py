@@ -610,6 +610,37 @@ def transform_prompt_multi():
 
 
 
+def new_clears_pending_and_question_guard():
+    """Скрин 27.12: /new + Текст, а бот съел вопрос «…стоит качать не айос 26 а айос 27»
+    как инструкцию правки ОЖИДАЮЩЕГО фото (art_photo_ready пережил /new) и нарисовал
+    FLUX-картинку. Фиксы: /new×3 и cb_mode чистят _ART_PHOTO/флаг; вопрос («?» без
+    глагола правки) не потребляет ожидающее фото; вопрос в режиме Картинки → текст."""
+    src = open("handlers.py", encoding="utf-8").read()
+    seg = src[src.find("async def cmd_new"): src.find("async def cmd_new") + 700]
+    assert "await state.clear()" in seg and "_ART_PHOTO.pop" in seg, "/new не чистит ожидающее фото"
+    seg2 = src[src.find("async def cb_follow_new"): src.find("async def cb_follow_new") + 700]
+    assert "await state.clear()" in seg2 and "_ART_PHOTO.pop" in seg2, "follow:new не чистит"
+    seg3 = src[src.find("async def cb_chatnew"): src.find("async def cb_chatnew") + 700]
+    assert "_ART_PHOTO.pop" in seg3, "chats new не чистит"
+    seg4 = src[src.find("async def cb_mode("): src.find("async def cb_mode(") + 800]
+    assert "_ART_PHOTO.pop" in seg4 and "art_photo_ready=None" in seg4, "cb_mode не чистит"
+    assert "_EDIT_CMD_RE" in src and "_is_q" in src, "гард вопроса в ожидающем фото потерян"
+    assert "вопрос в режиме Картинки" in src, "гард вопроса в режиме Картинки потерян"
+
+    import handlers
+    assert handlers._EDIT_CMD_RE.search("вставь 1 фото в шаблон")
+    assert handlers._EDIT_CMD_RE.search("сделай сочнее и интереснее")
+    assert not handlers._EDIT_CMD_RE.search("а вообще на айфон 14 про мне стоит качать не айос 26 а айос 27")
+    # версии ОС и «стоит ли обновляться» → платная мощная цепочка (скрин 2: flash отрицал iOS 27)
+    assert handlers._escalate_tier("а вообще на айфон 14 про мне стоит качать не айос 26 а айос 27", "flash") == "carbon"
+    assert handlers._escalate_tier("стоит ли обновляться до iOS 27?", "flash") == "carbon"
+    assert handlers._escalate_tier("какая последняя версия андроид", "flash") == "carbon"
+    assert handlers._escalate_tier("привет, как дела?", "flash") == "flash", "болтовня не должна дорожать"
+    # правило 10 усилено
+    sys_txt = qwen._system("text", "")
+    assert "максимальную поддерживаемую версию" in sys_txt, "запрет списков совместимости потерян"
+
+
 # ------------------------------------------------------------- 5. панель мини-апа
 async def _page():
     from aiohttp.test_utils import TestClient, TestServer
@@ -746,6 +777,7 @@ ALL = [
     ("альбом: буфер + композиция + выбор фото", album_multi_photo),
     ("режиссёр: мультифото-инструкция", transform_prompt_multi),
     ("систем-промпт: дата + актуальность (IMG_2539)", system_date_and_recency),
+    ("/new чистит фото-контекст + гард вопросов + эскалация ОС", new_clears_pending_and_question_guard),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),

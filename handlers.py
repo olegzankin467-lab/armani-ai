@@ -560,7 +560,10 @@ async def cmd_new(message: Message, state: FSMContext):
     cid = db.create_chat(message.from_user.id)
     chat = db.get_chat(cid)
     _ART_LAST.pop(message.from_user.id, None)
+    _ART_PHOTO.pop(message.from_user.id, None)  # /new = новый лист: ожидающее фото умирает (баг 27.12:
+    # без очистки /new+Текст съедал вопрос как инструкцию правки старого фото)
     db.set_mode(message.from_user.id, "text")
+    await state.clear()
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
     await message.answer(
@@ -839,7 +842,9 @@ async def cb_follow_stay(cb: CallbackQuery, state: FSMContext):
 async def cb_follow_new(cb: CallbackQuery, state: FSMContext):
     cid = db.create_chat(cb.from_user.id)
     _ART_LAST.pop(cb.from_user.id, None)
+    _ART_PHOTO.pop(cb.from_user.id, None)
     db.set_mode(cb.from_user.id, "text")
+    await state.clear()
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
     await cb.answer("Новый чат создан")
@@ -934,6 +939,7 @@ async def cb_chatnew(cb: CallbackQuery, state: FSMContext):
     cid = db.create_chat(cb.from_user.id)
     chat = db.get_chat(cid)
     _ART_LAST.pop(cb.from_user.id, None)
+    _ART_PHOTO.pop(cb.from_user.id, None)
     db.set_mode(cb.from_user.id, "text")
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
@@ -1089,6 +1095,8 @@ async def cb_mode(cb: CallbackQuery, state: FSMContext):
         return
     if mode != "image":
         _ART_LAST.pop(cb.from_user.id, None)  # смена режима = контекст правки закрыт
+        _ART_PHOTO.pop(cb.from_user.id, None)
+        await state.update_data(art_photo_ready=None)
     await state.set_state(Wait.prompt)
     await state.update_data(mode=mode)
     db.set_mode(cb.from_user.id, mode)
@@ -1189,7 +1197,11 @@ _HARD_TASK_RE = re.compile(
     r"(реши|задач|уравнени|вычисли|докажи|проанализ|эссе|сочинени|курсов|диплом|реферат"
     r"|презентац|алгоритм|програ|отлад|регулярн|диаграмм|моделирован)"
     r"|(напиши\w*\s+(код|программ|скрипт|бот|функци|парсер|запрос|компонент|сайт|тест|стих|песн))"
-    r"|(\b(python|javascript|typescript|sql|html|css|react|docker|regex)\b)",
+    r"|(\b(python|javascript|typescript|sql|html|css|react|docker|regex)\b)"
+    r"|((?:ios|айос|андроид|android|windows|виндовс|macos|макос|ipados|watchos|harmonyos)"
+    r"[^.\n]{0,40}?\d)"
+    r"|((?:последняя|актуальная|новая|свежая)\s+верси|стоит\s+ли\s+(?:кач|обнов|став|перех)"
+    r"|обнови\w*\s+(?:до|на))",
     re.IGNORECASE,
 )
 
@@ -1393,6 +1405,11 @@ _TOOL_BG_RE = re.compile(
 _TOOL_UP_RE = re.compile(
     r"(улучш\w*|повыс\w*\s+качеств|апскейл|upscale|сдела\w*\s+четче|детализ|"
     r"увелич\w*\s+(разрешен\w*|качеств\w*))", re.IGNORECASE)
+
+# Глаголы правки фото: ими отличаем инструкцию «вставь 1 фото…» от вопроса
+_EDIT_CMD_RE = re.compile(
+    r"(встав|замени|перерис|перенес|поменя|исправ|убери|убрал|удал|добав|налож|"
+    r"улучш|сдела|отредактир|обои|сочнее|четче|ярче)", re.IGNORECASE)
 
 _TOOL_KB = InlineKeyboardMarkup(inline_keyboard=[[
     InlineKeyboardButton(text="✨ Улучшить", callback_data="imgtool:up"),
@@ -1728,12 +1745,17 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
         return
 
     # инструкция к фото, которое пришло БЕЗ подписи (Картинка: фото, потом текст):
-    # раньше art_photo_ready ставился, но нигде не читался — текст уходил в чат
-    if data.get("art_photo_ready") and (message.text or "").strip():
-        pend = _ART_PHOTO.pop(message.from_user.id, None)
+    # раньше art_photo_ready ставился, но нигде не читался — текст уходил в чат.
+    # ГАРД 27.12: вопрос (есть «?», нет глагола правки) — НЕ инструкция: отвечаем
+    # текстом, ожидающее фото остаётся ждать настоящую правку
+    _txt = (message.text or "").strip()
+    if data.get("art_photo_ready") and _txt:
+        _is_q = ("?" in _txt and not _EDIT_CMD_RE.search(_txt)
+                 and not _IMAGE_INTENT_RE.search(_txt))
+        pend = None if _is_q else _ART_PHOTO.pop(message.from_user.id, None)
         if pend:
             await _handle_photo_edit(message, bot, state, photos=pend[0],
-                                     instr=(message.text or "").strip())
+                                     instr=_txt)
             return
 
     prompt = (message.text or "").strip()
@@ -1788,6 +1810,12 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
             return
 
         if mode == "image":
+            # ГАРД 27.12: вопрос в режиме Картинки — отвечаем как Текст (не рисуем,
+            # не правим): «а сколько стоит айфон 15?» не должен становиться картинкой
+            if ("?" in prompt and not _EDIT_CMD_RE.search(prompt)
+                    and not _IMAGE_INTENT_RE.search(prompt)):
+                await _run_text_task(message, status, prompt, "text", row["memory"], tier, "⏳ Думаю")
+                return
             # «Картинка» помнит контекст: есть последняя правка → текст продолжает её
             # («И фотореализма добавь» — новая итерация поверх результата, скрин IMG_2531)
             last = _ART_LAST.get(message.from_user.id)
