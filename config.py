@@ -42,6 +42,8 @@ TIERS: dict = {
         "emoji": "🌟",
         "desc": "умнее и креативнее — для сложных задач",
         "mult": "×2",
+        # В пользовательском выборе моделей коэффициент не показываем.
+        "menu_mult": "",
         # решение 27.12: сразу ПЛАТНАЯ qwen3.8-flash, без каскада на бесплатных
         "qwen": "qwen3.8-flash",
         "gemini": "gemini-flash-latest",
@@ -50,9 +52,11 @@ TIERS: dict = {
     },
     "carbon": {
         "label": "Carbon",
-        "emoji": "💠",
+        "emoji": "🔒",
         "desc": "максимальное качество и глубокие рассуждения",
         "mult": "×9",
+        # Пароль запрашивается при выборе Carbon; коэффициент в меню не показываем.
+        "menu_mult": "",
         # решение 27.12: каскад из двух ПЛАТНЫХ qwen (3.8-max → 4-max)
         "qwen": "qwen3.8-max",
         "gemini": "gemini-pro-latest",
@@ -76,6 +80,10 @@ ACCESS_MODE: str = os.getenv("ACCESS_MODE", "private").strip().lower()
 INVITE_CODE: str = os.getenv("INVITE_CODE", "").strip()
 # Тихий режим: чужие не получают НИКАКОГО ответа (бот для них выглядит мёртвым)
 ACCESS_SILENT: bool = os.getenv("ACCESS_SILENT", "true").strip().lower() in ("1", "true", "yes")
+
+# --- Доступ к Carbon ---
+# Задаётся в Railway как CARBON_PASSWORD. Пустое значение = Carbon закрыт.
+CARBON_PASSWORD: str = os.getenv("CARBON_PASSWORD", "").strip()
 
 # --- Админы ---
 ADMIN_IDS: set[int] = {

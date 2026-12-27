@@ -134,6 +134,92 @@ def pool_full_cascade():
     assert f == [("gemini", "gemini-flash-lite-latest")], f"flash: только gemini: {f}"
 
 
+def model_menu_labels_and_shape():
+    kb = handlers.models_keyboard("flash")
+    labels = [
+        button.text.removeprefix("✓ ")
+        for row in kb.inline_keyboard for button in row
+    ]
+    assert "Flash ⚡ — ×1" in labels, labels
+    assert "Neon 🌟" in labels, labels
+    assert "Carbon 🔒" in labels, labels
+    assert not any("×2" in label or "×9" in label for label in labels), labels
+    menu = handlers.main_menu()
+    assert all(len(row) == 1 for row in menu.inline_keyboard), "кнопки снова стали узкими/квадратными"
+    assert any(button.text == "🎨 Картинка" for row in menu.inline_keyboard for button in row)
+
+
+def carbon_password_flow():
+    """Carbon не меняется без правильного пароля; правильный код открывает только его."""
+    from types import SimpleNamespace
+
+    old_password = handlers.config.CARBON_PASSWORD
+    old_set_model = handlers.db.set_model
+    handlers.config.CARBON_PASSWORD = "test-password"
+    calls = []
+    handlers.db.set_model = lambda uid, tier: calls.append((uid, tier))
+
+    class FakeState:
+        def __init__(self):
+            self.current = None
+
+        async def clear(self):
+            self.current = None
+
+        async def set_state(self, value):
+            self.current = value
+
+    class FakeMessage:
+        def __init__(self, text=""):
+            self.text = text
+            self.from_user = SimpleNamespace(id=UID)
+            self.answers = []
+            self.edits = []
+            self.deleted = False
+
+        async def edit_text(self, text, reply_markup=None):
+            self.edits.append((text, reply_markup))
+
+        async def answer(self, text, reply_markup=None):
+            self.answers.append((text, reply_markup))
+            return self
+
+        async def delete(self):
+            self.deleted = True
+
+    class FakeCallback:
+        def __init__(self):
+            self.data = "setmodel:carbon"
+            self.from_user = SimpleNamespace(id=UID)
+            self.message = FakeMessage()
+            self.answers = []
+
+        async def answer(self, text=None, show_alert=False):
+            self.answers.append((text, show_alert))
+
+    async def scenario():
+        state = FakeState()
+        callback = FakeCallback()
+        await handlers.cb_setmodel(callback, state)
+        assert state.current == handlers.CarbonPassword.code, "Carbon не запросил пароль"
+        wrong = FakeMessage("wrong")
+        await handlers.on_carbon_password(wrong, state)
+        assert not calls, "неверный пароль изменил модель"
+        assert state.current == handlers.CarbonPassword.code, "после ошибки ввод не сохранился"
+        right = FakeMessage("test-password")
+        await handlers.on_carbon_password(right, state)
+        assert calls == [(UID, "carbon")], calls
+        assert state.current is None, "после успеха FSM не очищен"
+        assert right.deleted, "сообщение с паролем не удалено там, где Telegram это разрешил"
+        assert "test-password" not in right.answers[-1][0], "пароль попал в ответ бота"
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        handlers.config.CARBON_PASSWORD = old_password
+        handlers.db.set_model = old_set_model
+
+
 def chat_empty_answer_failover():
     """ГЛАВНЫЙ урок 24.12: пустой ответ = провал → каскад идёт дальше (без 90с-кулдауна)."""
     orig = qwen._post_chat
@@ -751,6 +837,8 @@ ALL = [
     ("промпт: правило 8 честное, без «переключился»", prompt_rule8_honest),
     ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
     ("пул: полные каскады neon/carbon/flash", pool_full_cascade),
+    ("меню: Flash/Neon/Carbon + широкие кнопки", model_menu_labels_and_shape),
+    ("Carbon: пароль + неверный/верный код", carbon_password_flow),
     ("пустой ответ модели → фейовер без кулдауна", chat_empty_answer_failover),
     ("интент поиска («посмотри на вб»)", search_intent),
     ("vision: делёж таймаута + 2 прохода + MIME", vision_limits),

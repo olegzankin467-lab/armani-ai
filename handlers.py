@@ -11,6 +11,7 @@ import logging
 log = logging.getLogger("armani")
 import html
 import re
+import secrets
 import time
 
 import httpx
@@ -81,6 +82,10 @@ class ServiceFile(StatesGroup):
 
 class ServiceFolder(StatesGroup):
     input = State()
+
+
+class CarbonPassword(StatesGroup):
+    code = State()
 
 
 def _is_admin(user_id: int) -> bool:
@@ -161,46 +166,49 @@ def return_kb() -> InlineKeyboardMarkup:
 
 
 def main_menu() -> InlineKeyboardMarkup:
-    """Главное меню в витринном стиле: 2 колонки, эмодзи-иконки."""
+    """Главное меню: широкие стандартные кнопки Telegram, без декоративных перегрузок."""
+    history_button = (
+        InlineKeyboardButton(
+            text="🗂 История",
+            web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp"),
+        )
+        if config.WEBAPP_READY and config.PUBLIC_URL
+        else InlineKeyboardButton(text="🗂 История", callback_data="history")
+    )
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(text="📝 Текст", callback_data="mode:text"),
-                InlineKeyboardButton(text="💻 Код", callback_data="mode:code"),
-            ],
-            [
-                InlineKeyboardButton(text="🖼 Картинка", callback_data="mode:image"),
-                InlineKeyboardButton(text="🤖 Агент", callback_data="mode:agent"),
-            ],
-            [
-                InlineKeyboardButton(text="⚡ Модель", callback_data="models"),
-                InlineKeyboardButton(
-                    text="📜 История",
-                    web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp"),
-                ) if config.WEBAPP_READY and config.PUBLIC_URL else InlineKeyboardButton(text="📜 История", callback_data="history"),
-            ],
-            [
-                InlineKeyboardButton(text="🧠 Память", callback_data="meminfo"),
-                InlineKeyboardButton(text="📁 Файлы", callback_data="filesui"),
-            ],
-            [
-                InlineKeyboardButton(text="🔗 Сервисы", callback_data="svcopen"),
-            ],
+            [InlineKeyboardButton(text="💬 Текст", callback_data="mode:text")],
+            [InlineKeyboardButton(text="💻 Код", callback_data="mode:code")],
+            [InlineKeyboardButton(text="🎨 Картинка", callback_data="mode:image")],
+            [InlineKeyboardButton(text="🤖 Агент", callback_data="mode:agent")],
+            [InlineKeyboardButton(text="⚙️ Модель", callback_data="models")],
+            [history_button],
+            [InlineKeyboardButton(text="🧠 Память", callback_data="meminfo")],
+            [InlineKeyboardButton(text="📁 Файлы", callback_data="filesui")],
+            [InlineKeyboardButton(text="🔗 Сервисы", callback_data="svcopen")],
         ]
     )
 
 
+def _tier_menu_parts(tier: str) -> tuple[dict, str, str]:
+    """Надписи только для пользовательского меню; административные коэффициенты остаются в TIERS."""
+    t = config.TIERS[tier]
+    return t, t["emoji"], t.get("menu_mult", t["mult"])
+
+
 def models_keyboard(current: str) -> InlineKeyboardMarkup:
     rows = []
-    for key, t in config.TIERS.items():
+    for key in config.TIERS:
+        t, emoji, menu_mult = _tier_menu_parts(key)
         mark = "✓ " if key == current else ""
+        suffix = f" — {menu_mult}" if menu_mult else ""
         rows.append([
             InlineKeyboardButton(
-                text=f"{mark}{t['label']} {t['emoji']} — {t['mult']}",
+                text=f"{mark}{t['label']} {emoji}{suffix}",
                 callback_data=f"setmodel:{key}",
             )
         ])
-    rows.append([InlineKeyboardButton(text="↩︎ В меню", callback_data="menu")])
+    rows.append([InlineKeyboardButton(text="↩️ В меню", callback_data="menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -222,12 +230,12 @@ def memory_keyboard(has_memory: bool) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(text="✏️ Изменить", callback_data="memory_edit")]]
     if has_memory:
         rows.append([InlineKeyboardButton(text="🗑 Очистить", callback_data="memory_clear")])
+    rows.append([InlineKeyboardButton(text="↩️ В меню", callback_data="menu")])
     rows.append([
-        InlineKeyboardButton(text="↩️ В меню", callback_data="menu"),
         InlineKeyboardButton(
-            text="📜 История",
+            text="🗂 История",
             web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp"),
-        ) if config.WEBAPP_READY and config.PUBLIC_URL else InlineKeyboardButton(text="📜 История", callback_data="history"),
+        ) if config.WEBAPP_READY and config.PUBLIC_URL else InlineKeyboardButton(text="🗂 История", callback_data="history")
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -279,9 +287,9 @@ async def _bot_avatar_bytes(bot) -> bytes | None:
 
 
 MODE_INFO = {
-    "text": "📝 Текст\n\nПришли вопрос — отвечу с учётом памяти и контекста чата.",
+    "text": "💬 Текст\n\nПришли вопрос — отвечу с учётом памяти и контекста чата.",
     "code": "💻 Код\n\nПришли задачу — напишу код.",
-    "image": "🖼 Картинка\n\nОпиши, что нарисовать.\nИли пришли фото с подписью, что сделать — перерисую.",
+    "image": "🎨 Картинка\n\nОпиши, что нарисовать.\nИли пришли фото с подписью, что сделать — перерисую.",
     "agent": "🤖 Агент\n\nАвтономный исполнитель: сам планирует шаги, пишет и проверяет код, "
              "ищет в интернете, ведёт заметки, работает с GitHub (после привязки).\n\n"
              "Примеры: «сделай сайт-визитку кофейни», «найди цены на турки и сравни», "
@@ -434,11 +442,11 @@ def _preview_html(result: str, limit: int = 800) -> str:
 
 async def _follow_up(message: Message):
     """После ответа — выбор: продолжить / новый чат / панель чатов / меню."""
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="💬 Продолжить", callback_data="follow:stay"),
-        InlineKeyboardButton(text="🆕 Новый чат", callback_data="follow:new"),
-        InlineKeyboardButton(text="📋 Меню", callback_data="menu"),
-    ]])
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💬 Продолжить", callback_data="follow:stay")],
+        [InlineKeyboardButton(text="➕ Новый чат", callback_data="follow:new")],
+        [InlineKeyboardButton(text="☰ Меню", callback_data="menu")],
+    ])
     try:
         await message.answer("Что дальше?", reply_markup=kb)
     except TelegramBadRequest:
@@ -465,7 +473,7 @@ async def _send_html(message: Message, html_text: str):
         return await message.answer(_strip_tags(html_text)[:4000], parse_mode=None)
 
 
-MODE_EMOJI = {"text": "📝", "code": "💻", "image": "🖼", "agent": "🤖"}
+MODE_EMOJI = {"text": "💬", "code": "💻", "image": "🎨", "agent": "🤖"}
 MODE_LABEL = {
     "text": "Текст",
     "code": "Код",
@@ -488,7 +496,7 @@ def status_line(user_row) -> str:
         mode = "text"
     return (
         f"{t['label']} {t['emoji']} · {chat_str} 📜"
-        f" · {MODE_LABEL.get(mode, 'Текст')} {MODE_EMOJI.get(mode, '📝')}"
+        f" · {MODE_LABEL.get(mode, 'Текст')} {MODE_EMOJI.get(mode, '💬')}"
     )
 
 
@@ -878,13 +886,26 @@ async def cb_chatstab(cb: CallbackQuery):
 
 # ------------------------------------------------------- модель (Flash/Neon/Carbon)
 
+def _tier_status_label(tier: str) -> str:
+    t, emoji, menu_mult = _tier_menu_parts(tier)
+    suffix = f" ({menu_mult})" if menu_mult else ""
+    return f"{t['label']} {emoji}{suffix}"
+
+
+def _carbon_password_valid(value: str) -> bool:
+    expected = config.CARBON_PASSWORD
+    if not expected:
+        return False
+    return secrets.compare_digest(value.strip().encode(), expected.encode())
+
+
 @router.callback_query(F.data == "models")
 async def cb_models(cb: CallbackQuery):
     row = db.ensure_user(cb.from_user.id)
     tier = norm_tier(row["model"])
     t = config.TIERS[tier]
     text = (
-        f"Модель: сейчас <b>{t['label']} {t['emoji']}</b> ({t['mult']})\n"
+        f"Модель: сейчас <b>{_tier_status_label(tier)}</b>\n"
         f"{t['desc']}\n\nВыбери уровень:"
     )
     try:
@@ -895,21 +916,58 @@ async def cb_models(cb: CallbackQuery):
 
 
 @router.callback_query(F.data.startswith("setmodel:"))
-async def cb_setmodel(cb: CallbackQuery):
+async def cb_setmodel(cb: CallbackQuery, state: FSMContext):
     tier = cb.data.split(":", 1)[1]
     if tier not in config.TIERS:
         await cb.answer("Неизвестная модель", show_alert=True)
+        return
+    if tier == "carbon":
+        if not config.CARBON_PASSWORD:
+            await cb.answer("Доступ к Carbon не настроен", show_alert=True)
+            return
+        await state.clear()
+        await state.set_state(CarbonPassword.code)
+        prompt = "🔒 <b>Carbon</b>\n\nВведи пароль для доступа к модели. Отмена — /cancel"
+        try:
+            await cb.message.edit_text(prompt, reply_markup=return_kb())
+        except TelegramBadRequest:
+            await cb.message.answer(prompt, reply_markup=return_kb())
+        await cb.answer("Введите пароль")
         return
     db.set_model(cb.from_user.id, tier)
     t = config.TIERS[tier]
     try:
         await cb.message.edit_text(
-            f"✓ Уровень: <b>{t['label']} {t['emoji']}</b> ({t['mult']})\n\n{t['desc']}",
+            f"✓ Уровень: <b>{_tier_status_label(tier)}</b>\n\n{t['desc']}",
             reply_markup=models_keyboard(tier),
         )
     except TelegramBadRequest:
         pass
     await cb.answer(f"Модель: {t['label']} {t['emoji']}")
+
+
+@router.message(CarbonPassword.code)
+async def on_carbon_password(message: Message, state: FSMContext):
+    """Принимаем пароль отдельным FSM-состоянием, никогда не показываем его в ответе."""
+    value = (message.text or "").strip()
+    if not value:
+        await message.answer("Введи пароль цифрами или /cancel")
+        return
+    if not _carbon_password_valid(value):
+        await message.answer("🔒 Неверный пароль. Попробуй ещё раз или /cancel")
+        return
+    await state.clear()
+    db.set_model(message.from_user.id, "carbon")
+    # По возможности убираем сообщение с паролем из ленты; бот не обязан это делать.
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+    t = config.TIERS["carbon"]
+    await message.answer(
+        f"✓ Доступ к <b>{t['label']}</b> открыт.\n\n{t['desc']}",
+        reply_markup=models_keyboard("carbon"),
+    )
 
 
 # ------------------------------------------------------------- история (чаты)
