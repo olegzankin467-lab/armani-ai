@@ -190,7 +190,7 @@ def vision_limits():
         "таймаут vision должен ДЕЛИТЬСЯ между маршрутами (инцидент: зависание съело бюджет хвоста)"
     assert "min_left = max(20, deadline_s // 4)" in src, "потран порог второго прохода"
     assert "await asyncio.sleep(pause_s)" in src, "потеряна пауза между проходами vision"
-    assert '"image/png" if image_bytes[:8]' in src, "MIME должен определяться по сигнатуре байтов"
+    assert '"image/png" if im_bytes[:8]' in src, "MIME должен определяться по сигнатуре байтов"
 
 
 def vision_two_pass():
@@ -395,15 +395,16 @@ def photo_edit_routing():
     assert ('if message.photo:' + chr(10) + '        if await _try_photo_tool') in src, \
         "гейт инструментов не подключён в on_prompt"
     assert "_ART_PHOTO.pop(" in src, "инструкция к ожидающему фото не потребляется"
-    assert "_art_photo_put(uid, photo_bytes)" in src, "ожидающее фото не сохраняется"
+    assert "_art_photo_put(uid, photos)" in src, "ожидающее фото не сохраняется"
     assert ('mode = data.get("mode") or db.get_mode(') in src, \
         "on_photo теряет режим после очистки стейта"
     assert "def get_mode" in open("db.py", encoding="utf-8").read(), "db.get_mode потерян"
     import handlers, time
-    handlers._art_photo_put(42, b"img")
+    handlers._art_photo_put(42, b"img")   # одиночное фото → хранится списком
     handlers._ART_PHOTO[43] = (b"old", time.monotonic() - 700)
-    handlers._art_photo_put(44, b"new")
-    assert handlers._ART_PHOTO[42][0] == b"img" and handlers._ART_PHOTO[44][0] == b"new"
+    handlers._art_photo_put(44, [b"a", b"b"])  # альбом
+    assert handlers._ART_PHOTO[42][0] == [b"img"], "одиночное фото не нормализовано в список"
+    assert handlers._ART_PHOTO[44][0] == [b"a", b"b"], "альбом не сохранён списком"
     assert 43 not in handlers._ART_PHOTO, "TTL ожидающих фото не чистится"
 
 
@@ -412,14 +413,14 @@ def img2img_fallback():
     юзера (FLUX вместо «de hoh»), а резерв Pollinations рисовал без референса.
     Фиксы: режиссёр обязан переносить текст дословно; резерв умеет img2img по URL."""
     src = open("providers/qwen.py", encoding="utf-8").read()
-    assert "CRITICAL: if the photo contains any text" in src, \
+    assert "CRITICAL: if any photo contains text" in src, \
         "режиссёр не требует дословного переноса надписей"
     assert "image_url" in src and "&image=" in src, "Pollinations img2img по URL потерян"
     assert "ref_url" in src and "Pollinations t2i (без референса)" in src, \
         "create_image не различает img2img-резерв и t2i"
     assert "def get_current_chat_token" in open("db.py", encoding="utf-8").read()
     hsrc = open("handlers.py", encoding="utf-8").read()
-    assert "photos.save_photo(uid, photo_bytes)" in hsrc and "ref_url" in hsrc, \
+    assert "photos.save_photo(uid, ref_bytes)" in hsrc and "ref_url" in hsrc, \
         "публичная ссылка на референс не собирается"
 
     orig = qwen.download_image
@@ -547,6 +548,66 @@ def system_date_and_recency():
     assert chr(92) + "n" not in tail, f"мусорные бэкслеши после правила 9: {tail[:80]!r}"
     for mode in ("text", "code", "image", "agent"):
         assert qwen._system(mode, "").startswith("Сегодня "), f"даты нет в режиме {mode}"
+
+
+def album_multi_photo():
+    """Скрин 26.12 (альбом: «ТВОЁ ФОТО» + портрет, «Вставь 1 фото…»): альбом
+    обрабатывался по одному сообщению («Фото получено» + генерация с половиной).
+    Теперь: буфер media_group_id + debounce, режиссёр-композиция, выбор фото
+    референса по номеру из инструкции."""
+    src = open("handlers.py", encoding="utf-8").read()
+    assert "_ALBUMS" in src and "_album_flush" in src and "media_group_id" in src, \
+        "альбомный буфер потерян"
+    assert "asyncio.sleep(1.4)" in src, "debounce альбома потерян"
+    assert src.count("await _album_add(message, bot, state)") == 2, \
+        "альбом-гейт должен быть в on_prompt и on_photo"
+    assert "await _handle_photo_edit(rep_msg, bot, state, photos=photos, instr=caption)" in src, \
+        "альбом с подписью не идёт в композицию"
+    assert "await _handle_photo_analysis(rep_msg, bot, images=photos)" in src, \
+        "альбом без подписи в текст-режиме не анализируется"
+    assert "_pick_insert_photo(caption, photos)" in src and "_pick_insert_photo(instr, photos)" in src
+
+    import handlers
+    assert handlers._pick_insert_photo("вставь 1 фото в картинку", [b"a", b"b"]) == 0
+    assert handlers._pick_insert_photo("вставь 2 фото туда", [b"a", b"b"]) == 1
+    assert handlers._pick_insert_photo("вставь 9 фото", [b"a", b"b"]) == 0, "вне диапазона → 0"
+    assert handlers._pick_insert_photo("просто вставь", [b"a"]) == 0
+
+    qsrc = open("providers/qwen.py", encoding="utf-8").read()
+    assert "images: list[bytes] | None = None" in qsrc, "мультифото-параметры потеряны"
+    assert "COMPOSING these photos into ONE image" in qsrc, "инструкция композиции потеряна"
+    assert "Take the person from PHOTO 1" not in qsrc  # это не шаблон, а роль режиссёра
+
+
+def transform_prompt_multi():
+    """Режиссёр при 2+ фото строит инструкцию композиции и видит ВСЕ фото."""
+    import io
+    from PIL import Image
+    import providers.qwen as q
+
+    def _img(color):
+        im = Image.new("RGB", (64, 64), color)
+        b = io.BytesIO(); im.save(b, "JPEG", quality=90); return b.getvalue()
+
+    orig_vp = q._vision_pool
+    calls: list = []
+
+    async def fake_vp(img, instruction, memory="", tier="flash", history=None,
+                      system_override=None, images=None):
+        calls.append((instruction, tuple(images or [])))
+        return "PROMPT"
+
+    q._vision_pool = fake_vp
+    try:
+        out = asyncio.run(q.transform_prompt([_img((255, 0, 0)), _img((0, 255, 0)), _img((0, 0, 255))],
+                                            "вставь 1 фото в шаблон"))
+    finally:
+        q._vision_pool = orig_vp
+    assert out == "PROMPT"
+    instr, imgs = calls[0]
+    assert "3 PHOTOS" in instr and "COMPOSING" in instr, instr[:120]
+    assert len(imgs) == 3, "режиссёр видит не все фото"
+
 
 
 # ------------------------------------------------------------- 5. панель мини-апа
@@ -682,6 +743,8 @@ ALL = [
     ("ссылки: md→<a> + правило 9 прямых ссылок", md_links_and_direct_urls),
     ("инструменты: убрать фон → прозрачный PNG", imagetools_bg),
     ("инструменты: апскейл ×2 + гейт-интенты", imagetools_up_and_routing),
+    ("альбом: буфер + композиция + выбор фото", album_multi_photo),
+    ("режиссёр: мультифото-инструкция", transform_prompt_multi),
     ("систем-промпт: дата + актуальность (IMG_2539)", system_date_and_recency),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: слова-кнопки, градиент, dodge, poll", page_features),

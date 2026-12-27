@@ -1366,11 +1366,12 @@ async def _deliver_llm(message: Message, status: Message, request: str, result: 
 _ART_PHOTO: dict[int, tuple[bytes, float]] = {}
 
 
-def _art_photo_put(uid: int, data: bytes) -> None:
+def _art_photo_put(uid: int, data) -> None:
+    """Фото/альбом, ждущие текстовой инструкции. data — bytes или список bytes."""
     now = time.monotonic()
     for k in [k for k, (_, t) in _ART_PHOTO.items() if now - t > 600]:
         _ART_PHOTO.pop(k, None)
-    _ART_PHOTO[uid] = (data, now)
+    _ART_PHOTO[uid] = ((data if isinstance(data, list) else [data]), now)
 
 
 # Последний результат перерисовки («Картинка» помнит контекст, одобрено юзером):
@@ -1399,6 +1400,16 @@ _TOOL_KB = InlineKeyboardMarkup(inline_keyboard=[[
 ]])
 
 
+def _pick_insert_photo(instr: str, photos: list[bytes]) -> int:
+    """Номер фото из инструкции («вставь 1 фото…») → индекс; без номера/кривого — 0."""
+    m = re.search(r"(\d+)\s*(?:-?го\s+)?(?:фото|фотк|картинк|снимок|изображени)", (instr or "").lower())
+    if m:
+        idx = int(m.group(1)) - 1
+        if 0 <= idx < len(photos):
+            return idx
+    return 0
+
+
 async def _run_photo_tool(message: Message, uid: int, kind: str, data: bytes) -> None:
     """Выполняет инструмент и отправляет результат (PNG-документом для альфы)."""
     status: Message = await message.answer("🧹 Убираю фон…" if kind == "bg" else "✨ Улучшаю качество…")
@@ -1425,6 +1436,57 @@ async def _run_photo_tool(message: Message, uid: int, kind: str, data: bytes) ->
             reply_markup=_TOOL_KB,
         )
     _art_last_put(uid, out)  # результат доступен следующему инструменту/правке
+
+
+# Telegram присылает альбом (media_group) как НЕСКОЛЬКО сообщений, подпись —
+# только на одном (баг 26.12: «Фото получено…» на первом фото, генерация —
+# с половиной набора). Буферизуем по media_group_id и обрабатываем целиком.
+_ALBUMS: dict[str, tuple[list[bytes], list[Message], float]] = {}
+
+
+async def _album_add(message: Message, bot: Bot, state: FSMContext) -> None:
+    key = f"{message.from_user.id}:{message.media_group_id}"
+    raw = await _download_photo_message(message, bot)
+    entry = _ALBUMS.get(key)
+    if entry is None:
+        entry = ([], [], 0.0)
+        _ALBUMS[key] = entry
+        asyncio.create_task(_album_flush(key, bot, state))
+    entry[0].append(raw)
+    entry[1].append(message)
+
+
+async def _album_flush(key: str, bot: Bot, state: FSMContext) -> None:
+    await asyncio.sleep(1.4)  # ждём остальные фото альбома
+    entry = _ALBUMS.pop(key, None)
+    if not entry:
+        return
+    raw_list, msgs, _ = entry
+    uid = msgs[0].from_user.id
+    caption = next((m.caption for m in msgs if m.caption), "").strip()
+    rep_msg = next((m for m in msgs if m.caption), msgs[0])
+    photos = [_shrink_for_vision(b) for b in raw_list]
+    row = db.ensure_user(uid)
+    mode = (await state.get_data()).get("mode") or db.get_mode(uid)
+
+    if not caption:
+        if mode == "image":
+            _art_photo_put(uid, photos)
+            await rep_msg.answer(f"📷 Фото получены ({len(photos)} шт). Напиши, что с ними сделать.")
+        else:
+            await _handle_photo_analysis(rep_msg, bot, images=photos)
+        return
+
+    # инструменты работают и на альбоме: применяем к выбранному фото
+    if _TOOL_BG_RE.search(caption) or (_TOOL_UP_RE.search(caption) and mode != "image"):
+        kind = "bg" if _TOOL_BG_RE.search(caption) else "up"
+        await _run_photo_tool(rep_msg, uid, kind, photos[_pick_insert_photo(caption, photos)])
+        return
+
+    if mode == "image":
+        await _handle_photo_edit(rep_msg, bot, state, photos=photos, instr=caption)
+    else:
+        await _handle_photo_analysis(rep_msg, bot, images=photos)
 
 
 async def _try_photo_tool(message: Message, bot: Bot, mode: str) -> bool:
@@ -1464,18 +1526,22 @@ async def cb_imgtool(cb: CallbackQuery, state: FSMContext):
 
 
 async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
-                             photo_bytes: bytes | None = None, instr: str | None = None):
-    """Режим Фото→Арт: фото + инструкция -> трансформация (image-to-image).
-    photo_bytes/instr — если фото пришло раньше, а инструкция текстом следом."""
+                             photo_bytes: bytes | None = None, instr: str | None = None,
+                             photos: list[bytes] | None = None):
+    """Фото→Арт: фото/альбом + инструкция -> трансформация (image-to-image).
+    Несколько фото: режиссёр строит КОМПОЗИЦИЮ, референс генератору — фото,
+    номер которого указан в инструкции («вставь 1 фото…»), иначе первое."""
     uid = message.from_user.id
     user_row = db.ensure_user(uid)
     status: Message = await message.answer("🎨 Смотрю фото…")
     try:
-        if photo_bytes is None:
-            photo_bytes = _shrink_for_vision(await _download_photo_message(message, bot))
+        if photos is None:
+            if photo_bytes is None:
+                photo_bytes = _shrink_for_vision(await _download_photo_message(message, bot))
+            photos = [photo_bytes]
         instr = (instr or (message.caption or "") or (message.text or "")).strip()
         if not instr:
-            _art_photo_put(uid, photo_bytes)
+            _art_photo_put(uid, photos)
             await state.update_data(mode="photoedit", art_photo_ready=True)
             await status.delete()
             await message.answer("Фото получено. Напиши, что с ним сделать.")
@@ -1484,13 +1550,15 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
         tier = norm_tier(user_row["model"])
         art_prompt = await run_with_eta(
             status,
-            transform_prompt(photo_bytes, instr, memory=user_row["memory"]),
+            transform_prompt(photos, instr, memory=user_row["memory"]),
             total=25,
             label="📝 Составляю промпт",
         )
+        pick = _pick_insert_photo(instr, photos)
+        ref_bytes = photos[pick]
         ref_url = None
         try:  # публичная ссылка на референс: резерв умеет img2img по URL
-            pid = photos.save_photo(uid, photo_bytes)
+            pid = photos.save_photo(uid, ref_bytes)
             tok = db.get_current_chat_token(uid)
             if tok:
                 ref_url = f"{config.PUBLIC_URL}/chat/{tok}/photo/{pid}"
@@ -1498,7 +1566,7 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
             log.warning("ref_url не собрался: %s", e)
         img_bytes, model = await run_with_eta(
             status,
-            create_image(art_prompt, ref_image=photo_bytes, ref_url=ref_url),
+            create_image(art_prompt, ref_image=ref_bytes, ref_url=ref_url),
             total=60,
             label="🎨 Рисую",
         )
@@ -1553,9 +1621,11 @@ async def _photo_auto_retry(message: Message, status: Message, image_bytes: byte
             pass
 
 
-async def _handle_photo_analysis(message: Message, bot: Bot | None = None):
+async def _handle_photo_analysis(message: Message, bot: Bot | None = None,
+                                 images: list[bytes] | None = None):
     bot = bot or message.bot
     row = db.ensure_user(message.from_user.id)
+    album_images = images
     status: Message = await message.answer("⏳ Смотрю…")
     try:
         image_bytes = _shrink_for_vision(await _download_photo_message(message, bot))
@@ -1564,7 +1634,8 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None):
         history = db.get_history(message.from_user.id)  # контекст диалога!
         result = await run_with_eta(
             status,
-            analyze_photo(image_bytes, q, memory=row["memory"], tier=tier, history=history),
+            analyze_photo(image_bytes, q, memory=row["memory"], tier=tier, history=history,
+                          images=album_images),
             total=eta_seconds("photo", tier),
             label="🔍 Анализирую фото",
         )
@@ -1644,6 +1715,9 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
     tier = norm_tier(row["model"])
 
     # фото: инструменты («убери фон»/«улучши») раньше всего, затем перерисовка/анализ
+    if message.photo and message.media_group_id:
+        await _album_add(message, bot, state)
+        return
     if message.photo:
         if await _try_photo_tool(message, bot, mode):
             return
@@ -1658,7 +1732,7 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
     if data.get("art_photo_ready") and (message.text or "").strip():
         pend = _ART_PHOTO.pop(message.from_user.id, None)
         if pend:
-            await _handle_photo_edit(message, bot, state, photo_bytes=pend[0],
+            await _handle_photo_edit(message, bot, state, photos=pend[0],
                                      instr=(message.text or "").strip())
             return
 
@@ -1768,6 +1842,9 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
 async def on_photo(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     mode = data.get("mode") or db.get_mode(message.from_user.id)
+    if message.media_group_id:
+        await _album_add(message, bot, state)
+        return
     if await _try_photo_tool(message, bot, mode):
         return
     if mode == "image":

@@ -568,26 +568,23 @@ async def _vision(
     history: list[dict] | None = None,
     system_override: str | None = None,
     timeout: int = 75,
+    images: list[bytes] | None = None,
 ) -> str:
     base, key, model = route
-    b64 = base64.b64encode(image_bytes).decode()
-    mime = "image/png" if image_bytes[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-    data_url = f"data:{mime};base64,{b64}"
+    if images is None:
+        images = [image_bytes]
+    parts: list[dict] = [{"type": "text", "text": instruction}]
+    for im_bytes in images[:4]:
+        b64 = base64.b64encode(im_bytes).decode()
+        mime = "image/png" if im_bytes[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
     messages: list[dict] = [{
         "role": "system",
         "content": system_override if system_override else _system("text", memory),
     }]
     if history:
         messages.extend(history)
-    messages.append(
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": instruction},
-                {"type": "image_url", "image_url": {"url": data_url}},
-            ],
-        }
-    )
+    messages.append({"role": "user", "content": parts})
     payload = {
         "model": model,
         "messages": messages,
@@ -674,7 +671,8 @@ def _shrink_for_vision(data: bytes) -> bytes:
 async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
                        tier: str = "flash", history: list[dict] | None = None,
                        system_override: str | None = None, *,
-                       passes: int = 2, deadline_s: int = 190, pause_s: int = 20) -> str:
+                       passes: int = 2, deadline_s: int = 190, pause_s: int = 20,
+                       images: list[bytes] | None = None) -> str:
     """Vision через пул. Устойчивость (инцидент 14:38: все маршруты разом упали):
     1) таймаут ДЕЛИТСЯ между маршрутами — зависание одного не оставляет хвост без попытки;
     2) после неудачного прохода пауза pause_s и ВТОРОЙ ПРОХОД — поминутные квоты
@@ -701,9 +699,15 @@ async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
             tmo = int(max(15, min(60, left / max(1, routes_left))))
             routes_left -= 1
             try:
-                out = await _vision((base, key, model), instruction, image_bytes, memory,
-                                    history=history, system_override=system_override,
-                                    timeout=tmo)
+                if images is None:
+                    out = await _vision((base, key, model), instruction, image_bytes, memory,
+                                        history=history, system_override=system_override,
+                                        timeout=tmo)
+                else:
+                    imgs = [_shrink_for_vision(b) for b in images[:4]]
+                    out = await _vision((base, key, model), instruction, imgs[0], memory,
+                                        history=history, system_override=system_override,
+                                        timeout=tmo, images=imgs)
                 if _vision_blind(out):
                     raise ProviderError("модель не получила изображение (ответ-отписка)")
                 prov_ok(label)
@@ -761,6 +765,7 @@ async def analyze_photo(
     memory: str = "",
     tier: str = "flash",
     history: list[dict] | None = None,
+    images: list[bytes] | None = None,
 ) -> str:
     """Анализ фото С КОНТЕКСТОМ диалога. Задачи «реши/вычисли/задание…» —
     ДВУХСТУПЕНЧАТО: зрение только дословно переписывает текст (легко даже для
@@ -784,36 +789,64 @@ async def analyze_photo(
             "Не угадывай «что хотел спросить» — отвечай по делу в контексте.\n\n"
         )
         q = ctx_note + q
+    if images and len(images) > 1:
+        q = (f"Пользователь прислал {len(images)} фото одним набором. Подпись/вопрос: «{q}». "
+             "Отвечай по ВСЕМ фото сразу (нумеруй: фото 1, фото 2…).")
+        return await _vision_pool(images[0], q, memory, tier, history, images=images)
     return await _vision_pool(image_bytes, q, memory, tier, history)
 
 
-async def transform_prompt(image_bytes: bytes, instruction: str, memory: str = "") -> str:
-    """Vision превращает фото + инструкцию в детальный АНГЛИЙСКИЙ промпт (как на сайте:
-    текстовая модель — «промпт-режиссёр»: переводит на EN и разворачивает детали)."""
+async def transform_prompt(images: list[bytes], instruction: str, memory: str = "") -> str:
+    """Vision-режиссёр превращает фото + инструкцию в детальный АНГЛИЙСКИЙ промпт.
+    Несколько фото → инструкция КОМПОЗИЦИИ (кто с какого фото, сохранение лиц)."""
     if not provider_chain("flash"):
         raise ProviderNotConfigured()
-    instruction = (
-        f"The user sent a photo and an instruction in Russian: «{instruction}».\n\n"
-        "You are an art director. Write ONE detailed prompt IN ENGLISH (60–90 words) "
+    n = len(images)
+    multi = n > 1
+    head = (
+        f"The user sent {n} PHOTOS (in order: PHOTO 1…PHOTO {n}) and an instruction in "
+        f"Russian: «{instruction}»."
+        if multi
+        else f"The user sent a photo and an instruction in Russian: «{instruction}»."
+    )
+    body = (
+        "You are an art director. Write ONE detailed prompt IN ENGLISH (70–110 words) "
+        "COMPOSING these photos into ONE image exactly as the instruction requires: "
+        "identify WHO/WHAT is on each photo (PHOTO 1, PHOTO 2…) and take every "
+        "person/object from THE RIGHT photo (if the instruction mentions a photo number, "
+        "PHOTO 1 = the first attached). Preserve each person's face, identity and "
+        "clothing from their source photo; place them naturally in one scene "
+        "(consistent lighting, scale, shadows)."
+        if multi
+        else "You are an art director. Write ONE detailed prompt IN ENGLISH (60–90 words) "
         "for an image generator: describe what is in the photo (objects, pose, "
         "environment, lighting, style, colors, camera angle) and how exactly to apply "
-        "the instruction to this scene, preserving the subject's identity and key details. "
-        "CRITICAL: if the photo contains any text, lettering, numbers or watermark, "
-        "quote it EXACTLY in double quotes and demand the generator reproduces it "
-        "unchanged (same wording, position and style) — never invent or replace text. "
-        "Reply with the prompt only, no introductions, no quotes."
+        "the instruction to this scene, preserving the subject's identity and key details."
+    )
+    tail = (
+        " CRITICAL: if any photo contains text, lettering, numbers or watermark, quote it "
+        "EXACTLY in double quotes and demand the generator reproduces it unchanged (same "
+        "wording, position and style) — never invent or replace text. Reply with the "
+        "prompt only, no introductions, no quotes."
+    )
+    system = (
+        "You are an expert art director combining user's photos + Russian instruction "
+        "into ONE detailed ENGLISH prompt for an image generator. Reply with ONLY the "
+        "English prompt, no explanations, no quotes. You are inside the image pipeline — "
+        "never say you cannot draw."
+        if multi
+        else "You are an expert art director converting a user's photo + Russian "
+        "instruction into ONE detailed ENGLISH prompt (60-90 words) for an image "
+        "generator. Describe what is in the photo and apply the requested changes "
+        "(style, scene, mood, details). Reply with ONLY the English prompt, no "
+        "explanations, no quotes. You are inside the image pipeline — never say "
+        "you cannot draw."
     )
     return await _vision_pool(
-        image_bytes, instruction, memory, "flash",
-        system_override=(
-            "You are an expert art director converting a user's photo + Russian "
-            "instruction into ONE detailed ENGLISH prompt (60-90 words) for an image "
-            "generator. Describe what is in the photo and apply the requested changes "
-            "(style, scene, mood, details). Reply with ONLY the English prompt, no "
-            "explanations, no quotes. You are inside the image pipeline — never say "
-            "you cannot draw."
-        ),
+        images[0], head + "\n\n" + body + tail, memory, "flash",
+        system_override=system, images=images,
     )
+
 
 
 # ------------------------------------------------------- общее для async-задач
