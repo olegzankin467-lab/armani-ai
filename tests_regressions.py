@@ -213,6 +213,16 @@ def carbon_password_flow():
         assert right.deleted, "сообщение с паролем не удалено там, где Telegram это разрешил"
         assert "test-password" not in right.answers[-1][0], "пароль попал в ответ бота"
 
+        class FailingDeleteMessage(FakeMessage):
+            async def delete(self):
+                raise RuntimeError("Telegram forbids deletion")
+
+        await state.set_state(handlers.CarbonPassword.code)
+        failing = FailingDeleteMessage("test-password")
+        await handlers.on_carbon_password(failing, state)
+        assert len(calls) == 2, "запрет удаления сообщения сломал успешный вход"
+        assert failing.answers, "после запрета удаления не отправлено подтверждение"
+
     try:
         asyncio.run(scenario())
     finally:

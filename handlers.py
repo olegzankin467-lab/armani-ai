@@ -958,10 +958,10 @@ async def on_carbon_password(message: Message, state: FSMContext):
         return
     await state.clear()
     db.set_model(message.from_user.id, "carbon")
-    # По возможности убираем сообщение с паролем из ленты; бот не обязан это делать.
+    # По возможности убираем сообщение с паролем из ленты; запрет Telegram не ломает вход.
     try:
         await message.delete()
-    except TelegramBadRequest:
+    except Exception:
         pass
     t = config.TIERS["carbon"]
     await message.answer(
