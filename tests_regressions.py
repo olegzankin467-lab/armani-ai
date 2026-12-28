@@ -123,15 +123,19 @@ def search_intent():
 
 # ------------------------------------------------------------- 4. vision не висит
 def pool_full_cascade():
-    """Финальное решение юзера 27.12: neon/carbon — ТОЛЬКО платные qwen (каскадов
-    на бесплатных нет), flash — только gemini. Суперседес решение 24.12."""
+    """Текущий cheapdev отдаёт только qwen4-max: старые qwen3.8-* ID дали 404.
+    Neon и Carbon используют работающую платную модель; flash по-прежнему только gemini.
+    """
+    current = "qwen4-max"
     n = [(r[3], r[2]) for r in qwen.provider_chain("neon")]
-    assert n == [("cheapdev", "qwen3.8-flash")], f"neon: ожидалась платная qwen3.8-flash: {n}"
+    assert n == [("cheapdev", current)], f"neon: ожидалась текущая платная qwen4-max: {n}"
     c = [(r[3], r[2]) for r in qwen.provider_chain("carbon")]
-    assert c == [("cheapdev", "qwen3.8-max"), ("cheapdev", "qwen4-max")], \
-        f"carbon: ожидался каскад двух платных qwen: {c}"
+    assert c == [("cheapdev", current)], f"carbon: удалённый qwen3.8-max не должен быть в пуле: {c}"
     f = [(r[3], r[2]) for r in qwen.provider_chain("flash")]
     assert f == [("gemini", "gemini-flash-lite-latest")], f"flash: только gemini: {f}"
+    for tier in ("flash", "neon", "carbon"):
+        for route in qwen.provider_chain(tier):
+            assert "qwen3.8" not in route[2], f"старый ID модели остался в {tier}: {route}"
 
 
 def model_menu_labels_and_shape():
@@ -231,25 +235,33 @@ def carbon_password_flow():
 
 
 def chat_empty_answer_failover():
-    """ГЛАВНЫЙ урок 24.12: пустой ответ = провал → каскад идёт дальше (без 90с-кулдауна)."""
-    orig = qwen._post_chat
+    """Пустой ответ = провал → следующая нода без кулдауна.
+    Цепочка подменяется fake-нодами: у текущего cheapdev осталась одна модель.
+    """
+    orig_post, orig_healthy = qwen._post_chat, qwen.healthy_chain
     calls: list = []
+    fake_chain = [
+        ("https://one.invalid", "k1", "first-model", "cheapdev"),
+        ("https://two.invalid", "k2", "second-model", "cheapdev"),
+    ]
 
     async def fake_post(base, key, payload, timeout=240, retries=1):
         calls.append(payload["model"])
         if len(calls) == 1:
-            return {"choices": [{"message": {"content": ""}}]}  # первый qwen3.8-max пуст
+            return {"choices": [{"message": {"content": ""}}]}
         return {"choices": [{"message": {"content": "окей от второго"}}]}
 
     qwen._post_chat = fake_post
+    qwen.healthy_chain = lambda tier: fake_chain
     qwen._PROV_COOLDOWN.clear()
     try:
         out = asyncio.run(qwen.chat("тест", tier="carbon"))
     finally:
-        qwen._post_chat = orig
+        qwen._post_chat = orig_post
+        qwen.healthy_chain = orig_healthy
         qwen._PROV_COOLDOWN.clear()
     assert out == "окей от второго", f"фейовер на пустом ответе сломан: {out!r}"
-    assert calls == ["qwen3.8-max", "qwen4-max"], calls
+    assert calls == ["first-model", "second-model"], calls
     assert qwen._PROV_COOLDOWN.get("cheapdev", 0) == 0, "пустой ответ не должен вешать кулдаун"
 
 
@@ -348,10 +360,12 @@ def sanitizer_latex_leaks():
 
 
 def chat_stream_cascade():
-    """Стриминг с каскадом: 1-й провайдер упал ДО контента → 2-й стримит; дельты идут в on_chunk."""
+    """Стриминг Neon использует актуальный ID и отдаёт дельты в on_chunk."""
     orig = qwen._post_chat_stream
+    calls: list = []
 
     async def fake_stream(base, key, payload, timeout=240):
+        calls.append(payload["model"])
         for w in ("Привет", ", мир"):
             yield w
 
@@ -365,6 +379,7 @@ def chat_stream_cascade():
         qwen._PROV_COOLDOWN.clear()
     assert out == "Привет, мир", f"итоговый текст стрима: {out!r}"
     assert chunks == ["Привет", "Привет, мир"], f"on_chunk не получил дельты: {chunks}"
+    assert calls == ["qwen4-max"], f"Neon снова запросил удалённую модель: {calls}"
 
 
 def chat_stream_midstream_fail():

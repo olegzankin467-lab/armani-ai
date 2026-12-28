@@ -14,7 +14,9 @@ TEXT_API_BASE: str = (
     or os.getenv("DASHSCOPE_BASE_URL", "https://dashscope-intl.aliyuncs.com").rstrip("/")
     + "/compatible-mode/v1"
 )
-TEXT_MODEL: str = os.getenv("TEXT_MODEL", "qwen3.8-flash")
+# Текущая платная модель cheapdev. Старые qwen3.8-* ID провайдер уже удалил (404).
+CHEAPDEV_MODEL: str = os.getenv("CHEAPDEV_MODEL", "qwen4-max").strip()
+TEXT_MODEL: str = os.getenv("TEXT_MODEL", CHEAPDEV_MODEL).strip()
 
 # --- Gemini (опционально): если задан ключ — уровни моделей идут через Gemini ---
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
@@ -31,7 +33,7 @@ TIERS: dict = {
         "emoji": "⚡",
         "desc": "быстрый — для повседневных вопросов",
         "mult": "×1",
-        "qwen": "qwen3.8-flash",
+        "qwen": CHEAPDEV_MODEL,
         "gemini": "gemini-flash-lite-latest",
         "groq": "qwen/qwen3.8-27b",
         # решение 27.12: только Gemini (без бесплатных резервов)
@@ -44,8 +46,8 @@ TIERS: dict = {
         "mult": "×2",
         # В пользовательском выборе моделей коэффициент не показываем.
         "menu_mult": "",
-        # решение 27.12: сразу ПЛАТНАЯ qwen3.8-flash, без каскада на бесплатных
-        "qwen": "qwen3.8-flash",
+        # Текущая платная модель cheapdev; бесплатных резервов по решению пользователя нет.
+        "qwen": CHEAPDEV_MODEL,
         "gemini": "gemini-flash-latest",
         "groq": "qwen/qwen3.8-27b",
         "pool": ["cheapdev"],
@@ -57,11 +59,12 @@ TIERS: dict = {
         "mult": "×9",
         # Пароль запрашивается при выборе Carbon; коэффициент в меню не показываем.
         "menu_mult": "",
-        # решение 27.12: каскад из двух ПЛАТНЫХ qwen (3.8-max → 4-max)
-        "qwen": "qwen3.8-max",
+        # cheapdev сейчас отдаёт только qwen4-max; удалённый qwen3.8-max убрали,
+        # иначе каждый запрос начинался с 404 и терял время.
+        "qwen": CHEAPDEV_MODEL,
         "gemini": "gemini-pro-latest",
         "groq": "openai/gpt-oss-120b",
-        "pool": ["cheapdev@qwen3.8-max", "cheapdev@qwen4-max"],
+        "pool": ["cheapdev"],
     },
 }
 DEFAULT_TIER: str = "flash"

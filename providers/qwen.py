@@ -641,7 +641,7 @@ def _vision_chain(tier: str) -> list[tuple[str, str, str, str]]:
         if tier_gem and tier_gem != "gemini-flash-lite-latest":
             out.append((config.GEMINI_BASE, config.GEMINI_API_KEY, tier_gem, "gemini"))
     if config.TEXT_READY:
-        out.append((config.TEXT_API_BASE, effective_text_key(), t.get("qwen") or "qwen3.8-flash", "cheapdev"))
+        out.append((config.TEXT_API_BASE, effective_text_key(), t.get("qwen") or config.CHEAPDEV_MODEL, "cheapdev"))
     seen: set[tuple[str, str]] = set()
     uniq: list[tuple[str, str, str, str]] = []
     for r in out:
@@ -1016,9 +1016,8 @@ async def download_image(url: str) -> bytes:
 
 
 async def _director_chat(user_content: str, system: str) -> str:
-    """Вызов промпт-режиссёра: ПЛАТНЫЙ qwen3.8-max первым (лучше всех понимает
-    сленг и нюансы), бесплатные модели — тихим резервом, чтобы картинки
-    не ломались при вечерних болях шлюза."""
+    """Вызов промпт-режиссёра через текущую платную модель cheapdev.
+    Бесплатные модели — тихим резервом, чтобы картинки не ломались при сбоях шлюза."""
     chain = provider_chain("neon")
     ordered = [r for r in chain if r[3] == "cheapdev"] + [r for r in chain if r[3] != "cheapdev"]
     if not ordered:
