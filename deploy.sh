@@ -9,7 +9,14 @@ python3 tests_regressions.py
 
 echo "=== 2/3 Деплой (railway up) ==="
 export PATH="$PATH:/home/user/.railway/bin"
-export RAILWAY_API_TOKEN="${RAILWAY_API_TOKEN:?экспортируй RAILWAY_API_TOKEN}"
+if [[ -n "${RAILWAY_TOKEN:-}" ]]; then
+  export RAILWAY_TOKEN
+elif [[ -n "${RAILWAY_API_TOKEN:-}" ]]; then
+  export RAILWAY_API_TOKEN
+else
+  echo "экспортируй RAILWAY_TOKEN (project) или RAILWAY_API_TOKEN (account/workspace)" >&2
+  exit 1
+fi
 railway up --service armani-ai
 
 echo "=== 3/3 Проверка логов ==="
