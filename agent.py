@@ -17,6 +17,8 @@ import httpx
 
 import config
 import db
+import i18n
+from agent_prompts import SYSTEM_EN, SYSTEM_ZH
 
 log = logging.getLogger("agent")
 
@@ -28,9 +30,9 @@ MAX_STEPS = 16  # предохранитель цикла
 def _t_read_file(path: str, args: dict) -> str:
     p = Path(path).expanduser()
     if not p.exists():
-        return f"Файл {path} не существует"
+        return i18n.t("agent.file_missing", path=path)
     if p.is_dir():
-        return f"Каталог {path}: {', '.join(sorted(x.name for x in p.iterdir())[:50])}"
+        return i18n.t("agent.directory_listing", path=path, items=", ".join(sorted(x.name for x in p.iterdir())[:50]))
     text = p.read_text(errors="replace")
     return text[:8000]
 
@@ -40,7 +42,7 @@ def _t_write_file(path: str, args: dict) -> str:
     p = Path(path).expanduser()
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(content)
-    return f"Записано {len(content)} символов в {path}"
+    return i18n.t("agent.write_file", count=len(content), path=path)
 
 
 def _t_run_python(code: str, args: dict) -> str:
@@ -56,9 +58,9 @@ def _t_run_python(code: str, args: dict) -> str:
             ["python3", fname], capture_output=True, text=True, timeout=60
         )
         out = (r.stdout + ("\nSTDERR: " + r.stderr if r.stderr else "")).strip()
-        return out[:4000] or "(пустой вывод)"
+        return out[:4000] or i18n.t("agent.empty_python_output")
     except subprocess.TimeoutExpired:
-        return "Тайм-аут: код выполнялся дольше 60 секунд"
+        return i18n.t("agent.python_timeout")
     finally:
         Path(fname).unlink(missing_ok=True)
 
@@ -84,7 +86,7 @@ def _t_web_fetch(url: str, args: dict) -> str:
             )
             return r.text[:6000]
         except Exception as e:
-            return f"Не удалось прочитать {url}: {type(e).__name__}"
+            return i18n.t("agent.web_fetch_failed", url=url, error=type(e).__name__)
 
 
 def _t_web_search(query: str, args: dict) -> str:
@@ -99,7 +101,7 @@ def _t_web_search(query: str, args: dict) -> str:
             for i, r in enumerate(results[:6])
         )
     except Exception as e:
-        return f"Поиск не удался: {e}"
+        return i18n.t("agent.web_search_failed", error=str(e))
 
 
 def _t_calc(expr: str, args: dict) -> str:
@@ -119,12 +121,12 @@ def _t_calc(expr: str, args: dict) -> str:
             return ops[type(node.op)](ev(node.left), ev(node.right))
         if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
             return ops[type(node.op)](ev(node.operand))
-        raise ValueError("не поддерживается")
+        raise ValueError(i18n.t("agent.unsupported_operation"))
 
     try:
         return str(ev(ast.parse(expr.replace("^", "**"), mode="eval")))
     except Exception as e:
-        return f"Ошибка выражения: {e}"
+        return i18n.t("agent.calc_error", error=str(e))
 
 
 def _t_notes(action: str, args: dict) -> str:
@@ -145,7 +147,7 @@ def _t_notes(action: str, args: dict) -> str:
                 (_agent_user, text[:2000]),
             )
             conn.commit()
-            return "Заметка сохранена"
+            return i18n.t("agent.note_saved")
         if action == "list":
             rows = conn.execute(
                 "SELECT id, text, created_at FROM agent_notes WHERE user_id = ? "
@@ -153,7 +155,7 @@ def _t_notes(action: str, args: dict) -> str:
                 (_agent_user,),
             ).fetchall()
             if not rows:
-                return "Заметок нет"
+                return i18n.t("agent.notes_empty")
             return "\n".join(f"[{r['id']}] {r['text'][:120]} ({r['created_at'][:10]})" for r in rows)
         if action == "delete":
             conn.execute(
@@ -161,8 +163,8 @@ def _t_notes(action: str, args: dict) -> str:
                 (_agent_user, args.get("id", 0)),
             )
             conn.commit()
-            return "Удалено"
-    return "Неизвестное действие (add/list/delete)"
+            return i18n.t("agent.deleted")
+    return i18n.t("agent.unknown_action")
 
 
 def _t_github(action: str, args: dict) -> str:
@@ -171,10 +173,7 @@ def _t_github(action: str, args: dict) -> str:
 
     token = get_user_setting(_agent_user, "github_pat")
     if not token:
-        return (
-            "GitHub не привязан. Юзер должен привязать: /services -> GitHub -> "
-            "вставить Personal Access Token (repo scope)."
-        )
+        return i18n.t("agent.github_unlinked")
     H = {"Authorization": f"token {token}", "Accept": "application/vnd.github+json",
          "User-Agent": "ARMANI-Agent"}
     base = "https://api.github.com"
@@ -182,13 +181,13 @@ def _t_github(action: str, args: dict) -> str:
         if action == "me":
             r = httpx.get(f"{base}/user", headers=H, timeout=30)
             u = r.json()
-            return f"Логин: {u.get('login')}, репозиториев: {u.get('public_repos')} публичных"
+            return i18n.t("agent.github_stats", login=u.get("login"), count=u.get("public_repos"))
         if action == "list_repos":
             r = httpx.get(f"{base}/user/repos?per_page=30&sort=updated", headers=H, timeout=30)
             return "\n".join(
-                f"{x['full_name']} ({'приват' if x['private'] else 'публич'}, обновлён {x['updated_at'][:10]})"
+                i18n.t("agent.github_repo_item", name=x["full_name"], visibility=i18n.t("agent.private" if x["private"] else "agent.public"), date=x["updated_at"][:10])
                 for x in r.json()[:20]
-            ) or "Репозиториев нет"
+            ) or i18n.t("agent.repos_empty")
         if action == "read_file":
             r = httpx.get(
                 f"{base}/repos/{args.get('repo')}/contents/{args.get('path','')}",
@@ -213,17 +212,17 @@ def _t_github(action: str, args: dict) -> str:
             if sha:
                 body["sha"] = sha
             rr = httpx.put(f"{base}/repos/{repo}/contents/{path}", headers=H, json=body, timeout=30)
-            return f"Записано в {repo}/{path} (HTTP {rr.status_code})"
+            return i18n.t("agent.github_written", repo=repo, path=path, status=rr.status_code)
         if action == "create_repo":
             r = httpx.post(
                 f"{base}/user/repos", headers=H,
                 json={"name": args.get("name"), "private": bool(args.get("private", True))},
                 timeout=30,
             )
-            return f"Репозиторий: {r.json().get('full_name', r.text[:200])}"
+            return i18n.t("agent.repository", name=r.json().get("full_name", r.text[:200]))
     except Exception as e:
-        return f"Ошибка GitHub: {type(e).__name__}: {e}"
-    return "Неизвестное действие"
+        return i18n.t("agent.github_error", error=f"{type(e).__name__}: {e}")
+    return i18n.t("agent.unknown_action_generic")
 
 
 def _t_gmail(action: str, args: dict) -> str:
@@ -232,10 +231,10 @@ def _t_gmail(action: str, args: dict) -> str:
 
     pwd = get_user_setting(_agent_user, "gmail_app_password")
     if not pwd:
-        return "Gmail не привязан: /services -> Gmail -> App Password."
+        return i18n.t("agent.gmail_unlinked")
     user_email = get_user_setting(_agent_user, "gmail_email") or ""
     if not user_email:
-        return "Не указан Gmail-адрес: /services -> Gmail -> пришли адрес (одной строкой после токена)."
+        return i18n.t("agent.gmail_email_missing")
     import imaplib
     import smtplib
     from email.header import decode_header
@@ -264,12 +263,12 @@ def _t_gmail(action: str, args: dict) -> str:
                         )
                     if line.startswith("From:"):
                         frm = line[5:].strip()[:60]
-                out.append(f"• {subj[:80]} — от {frm}")
+                out.append(f"• {subj[:80]} " + i18n.t("agent.gmail_from", sender=frm))
             m.logout()
-            return "\n".join(out) or "Писем нет"
+            return "\n".join(out) or i18n.t("agent.gmail_empty")
         if action == "send":
             to = args.get("to", "")
-            subject = args.get("subject", "(без темы)")
+            subject = args.get("subject", i18n.t("agent.no_subject"))
             body = args.get("body", "")
             msg = MIMEText(body, "plain", "utf-8")
             msg["From"] = user_email
@@ -279,7 +278,7 @@ def _t_gmail(action: str, args: dict) -> str:
             sm.login(user_email, pwd.replace(" ", ""))
             sm.send_message(msg)
             sm.quit()
-            return f"Письмо отправлено на {to}"
+            return i18n.t("agent.gmail_sent", to=to)
         if action == "search":
             q = args.get("query", "ALL")
             m = imaplib.IMAP4_SSL("imap.gmail.com")
@@ -292,19 +291,19 @@ def _t_gmail(action: str, args: dict) -> str:
                 _, md = m.fetch(i, "(BODY[HEADER.FIELDS (SUBJECT FROM)])")
                 out.append(md[0][1].decode(errors="replace").replace("\r\n", " ")[:150])
             m.logout()
-            return "\n".join(out) or "Ничего не найдено"
+            return "\n".join(out) or i18n.t("agent.nothing_found")
     except Exception as e:
-        return f"Ошибка Gmail: {type(e).__name__}: {str(e)[:150]}"
-    return "Действия: read (limit=), send (to=, subject=, body=), search (query=)"
+        return i18n.t("agent.gmail_error", error=f"{type(e).__name__}: {str(e)[:150]}")
+    return i18n.t("agent.gmail_actions")
 
 
 _MP_HOSTS = {
-    "wildberries.ru": "Wildberries (ВБ)",
+    "wildberries.ru": "Wildberries (WB)",
     "ozon.ru": "Ozon",
-    "market.yandex.ru": "Яндекс Маркет",
+    "market.yandex.ru": "Yandex Market",
     "dns-shop.ru": "DNS",
-    "citilink.ru": "Ситилинк",
-    "mvideo.ru": "М.Видео",
+    "citilink.ru": "Citilink",
+    "mvideo.ru": "M.Video",
     "aliexpress.ru": "AliExpress",
 }
 
@@ -323,7 +322,7 @@ async def _t_price_compare(product: str, args: dict) -> str:
     mps = [
         ("wildberries.ru", "Wildberries"),
         ("ozon.ru", "Ozon"),
-        ("market.yandex.ru", "Яндекс Маркет"),
+        ("market.yandex.ru", i18n.t("agent.marketplace_yandex")),
     ]
     out: list[str] = []
     card_links: list[tuple[str, str]] = []  # (label, url)
@@ -349,7 +348,7 @@ async def _t_price_compare(product: str, args: dict) -> str:
     for host, label in mps:
         md = await _ddg(f"https://html.duckduckgo.com/html/?q=site%3A{host}+{q_enc}+%D1%86%D0%B5%D0%BD%D0%B0")
         if not md:
-            out.append(f"[{label}] site:поиск временно недоступен (капча/лимит)")
+            out.append(i18n.t("agent.price_site_unavailable", label=label))
             continue
         links = []
         for l in _re.findall(r"https://duckduckgo\.com/l/\?uddg=([^)&\s]+)", md):
@@ -358,24 +357,24 @@ async def _t_price_compare(product: str, args: dict) -> str:
                 links.append(real)
         if links:
             card_links.extend((label, u) for u in links[:3])
-            out.append(f"[{label}] прямые ссылки на товары:\n" + "\n".join(f"  {u}" for u in links[:3]))
+            out.append(i18n.t("agent.price_direct_links", label=label, links="\n".join(f"  {u}" for u in links[:3])))
         else:
-            out.append(f"[{label}] site:поиск прошёл, товарных ссылок не нашёл")
+            out.append(i18n.t("agent.price_no_links", label=label))
 
     # ---------- Слой 2: рендер карточек (цены) ----------
     for label, url in card_links[:2]:
         page = _jina(url)
         if not page:
-            out.append(f"[{label} · карточка] не отрисовалась: {url[:80]}")
+            out.append(i18n.t("agent.price_card_failed", label=label, url=url[:80]))
             continue
         prices = _re.findall(r"([\d\s]{4,9})\s*(?:₽|руб)", page)
         prices = [p.strip().replace(" ", "") for p in prices if 50 < int(p.strip().replace(" ", "")) < 5_000_000][:3]
         name_m = _re.search(r"Title:\s*(.{10,100})", page)
         name = name_m.group(1).strip() if name_m else ""
         if prices:
-            out.append(f"[{label} · карточка] {name[:60]} → цены: {', '.join(prices + ['₽'])} ({url[:80]})")
+            out.append(i18n.t("agent.price_prices", label=label, name=name[:60], prices=", ".join(prices + ["₽"]), url=url[:80]))
         else:
-            out.append(f"[{label} · карточка] {name[:60]} → цена не отобразилась (страница отрисовалась частично)")
+            out.append(i18n.t("agent.price_no_price", label=label, name=name[:60]))
 
     # ---------- Слой 3: общий поиск по агрегаторам ----------
     md = await _ddg(f"https://html.duckduckgo.com/html/?q={q_enc}+%D0%BA%D1%83%D0%BF%D0%B8%D1%82%D1%8C+%D1%86%D0%B5%D0%BD%D0%B0")
@@ -383,10 +382,10 @@ async def _t_price_compare(product: str, args: dict) -> str:
         # заголовки результатов (агрегаторы/обзоры с ценами)
         heads = _re.findall(r"##\s*\[([^\]]{12,90})\]", md)[:5]
         if heads:
-            out.append("[Агрегаторы/обзоры]\n" + "\n".join(f"  • {h}" for h in heads))
+            out.append(i18n.t("agent.price_aggregators", items="\n".join(f"  • {h}" for h in heads)))
 
     if not out:
-        return "Все каналы цен временно недоступны. Сообщи пользователю честно: рыночные витрины блокируют серверные IP."
+        return i18n.t("agent.price_all_unavailable")
     return "\n\n".join(out[:20])
 
 
@@ -413,14 +412,6 @@ def _needs_salvage(content: str, prompt: str, user_id: int) -> bool:
     return projectish or has_ws
 
 
-_SALVAGE_MSG = (
-    "Ты выдал код текстом — так нельзя. Примени его САМ через files: "
-    "save/append частями по ~1200 символов в нужные файлы (если что-то уже применено — "
-    "только недостающее). Затем верни короткое подтверждение и список файлов. "
-    "БЕЗ кода в ответе и без инструкций пользователю."
-)
-
-
 def _gdrive_creds():
     """Креды Drive из привязки. Возвращает (credentials, folder_id) или (None, текст_ошибки)."""
     global _gdrive_creds_cache
@@ -430,7 +421,7 @@ def _gdrive_creds():
     folder = get_user_setting(_agent_user, "gdrive_folder")
     sa_raw = get_user_setting(_agent_user, "gdrive_sa_json")
     if not sa_raw or not folder:
-        return None, "Google Drive не привязан: /services -> Google Drive -> «Войти через Google» (один клик)."
+        return None, i18n.t("agent.drive_unlinked")
     import json as _json
     cache = _gdrive_creds_cache
     if cache and cache[2] == folder and cache[0] > _t.time() + 60 and _t.time() < cache[0]:
@@ -447,7 +438,7 @@ def _gdrive_creds():
         _gdrive_creds_cache = (getattr(creds, "expiry", None).timestamp() if getattr(creds, "expiry", None) else _t.time() + 3000, creds, folder)
         return creds, folder
     except Exception as e:
-        return None, f"Ключ Drive не работает ({type(e).__name__}: {str(e)[:120]}). Перепривяжи: /services."
+        return None, i18n.t("agent.drive_key_invalid", error=f"{type(e).__name__}: {str(e)[:120]}")
 
 
 _oauth_tok_cache: dict[int, tuple[float, str]] = {}
@@ -478,7 +469,7 @@ def _drive_bearer() -> tuple[str | None, str | None]:
             if tok:
                 _oauth_tok_cache[_agent_user] = (time.time() + int(j.get("expires_in", 3600)), tok)
                 return tok, None
-        return None, "OAuth Google не обновился (HTTP " + str(r.status_code) + "). Перепривяжи: /services."
+        return None, i18n.t("agent.drive_oauth_failed", status=r.status_code)
     creds, err = _gdrive_creds()
     if creds is None:
         return None, err
@@ -511,12 +502,12 @@ def _t_gdrive(args: dict) -> str:
                 headers=H, timeout=30,
             )
             if r.status_code != 200:
-                return f"Drive list: HTTP {r.status_code} ({r.text[:120]})"
+                return i18n.t("agent.drive_list_http", status=r.status_code, error=r.text[:120])
             items = r.json().get("files", [])
             if not items:
-                return "Папка пуста."
+                return i18n.t("agent.drive_empty_folder")
             return "\n".join(
-                f"• {i['name']} ({i.get('mimeType','').split('.')[-1][:20]}, {i.get('size','?')} Б) id={i['id']}"
+                f"• {i['name']} ({i.get('mimeType','').split('.')[-1][:20]}, {i.get('size','?')} {i18n.t('common.byte')}) id={i['id']}"
                 for i in items
             )
 
@@ -535,9 +526,9 @@ def _t_gdrive(args: dict) -> str:
                 timeout=60,
             )
             if r.status_code not in (200, 201):
-                return f"Drive upload: HTTP {r.status_code} ({r.text[:150]})"
+                return i18n.t("agent.drive_upload_http", status=r.status_code, error=r.text[:150])
             j = r.json()
-            return f"Загружено: {j.get('name')} → {j.get('webViewLink', 'https://drive.google.com/file/d/' + j.get('id','') + '/view')}"
+            return i18n.t("agent.drive_uploaded", name=j.get("name"), url=j.get("webViewLink", "https://drive.google.com/file/d/" + j.get("id", "") + "/view"))
 
         if action == "read":
             fid = (args.get("file_id") or "").strip()
@@ -553,7 +544,7 @@ def _t_gdrive(args: dict) -> str:
                 )
                 items = r.json().get("files", [])
                 if not items:
-                    return "Файл не найден. Используй action=list чтобы увидеть id."
+                    return i18n.t("agent.drive_file_not_found")
                 fid = items[0]["id"]
             r = httpx.get(
                 f"https://www.googleapis.com/drive/v3/files/{fid}",
@@ -561,12 +552,12 @@ def _t_gdrive(args: dict) -> str:
                 headers=H, timeout=30, follow_redirects=True,
             )
             if r.status_code != 200:
-                return f"Drive read: HTTP {r.status_code} ({r.text[:120]})"
+                return i18n.t("agent.drive_read_http", status=r.status_code, error=r.text[:120])
             txt = r.text[:8000]
-            return f"Содержимое (первые {len(txt)} символов):\n{txt}"
+            return i18n.t("agent.drive_content", count=len(txt), text=txt)
     except Exception as e:
-        return f"Ошибка Drive: {type(e).__name__}: {str(e)[:150]}"
-    return "Действия: list, upload (name=, content=), read (name= или file_id=)"
+        return i18n.t("agent.drive_error", error=f"{type(e).__name__}: {str(e)[:150]}")
+    return i18n.t("agent.drive_actions")
 
 
 WORKSPACE = Path("/data/workspace") if Path("/data").is_dir() else Path("workspace")
@@ -578,7 +569,7 @@ def _ws_path(user_id: int, rel: str) -> Path:
     rel = (rel or "").strip().lstrip("/")
     p = (base / rel).resolve()
     if not str(p).startswith(str(base.resolve())):
-        raise ValueError("путь вне рабочей папки")
+        raise ValueError(i18n.t("agent.path_outside"))
     return p
 
 
@@ -590,44 +581,44 @@ def _t_files(args: dict) -> str:
     try:
         target = _ws_path(_agent_user, rel)
     except ValueError as e:
-        return f"Запрещённый путь: {e}"
+        return i18n.t("agent.forbidden_path", error=str(e))
     try:
         if action == "save":
             content = str(args.get("content", ""))
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
-            return f"Сохранено: {rel} ({len(content)} символов)"
+            return i18n.t("agent.file_saved", path=rel, count=len(content))
         if action == "append":
             content = str(args.get("content", ""))
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.is_file():
-                return f"Файла нет — сначала save: {rel}"
+                return i18n.t("agent.append_missing", path=rel)
             with open(target, "a", encoding="utf-8") as fh:
                 fh.write(content)
-            return f"Дописано: {rel} (+{len(content)} символов, всего {target.stat().st_size})"
+            return i18n.t("agent.appended", path=rel, count=len(content), total=target.stat().st_size)
         if action == "list":
             base = WORKSPACE / str(_agent_user)
             if not base.exists():
-                return "Рабочая папка пуста."
+                return i18n.t("agent.workspace_empty")
             items = sorted(base.rglob("*"))
             files = [f for f in items if f.is_file()]
             if not files:
-                return "Рабочая папка пуста."
+                return i18n.t("agent.workspace_empty")
             return "\n".join(
-                f"  {str(f.relative_to(base))} ({f.stat().st_size} Б)" for f in files[:25]
+                f"  {str(f.relative_to(base))} ({f.stat().st_size} {i18n.t('common.byte')})" for f in files[:25]
             )
         if action == "read":
             if not target.is_file():
-                return f"Файла нет: {rel}. Сначала action=list."
+                return i18n.t("agent.file_missing_generic", path=rel)
             return f"=== {rel} ===\n" + target.read_text(encoding="utf-8", errors="replace")[:6000]
         if action == "delete":
             if target.is_file():
                 target.unlink()
-                return f"Удалено: {rel}"
-            return f"Файла нет: {rel}"
+                return i18n.t("agent.file_deleted", path=rel)
+            return i18n.t("agent.file_missing_short", path=rel)
     except Exception as e:
-        return f"Ошибка files: {type(e).__name__}: {str(e)[:150]}"
-    return "Действия: save (path=, content=), append (path=, content=), list, read (path=), delete (path=)"
+        return i18n.t("agent.files_error", error=f"{type(e).__name__}: {str(e)[:150]}")
+    return i18n.t("agent.files_actions")
 
 
 def _t_deep_research(args: dict) -> str:
@@ -637,10 +628,10 @@ def _t_deep_research(args: dict) -> str:
 
     _dr_calls += 1
     if _dr_calls > 2:
-        return "ЛИМИТ: deep_research уже вызывался дважды. Синтезируй финальный ответ из полученных заметок прямо сейчас."
+        return i18n.t("agent.deep_limit")
     query = (args.get("query") or "").strip()
     if not query:
-        return "Нужен query."
+        return i18n.t("agent.query_required")
     try:
         try:
             max_src = min(max(2, int(args.get("max_sources", 3))), 3)
@@ -649,7 +640,7 @@ def _t_deep_research(args: dict) -> str:
         fut = asyncio.run_coroutine_threadsafe(web_research(query, max_sources=max_src), _loop)
         return fut.result(timeout=75)
     except Exception as e:
-        return f"deep_research не удался ({type(e).__name__}): попробуй web_search или позже."
+        return i18n.t("agent.deep_failed", error=type(e).__name__)
 
 
 def _t_docs(args: dict) -> str:
@@ -658,11 +649,11 @@ def _t_docs(args: dict) -> str:
     if action == "list":
         items = db.list_docs(_agent_user)
         if not items:
-            return "Документов нет — пользователь может прислать PDF/DOCX/TXT в чат."
-        return "\n".join(f"  id={i['id']} · {i['name']} ({i['size'] // 1024} КБ, {i['created_at'][:10]})" for i in items)
+            return i18n.t("agent.docs_empty")
+        return "\n".join(f"  id={i['id']} · {i['name']} ({i['size'] // 1024} {i18n.t('common.kb')}, {i['created_at'][:10]})" for i in items)
     doc = db.get_doc(_agent_user, doc_id=args.get("doc_id"), name=args.get("name", ""))
     if not doc:
-        return "Документ не найден. action=list покажет доступные."
+        return i18n.t("agent.doc_not_found")
     return f"=== {doc['name']} (id={doc['id']}) ===\n" + doc["text"][:8000]
 
 
@@ -671,7 +662,7 @@ def _t_draw_image(args: dict) -> str:
     prompt = (args.get("prompt") or "").strip()[:600]
     name = (args.get("name") or "image.jpg").strip()
     if not prompt:
-        return "Нужен prompt."
+        return i18n.t("agent.prompt_required")
     if not any(name.lower().endswith(e) for e in (".jpg", ".jpeg", ".png")):
         name += ".jpg"
     from providers.qwen import create_image
@@ -683,9 +674,9 @@ def _t_draw_image(args: dict) -> str:
         target = _ws_path(_agent_user, rel)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(img_bytes)
-        return f"Картинка готова ({model}): {rel} ({len(img_bytes) // 1024} КБ). Юзер заберёт через /files."
+        return i18n.t("agent.image_ready", model=model, path=rel, size=len(img_bytes) // 1024, unit=i18n.t("common.kb"))
     except Exception as e:
-        return f"Ошибка draw_image: {type(e).__name__}: {str(e)[:150]}"
+        return i18n.t("agent.draw_error", error=f"{type(e).__name__}: {str(e)[:150]}")
 
 
 TOOLS_SPEC = [
@@ -788,12 +779,35 @@ SYSTEM = (
     "ссылок; НЕ дублируй поиск web_fetch других поисковиков (вернут капчу). Если deep_research вернул «ИСТОЧНИКОВ НЕ НАЙДЕНО» — НЕ повторяй поиск и НЕ брутфорси: "
     "сразу дай честный финальный ответ «в открытых источниках не нашёл» + готовые ссылки для "
     "ручного поиска (ya.ru, google.com с запросом в кавычках). "
-    "Отвечай на русском, кратко "
+    "Отвечай на языке, указанном в правиле LANGUAGE RULE, кратко "
     "по шагам: что сделал, что получилось. Не выдумывай результаты инструментов.\n"
     "Если задача — сделать сайт/бота/приложение: собери полный код файлами, "
     "проверь ключевые куски запуском run_python, выдай файлы с именами и полным "
     "содержимым в ответе."
 )
+
+
+def _system_prompt() -> str:
+    language = i18n.current_language()
+    if language == "en":
+        return SYSTEM_EN
+    if language == "zh":
+        return SYSTEM_ZH
+    return SYSTEM
+
+
+def _tools_spec() -> list[dict]:
+    if i18n.current_language() == "ru":
+        return TOOLS_SPEC
+    import copy
+
+    specs = copy.deepcopy(TOOLS_SPEC)
+    for spec in specs:
+        function = spec.get("function") or {}
+        name = function.get("name", "")
+        function["description"] = i18n.t(f"agent.tool_desc.{name}")
+    return specs
+
 
 # ================================================================== ЦИКЛ
 
@@ -831,7 +845,27 @@ def set_context(loop: asyncio.AbstractEventLoop, user_id: int) -> None:
     _agent_user = user_id
 
 
+def _answer_language_instruction() -> str:
+    language = i18n.current_language()
+    if language == "en":
+        return "LANGUAGE RULE: Always give the final answer in English, including summaries and tool-result explanations."
+    if language == "zh":
+        return "语言规则：最终回复、摘要和工具结果说明始终使用简体中文。"
+    return "ЯЗЫКОВОЕ ПРАВИЛО: всегда давай финальный ответ по-русски, включая итоги и пояснения результатов инструментов."
+
+
 async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -> tuple[str, list[str]]:
+    """Run the agent with the saved per-user language in every nested pipeline."""
+    try:
+        saved = db.get_user_language(user_id)
+    except Exception:
+        saved = None
+    language = i18n.normalize(saved or i18n.current_language())
+    with i18n.use_language(language):
+        return await _run_agent(prompt, history, tier, user_id)
+
+
+async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -> tuple[str, list[str]]:
     """Агентный цикл. Возвращает (финальный ответ, лог шагов для показа)."""
     set_context(asyncio.get_running_loop(), user_id)
     user_mem = ""
@@ -839,7 +873,8 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
         user_mem = db.get_memory(user_id)
     except Exception:
         pass
-    system_full = SYSTEM + (f"\n\nЧто ты помнишь о пользователе (учитывай, но не цитируй целиком):\n{user_mem}" if user_mem else "")
+    language_instruction = _answer_language_instruction()
+    system_full = _system_prompt() + (("\n\n" + language_instruction) if language_instruction else "") + (("\n\n" + i18n.t("agent.memory_context", memory=user_mem)) if user_mem else "")
     messages: list[dict] = (
         [{"role": "system", "content": system_full}]
         + [
@@ -870,7 +905,7 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
             for attempt in range(3):  # 424/таймауты шлюза — ретраим
                 try:
                     r = await client.post(
-                        url, json={"model": model, "messages": messages, "tools": TOOLS_SPEC},
+                        url, json={"model": model, "messages": messages, "tools": _tools_spec()},
                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                         timeout=75,
                     )
@@ -887,12 +922,12 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
             if data is None:
                 # шлюз стабильно болеет → переключаемся на следующий провайдер пула
                 prov_fail(prov_label)
-                prov_track(prov_label, model, ok=False, err="3 попытки без ответа")
+                prov_track(prov_label, model, ok=False, err=i18n.t("agent.no_response"))
                 nxt = [r for r in healthy_chain(tier) if r[3] != prov_label]
                 if nxt and time.monotonic() < deadline - 20:
                     base, key, model, prov_label = nxt[0]
                     url = f"{base}/chat/completions"
-                    steps_log.append(f"🔀 провайдер {prov_label} заболел — переключился на резервный")
+                    steps_log.append(i18n.t("agent.provider_fallback", provider=prov_label))
                     continue
                 break  # резервов нет или время вышло → форс-финал с накопленным
             prov_ok(prov_label)
@@ -913,14 +948,12 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
                         extra_used += 4
                         deadline += 90
                         messages.append({"role": "assistant", "content": content})
-                        messages.append({"role": "user", "content": _SALVAGE_MSG})
-                        steps_log.append("🛠 код был выдан текстом — применяю через files")
+                        messages.append({"role": "user", "content": i18n.t("agent.salvage")})
+                        steps_log.append(i18n.t("agent.code_via_files"))
                         continue
                     return content, steps_log
                 # модель вернула пустоту — дожимаем финальным запросом
-                messages.append({"role": "user", "content": (
-                    "Дай финальный текстовый ответ без вызова инструментов: что сделано и результат."
-                )})
+                messages.append({"role": "user", "content": i18n.t("agent.final_text_request")})
                 r2 = await client.post(
                     url, json={"model": model, "messages": messages[-24:]},
                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -929,7 +962,7 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
                     c2 = (r2.json()["choices"][0]["message"].get("content") or "").strip()
                     if c2:
                         return c2, steps_log
-                return "Не смог сформировать итог — попробуй переформулировать задачу или разбить её.", steps_log
+                return i18n.t("agent.final_failed"), steps_log
 
             messages.append(msg)
             if time.monotonic() > deadline - 45:
@@ -938,12 +971,9 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tc.get("id", ""),
-                        "content": "(время задачи истекло — инструмент не выполнен)",
+                        "content": i18n.t("agent.tool_timeout"),
                     })
-                messages.append({"role": "user", "content": (
-                    "Время задачи истекает — БОЛЬШЕ вызовов инструментов не делай. "
-                    "Дай финальный ответ из того, что уже выяснил (цитаты + источники, если есть)."
-                )})
+                messages.append({"role": "user", "content": i18n.t("agent.time_up")})
                 continue
             for tc in tool_calls[:4]:
                 fn = tc["function"]["name"]
@@ -956,14 +986,22 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
                 executor = _EXECUTORS.get(fn)
                 try:
                     if executor is None:
-                        result = "Неизвестный инструмент"
+                        result = i18n.t("agent.unknown_tool")
                     elif asyncio.iscoroutinefunction(executor):
                         result = await executor(args)
                     else:
                         result = await asyncio.to_thread(executor, args)
                 except Exception as e:
-                    result = f"Ошибка инструмента: {type(e).__name__}: {str(e)[:200]}"
-                steps_log.append(f"{fn}({', '.join(f'{k}={str(v)[:40]}' for k, v in list(args.items())[:2])}) → {result[:80]}… ({time.monotonic()-t0:.1f}с)" if result else fn)
+                    result = i18n.t("agent.tool_error", error=f"{type(e).__name__}: {str(e)[:200]}")
+                steps_log.append(
+                    i18n.t(
+                        "agent.tool_step",
+                        call=f"{fn}({', '.join(f'{k}={str(v)[:40]}' for k, v in list(args.items())[:2])})",
+                        result=result[:80],
+                        seconds=f"{time.monotonic() - t0:.1f}",
+                    )
+                    if result else fn
+                )
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
@@ -971,19 +1009,13 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
                 })
 
     # лимит шагов: финальный вызов БЕЗ инструментов — модель обязана подвести итог
-    forced_msg = (
-        "Шаги/время исчерпаны. Сформируй финальный ответ из того, что уже выяснил: "
-        "что сделал, какие результаты получил, какие источники недоступны и почему. "
-        "Без вызовов инструментов."
-    )
+    forced_msg = i18n.t("agent.forced_final")
     # чистый дайджест: system + задача + результаты инструментов (без tool-структуры — не упадёт 422)
     facts = [m["content"][:400] for m in messages if m.get("role") == "tool"][-8:]
     digest_msgs = [
-        {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": (
-            f"Задача: {prompt}\n\nРезультаты выполненных шагов:\n"
-            + "\n---\n".join(facts)
-            + "\n\n" + forced_msg
+        {"role": "system", "content": _system_prompt() + (("\n\n" + language_instruction) if language_instruction else "")},
+        {"role": "user", "content": i18n.t(
+            "agent.digest_prompt", prompt=prompt, facts="\n---\n".join(facts), forced=forced_msg
         )},
     ]
     for attempt in range(2):
@@ -1003,7 +1035,6 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
             log.warning("forced final error: %s", e)
         await asyncio.sleep(4)
     return (
-        "Не смог довести задачу до конца в отведённые шаги (источники данных сейчас "
-        "жёстко лимитируют серверные запросы). Попробуй позже или разбей задачу.",
+        i18n.t("agent.steps_exhausted"),
         steps_log,
     )

@@ -11,6 +11,7 @@ from aiogram.enums import ParseMode
 import config
 import db
 import webapp
+import commands as command_menu
 from handlers import AccessGate, router
 
 
@@ -35,43 +36,25 @@ async def main():
 
     # Шапка бота: список команд (MenuButtonWebApp прятал его — решено вернуть команды).
     # Панель чатов открывается кнопкой «📜 История» в главном меню.
-    from aiogram.types import (
-        BotCommand,
-        BotCommandScopeAllPrivateChats,
-        BotCommandScopeChat,
-        MenuButtonDefault,
-    )
+    from aiogram.types import MenuButtonDefault
 
     try:
         await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
     except Exception as e:
         logging.warning("set_chat_menu_button(default) не удался: %s", e)
 
-    base_cmds = [
-        BotCommand(command="start", description="🚀 Запуск / главное меню"),
-        BotCommand(command="new", description="🆕 Новый чат"),
-        BotCommand(command="cancel", description="✕ Отменить действие"),
-        BotCommand(command="files", description="📁 Файлы"),
-        BotCommand(command="memory", description="🧠 Память"),
-        BotCommand(command="export", description="📤 Экспорт чата"),
-    ]
-    admin_cmds = base_cmds + [
-        BotCommand(command="services", description="🔗 Сервисы"),
-        BotCommand(command="stats", description="📊 Статистика"),
-        BotCommand(command="tokens", description="🎟 Остаток токенов"),
-        BotCommand(command="apis", description="🔗 Пул нейросетей"),
-        BotCommand(command="keys", description="🔑 Лимиты по ключам"),
-        BotCommand(command="tiers", description="📊 Лимиты по уровням"),
-        BotCommand(command="sys", description="🖥 Системный статус"),
-        BotCommand(command="invite", description="✉️ Пригласить"),
-    ]
+    # The global menu is only a fallback for unknown users. Each known user gets
+    # a chat-scoped menu in their saved language; developer/admin commands stay
+    # Russian and include the administrative commands.
     try:
-        await bot.set_my_commands(base_cmds, scope=BotCommandScopeAllPrivateChats())
-        for aid in config.ADMIN_IDS:
-            await bot.set_my_commands(admin_cmds, scope=BotCommandScopeChat(chat_id=aid))
-        logging.info("Список команд зарегистрирован (default + admin)")
+        # Preserve the original Russian UI for legacy users until they choose
+        # another language.  Never silently switch the global menu to English.
+        await command_menu.register_command_menus(
+            bot, db.all_user_ids(), db.get_user_language
+        )
+        logging.info("Command menus registered for the default scope and saved users")
     except Exception as e:
-        logging.warning("set_my_commands не удался: %s", e)
+        logging.warning("set_my_commands failed: %s", e)
 
     # Мини-приложение: HTTP-сервер на PORT (если задан PUBLIC_URL)
     runner = None

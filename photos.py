@@ -59,3 +59,30 @@ def render_photos(escaped_content: str, url_prefix: str) -> str:
         rf"<img class='photo' loading='lazy' src='{url_prefix}/photo/\1'>",
         escaped_content,
     )
+
+
+def render_history_labels(escaped_content: str, language: str | None = None) -> str:
+    """Localize only the bot's internal history markers at display time.
+
+    The stored message remains byte-for-byte unchanged.  Valid photo markers
+    should be passed through :func:`render_photos` first; this function handles
+    the remaining agent/document/photo labels without touching message text.
+    """
+    import i18n
+
+    if not escaped_content:
+        return escaped_content
+    for raw, key in (
+        ("[агент]", "history.agent_marker"),
+        ("[фото]", "history.photo_marker"),
+    ):
+        if escaped_content.startswith(raw):
+            return i18n.t(key, language) + escaped_content[len(raw):]
+    match = re.match(r"^\[(фото|картинка):([^\]]*)\]", escaped_content)
+    if match:
+        key = "history.photo_with_id" if match.group(1) == "фото" else "history.image_with_id"
+        return i18n.t(key, language, id=match.group(2)) + escaped_content[match.end():]
+    match = re.match(r"^\[документ:\s*([^\]]*)\]\s?", escaped_content)
+    if match:
+        return i18n.t("history.document_marker", language, name=match.group(1)) + escaped_content[match.end():]
+    return escaped_content

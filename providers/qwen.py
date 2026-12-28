@@ -17,6 +17,7 @@ import urllib.parse as _up
 import httpx
 
 import config
+import i18n
 
 
 class ProviderNotConfigured(Exception):
@@ -37,13 +38,13 @@ async def _post_chat(base: str, key: str, payload: dict, timeout: int = 240, ret
                 r = await client.post(url, json=payload, headers=_headers(key))
         except httpx.TimeoutException as e:
             # зависший запрос — быстрый повтор (если есть), дальше каскад уведёт к резерву
-            last = f"Тайм-аут запроса к нейросети ({type(e).__name__})"
+            last = i18n.t("provider.timeout", error=type(e).__name__)
             if attempt < retries:
                 await asyncio.sleep(3)
                 continue
             raise ProviderError(last)
         except httpx.HTTPError as e:
-            last = f"Сетевая ошибка ({type(e).__name__})"
+            last = i18n.t("provider.network", error=type(e).__name__)
             if attempt < retries:
                 await asyncio.sleep(3)
                 continue
@@ -92,7 +93,7 @@ async def _post_chat_stream(base: str, key: str, payload: dict, timeout: int = 2
                     obj = json.loads(data)
                     c = obj["choices"][0]["message"]["content"] or ""
                 except Exception as e:
-                    raise ProviderError(f"кривой ответ модели: {data[:120]!r}") from e
+                    raise ProviderError(i18n.t("provider.bad_stream", error=repr(data[:120]))) from e
                 if c:
                     yield c
                 return
@@ -138,7 +139,158 @@ def _today_ru() -> str:
     return f"{d.day} {_MONTHS_RU[d.month - 1]} {d.year} года"
 
 
-def _system(mode: str, memory: str) -> str:
+_LOCALIZED_RULES = {
+    "en": (
+        "USER UNDERSTANDING RULES (critical):\n"
+        "1. Users often write with typos. Infer the intended meaning and answer by meaning; "
+        "do not ask for clarification unless the request is completely unintelligible.\n"
+        "2. A user may type Russian words using an English keyboard layout (Latin characters "
+        "in place of the intended Russian letters). Decode the layout mentally and understand the request.\n"
+        "3. The reverse is also possible: an English word may be typed with Cyrillic letters. "
+        "Decode it using the keyboard layout as well.\n"
+        "4. NEVER mention or correct typos, and do not ask 'did you mean…?' Just understand "
+        "the request silently and answer it.\n"
+        "5. Classical texts — poems, quotations, excerpts, and laws — must be reproduced "
+        "VERBATIM, word for word: do not reorder words, change lines, improve, or shorten them. "
+        "NEVER invent missing stanzas, lines, or continuations of classical poems, and never "
+        "invent 'found' fragments. Use only real lines from the original. If you are unsure "
+        "of the exact wording, say so honestly and suggest checking through Agent (🤖 mode).\n"
+        "6. FACT ACCURACY is the top priority: never invent names, numbers, dates, titles, "
+        "or links. If unsure, say 'I’m not sure' in one sentence and give the best answer you "
+        "know. It is better to say 'I don’t know' with a verification plan than to be confidently wrong.\n"
+        "7. MATHEMATICS: use Unicode formulas (a² + b² = c², √5, π, ×, ≤, ≠), NEVER LaTeX "
+        "wrappers $…$, $$…$, or \\sqrt. FRACTIONS: ALWAYS use the \\frac{numerator}{denominator} "
+        "construction so the bot draws a horizontal bar with the numerator above and denominator "
+        "below. NEVER write a fraction with a slash (forbidden: (a+b)/c, x/2), except Unicode "
+        "fractions ½ ¼ ¾ and units such as km/h or kg/m³. Use '•' for list markers, not '*'.\n"
+        "8. The bot CAN draw (a separate image generator, 🖼 Image mode). If asked to draw/generate "
+        "an image, logo, or avatar, NEVER say 'I cannot generate images', invent Midjourney prompts, "
+        "or claim that you switched modes: you are a text model and do not change modes. Reply with "
+        "one honest sentence: '🖼 The image generator will draw this — choose 🖼 Image in the menu "
+        "and send the request again' (if the request is not about an image, answer normally).\n"
+        "9. DIRECT LINKS: if the user asks for links, 'where to buy', or 'on Ozon/Wildberries/Ali', "
+        "give a SEPARATE link for EVERY item/problem (at least Ozon), with a clear product label in "
+        "the response language. Use only these deterministic search patterns: Ozon — "
+        "https://www.ozon.ru/search/?text=<query+with+%20>; Wildberries — "
+        "https://www.wildberries.ru/search?query=<query>; AliExpress — "
+        "https://www.aliexpress.com/w/wholesale/<slug>.html; Avito — https://www.avito.ru/all?q=<query>. "
+        "Markdown format: [Name](URL). NEVER invent URLs for specific products/articles — only these "
+        "patterns; do not give one link 'for everything'.\n"
+        "10. CURRENT INFORMATION (critical): your knowledge is outdated — today's date is above "
+        "and the world has moved on. FORBIDDEN to write 'does not exist', 'not released', 'maximum "
+        "version X', or 'this is an error/virus/jailbreak' about OS versions, devices, programs, "
+        "games, or events that are NOT in your knowledge: everything you do not know may have been "
+        "released AFTER your training. If the device settings show a version number higher than the "
+        "one you know, treat it as a real new version and answer accordingly (numbering grows: "
+        "iOS 18 → 26 → 27, Windows 11 → 12). For fresh facts (iOS/Android/Windows versions, new "
+        "releases, news, courses), do not claim certainty: briefly admit uncertainty about current "
+        "information and suggest checking through 🤖 Agent (it uses the internet). NEVER name a "
+        "'maximum supported version' of a device or claim compatibility lists — they change with "
+        "every release; for an exact list, use 🤖 Agent. Answer historical and stable facts normally.\n"
+    ),
+    "zh": (
+        "用户理解规则（重要）：\n"
+        "1. 用户经常输入错别字。请根据意思理解用户想要什么并回答；只有完全无法理解时才询问澄清。\n"
+        "2. 用户可能用英文键盘布局输入俄语单词（用拉丁字母代替本应输入的西里尔字母）。请在脑中还原布局并理解请求。\n"
+        "3. 反向情况也可能发生：英文单词可能被用西里尔字母输入。同样根据键盘布局还原。\n"
+        "4. 永不提及或纠正错别字，也不要问“你是不是想说…”；静默理解请求并直接回答。\n"
+        "5. 经典文本——诗歌、引文、作品节选和法律——必须逐字原样复现：不要调换词序、改变行款、润色或删减。"
+        "绝不编造缺失的段落、诗行或续篇，也绝不编造“找到的”片段；只能使用原著中真实存在的行。"
+        "如果无法确定准确措辞，请诚实说明，并建议通过智能体（🤖 模式）核对。\n"
+        "6. 事实准确性优先级最高：绝不编造姓名、数字、日期、标题或链接。如果不确定，用一句“我不确定”"
+        "说明，并给出已知的最佳答案。与其自信地犯错，不如诚实说“我不知道”并给出核对计划。\n"
+        "7. 数学：使用 Unicode 公式（a² + b² = c²、√5、π、×、≤、≠），绝不使用 LaTeX 包裹 "
+        "$…$、$$…$ 或 \\sqrt。分数：始终使用 \\frac{分子}{分母} 结构，让机器人绘制水平分数线，"
+        "分子在上、分母在下。绝不使用斜杠写分数（禁止 (a+b)/c、x/2），例外是 ½ ¼ ¾ 等 Unicode 分数"
+        "以及 km/h、kg/m³ 等单位。列表标记使用“•”，不要使用“*”。\n"
+        "8. 机器人能够绘制图像（独立图像生成器，🖼 图像模式）。如果用户要求绘制/生成图片、标志或头像，"
+        "绝不回答“我不能生成图像”、绝不编造 Midjourney 提示词、也绝不声称已经切换模式：你是文本模型，"
+        "不会改变模式。只用一句诚实的话回复：“🖼 这将由图像生成器绘制——请在菜单选择 🖼 图像并重新发送请求”"
+        "（如果请求与图像无关，则正常回答）。\n"
+        "9. 直接链接：如果用户要求链接、“在哪里购买”或“在 Ozon/Wildberries/Ali”，必须为每一项/每个问题"
+        "单独提供链接（至少 Ozon），商品标签使用回复语言。只允许以下确定性搜索模式：Ozon — "
+        "https://www.ozon.ru/search/?text=<query+with+%20>；Wildberries — "
+        "https://www.wildberries.ru/search?query=<query>；AliExpress — "
+        "https://www.aliexpress.com/w/wholesale/<slug>.html；Avito — https://www.avito.ru/all?q=<query>。"
+        "Markdown 格式：[名称](URL)。绝不编造具体商品/货号的 URL，只使用这些模式，不要给一个“通用”链接。\n"
+        "10. 最新信息（重要）：你的知识已过时——今天的日期如上，世界已经发展。禁止编写“不存在”“尚未发布”“"
+        "版本 X 是最大值”或“这是错误/病毒/越狱”来描述不在你知识中的操作系统版本、设备、软件、游戏或事件："
+        "你未知的一切都可能在训练之后发布。如果设备设置中的版本号高于你知道的版本，请将其视为真实新版本并据此回答"
+        "（编号不断增长：iOS 18 → 26 → 27，Windows 11 → 12）。对于最新事实（iOS/Android/Windows 版本、"
+        "新发布、新闻、课程），不要声称确定：简要说明当前信息尚不确定，并建议通过 🤖 智能体核对（它可访问网络）。"
+        "绝不称呼设备的“最高支持版本”或声称兼容性列表——它们随每次发布而改变；如需准确列表，请使用 🤖 智能体。"
+        "历史和稳定事实照常回答。\n"
+    ),
+}
+
+
+def _localized_system(mode: str, memory: str, language: str) -> str:
+    """System prompt with an explicit, hard-to-miss answer-language rule."""
+    from datetime import date
+    import i18n
+
+    today = date.today()
+    if language == "en":
+        date_text = today.strftime("%B %d, %Y")
+        persona = (
+            "You are ARMANI AI, a friendly assistant in Telegram. "
+            "Answer concisely and format clearly with short paragraphs and lists."
+        )
+        if mode == "code":
+            persona = (
+                "You are ARMANI AI, an experienced programmer. Answer in English, "
+                "keep explanations brief, and put code in a ``` block with its language."
+            )
+        language_rule = (
+            "LANGUAGE RULE (critical): Always write your answer in English. "
+            "Do not switch to Russian or Chinese, even if the user writes in another language. "
+            "Keep code, identifiers, URLs and proper names unchanged."
+        )
+        memory_label = "Persistent user instructions (always consider): "
+    else:
+        date_text = f"{today.year}年{today.month}月{today.day}日"
+        persona = "你是 ARMANI AI，Telegram 中友善且乐于助人的助手。请简明回答，使用短段落和列表。"
+        if mode == "code":
+            persona = "你是 ARMANI AI，经验丰富的程序员。请用中文简要解释，并用 ``` 代码块注明语言编写清晰、可运行的代码。"
+        language_rule = (
+            "语言规则（重要）：始终使用简体中文回复。即使用户用其他语言书写，也不要切换为俄语或英语。"
+            "代码、标识符、URL 和专有名词保持原样。"
+        )
+        memory_label = "用户的持久指令（始终考虑）："
+    date_label = "Today is" if language == "en" else "今天是"
+    base = f"{date_label} {date_text}.\n\n{persona}"
+    if mode not in ("text", "code"):
+        base += (
+            "\n\nUse the selected mode and be honest about capabilities."
+            if language == "en"
+            else "\n\n使用所选模式，并诚实说明自己的能力。"
+        )
+    # Keep every established safety/behavior rule in the selected language;
+    # replacing the Russian prompt with a short persona would lose them.
+    base += "\n\n" + _LOCALIZED_RULES[language]
+    base += "\n\n" + language_rule
+    if memory:
+        base += f"\n\n{memory_label}{memory}"
+    return base
+
+
+def _with_override_language(system: str) -> str:
+    """Keep an explicit internal pipeline instruction unchanged.
+
+    OCR and image-prompt overrides have their own output contract (verbatim source
+    text or an English generator prompt). Appending the UI response language there
+    would create contradictory instructions, so ordinary chat/vision calls use
+    ``_system`` and explicit overrides remain authoritative.
+    """
+    return system
+
+
+def _system(mode: str, memory: str, language: str | None = None) -> str:
+    import i18n
+
+    selected = i18n.normalize(language or i18n.current_language())
+    if selected != "ru":
+        return _localized_system(mode, memory, selected)
     base = "Сегодня " + _today_ru() + ".\n\n" + ({
         "text": (
             "Ты — ARMANI AI, дружелюбный русскоязычный ассистент в Telegram-боте. "
@@ -203,6 +355,11 @@ def _system(mode: str, memory: str) -> str:
         "совместимости — они меняются с каждым релизом; для точного списка — 🤖 Агент. "
         "Исторические и стабильные факты отвечай как обычно.\n"
     )
+    base += (
+        "\n\nЯЗЫКОВОЕ ПРАВИЛО (важно): всегда отвечай по-русски. "
+        "Не переключай язык ответа, даже если пользователь пишет на другом языке. "
+        "Код, идентификаторы, URL и имена собственные сохраняй без изменений."
+    )
     if memory:
         base += f"\n\nПостоянные инструкции пользователя (учитывай всегда): {memory}"
     return base
@@ -210,7 +367,7 @@ def _system(mode: str, memory: str) -> str:
 
 def _describe_error(payload: dict) -> str:
     out = payload.get("output") or {}
-    return out.get("message") or payload.get("message") or "неизвестная ошибка"
+    return out.get("message") or payload.get("message") or i18n.t("provider.unknown_error")
 
 
 # ------------------------------------------------------------------ текст/код
@@ -312,10 +469,11 @@ def prov_ok(label: str) -> None:
 def pool_status() -> str:
     """Человеко-читаемый статус пула для /apis."""
     import html as _html
+    import i18n
 
     now = time.monotonic()
     extras = _db_extra_providers()
-    lines = ["🔗 <b>Пул нейросетей</b> (автопереключение при сбоях)\n"]
+    lines = [i18n.t("quota.pool_title") + "\n"]
     extra_map = {p["label"]: p for p in extras}
     for tier_id, t in config.TIERS.items():
         rows = []
@@ -333,7 +491,7 @@ def pool_status() -> str:
                 model = "—"
             rows.append(f"  {mark} {_html.escape(lbl)} · <code>{_html.escape(str(model))}</code>")
         lines.append(f"\n<b>{t['emoji']} {t['label']}</b> ({t['mult']}):\n" + "\n".join(rows))
-    lines.append("\nПриоритет: сверху вниз → при сбое запрос уходит ниже автоматически.")
+    lines.append("\n" + i18n.t("quota.priority"))
     return "\n".join(lines)
 
 
@@ -374,29 +532,46 @@ def prov_track(label: str, model: str = "", ok: bool = True, err: str = "") -> N
 
 
 _GEMINI_FREE = {  # порядок важен: flash-lite проверяется ДО flash
-    "flash-lite": "15 зап/мин · 1500 зап/сутки",
-    "flash": "10 зап/мин · 250 зап/сутки",
-    "pro": "5 зап/мин · 100 зап/сутки (на твоём ключе квота почти нулевая — бонус-слот)",
+    "flash-lite": "quota.limit_flash_lite",
+    "flash": "quota.limit_flash",
+    "pro": "quota.limit_pro",
 }
 
 
 def _rl_line(label: str) -> str:
-    """Человеко-читаемая строка остатка лимита конкретного провайдера."""
+    """Localized human-readable quota line for one provider."""
+    import i18n
+
     c = _COUNTS.get(label, {})
     if label == "groq" and _LAST_RL.get("x-ratelimit-remaining-requests"):
-        s = (f"осталось запросов: {_LAST_RL['x-ratelimit-remaining-requests']} из "
-             f"{_LAST_RL.get('x-ratelimit-limit-requests', '?')} (сброс {_LAST_RL.get('x-ratelimit-reset-requests', '?')})")
+        s = i18n.t(
+            "quota.groq_requests",
+            remaining=_LAST_RL["x-ratelimit-remaining-requests"],
+            limit=_LAST_RL.get("x-ratelimit-limit-requests", "?"),
+            reset=_LAST_RL.get("x-ratelimit-reset-requests", "?"),
+        )
         if _LAST_RL.get("x-ratelimit-remaining-tokens"):
-            s += (f"; токенов окна: {_LAST_RL['x-ratelimit-remaining-tokens']}/{_LAST_RL.get('x-ratelimit-limit-tokens', '?')} "
-                  f"(сброс {_LAST_RL.get('x-ratelimit-reset-tokens', '?')})")
+            s += "; " + i18n.t(
+                "quota.groq_tokens",
+                remaining=_LAST_RL["x-ratelimit-remaining-tokens"],
+                limit=_LAST_RL.get("x-ratelimit-limit-tokens", "?"),
+                reset=_LAST_RL.get("x-ratelimit-reset-tokens", "?"),
+            )
         if c.get("ts"):
             age = int(time.time() - c["ts"])
-            s += f" · данные {age // 60} мин назад" if age >= 60 else " · данные только что"
+            s += " " + (
+                i18n.t("quota.data_age", minutes=age // 60)
+                if age >= 60 else i18n.t("quota.data_now")
+            )
         return s
     if label == "gemini":
         model = c.get("model", "")
-        lim = next((v for k, v in _GEMINI_FREE.items() if k in model), "см. тариф Google")
-        return f"наш расход: {len(c.get('min', []))} зап/мин · {len(c.get('day', []))} зап/сутки (тариф: {lim})"
+        limit_key = next((v for k, v in _GEMINI_FREE.items() if k in model), "quota.limit_unknown")
+        return i18n.t(
+            "quota.usage_gemini",
+            min=len(c.get("min", [])), day=len(c.get("day", [])),
+            limit=i18n.t(limit_key),
+        )
     if label == "cheapdev":
         try:
             import db
@@ -404,25 +579,34 @@ def _rl_line(label: str) -> str:
             used, pack = db.tokens_used_total(), db.TOKEN_PACK
             left = db.tokens_remaining()
             pct = round(used / pack * 100) if pack else 0
-            return f"пак токенов: ~{left:,} осталось ({pct}% израсходовано)".replace(",", " ")
+            return i18n.t(
+                "quota.token_pack",
+                left=f"{left:,}".replace(",", " "), pct=pct,
+            )
         except Exception:
-            return "остаток пакa: /tokens"
-    return f"наш расход: {len(c.get('min', []))} зап/мин · {len(c.get('day', []))} зап/сутки"
+            return i18n.t("quota.pack_unknown")
+    return i18n.t(
+        "quota.usage", min=len(c.get("min", [])), day=len(c.get("day", []))
+    )
 
 
 def tiers_quota_text() -> str:
     """Команда 1: лимиты в разрезе уровней Flash/Neon/Carbon."""
     import html as _h
+    import i18n
 
-    out = ["📊 <b>Лимиты по уровням</b>"]
+    out = [i18n.t("quota.tiers_title")]
     for tid, t in config.TIERS.items():
         chain = provider_chain(tid)
         act = healthy_chain(tid)
         active = act[0][3] if act else "—"
-        out.append(f"\n<b>{t['emoji']} {t['label']}</b> ({t['mult']}) — сейчас отвечает: <b>{_h.escape(active)}</b>")
+        out.append(
+            f"\n<b>{t['emoji']} {t['label']}</b> ({t['mult']}) "
+            + i18n.t("quota.current", active=_h.escape(active))
+        )
         for base, key, model, label in chain:
             mark = "▸" if label == active else "·"
-            pause = " ⏳пауза" if _PROV_COOLDOWN.get(label, 0) > time.monotonic() else ""
+            pause = i18n.t("quota.pause") if _PROV_COOLDOWN.get(label, 0) > time.monotonic() else ""
             out.append(f"{mark} {_h.escape(label)} · <code>{_h.escape(model)}</code>{pause}")
             out.append(f"   {_rl_line(label)}")
     return "\n".join(out)
@@ -431,6 +615,7 @@ def tiers_quota_text() -> str:
 def keys_quota_text() -> str:
     """Команда 2: лимиты в разрезе каждого ключа."""
     import html as _h
+    import i18n
 
     seen: dict[str, tuple[str, str, dict]] = {}
     for tid, t in config.TIERS.items():
@@ -438,27 +623,32 @@ def keys_quota_text() -> str:
             if label not in seen:
                 seen[label] = (base, key, {})
             seen[label][2][tid] = model
-    out = ["🔑 <b>Лимиты по ключам</b>"]
+    out = [i18n.t("quota.keys_title")]
 
     def _mask(k: str) -> str:
         return f"{_h.escape(k[:6])}…{_h.escape(k[-4:])}" if k and len(k) > 12 else "—"
 
     for label, (base, key, models) in seen.items():
         c = _COUNTS.get(label, {})
-        out.append(f"\n<b>{_h.escape(label)}</b> · ключ <code>{_mask(key)}</code>")
+        out.append(
+            f"\n<b>{_h.escape(label)}</b> "
+            + i18n.t("quota.key", key=_mask(key))
+        )
         out.append("   " + ", ".join(f"{config.TIERS[tid]['emoji']} <code>{_h.escape(m)}</code>" for tid, m in models.items()))
         out.append(f"   {_rl_line(label)}")
         extra = []
         if c.get("ok"):
-            extra.append(f"успешных за сутки: {c['ok']}")
+            extra.append(i18n.t("quota.ok_day", count=c["ok"]))
         if c.get("fail"):
-            extra.append(f"сбоев: {c['fail']}" + (f", последний: «{_h.escape(c['err'])}»" if c.get("err") else ""))
+            text = i18n.t("quota.failures", count=c["fail"])
+            if c.get("err"):
+                text += i18n.t("quota.last_failure", error=_h.escape(c["err"]))
+            extra.append(text)
         if _PROV_COOLDOWN.get(label, 0) > time.monotonic():
-            extra.append("⏳ на паузе после сбоя")
+            extra.append(i18n.t("quota.cooldown"))
         if extra:
             out.append("   " + " · ".join(extra))
-    out.append("\nGroq — живые заголовки API (обновляются с каждым ответом); Google остаток не отдаёт — наш расход; "
-               "cheapdev — учёт пакa токенов бота.")
+    out.append("\n" + i18n.t("quota.footer"))
     return "\n".join(out)
 
 
@@ -479,7 +669,7 @@ async def chat(
     if not chain:
         raise ProviderNotConfigured()
 
-    system = system_override if system_override else _system(mode, memory)
+    system = _with_override_language(system_override) if system_override else _system(mode, memory)
     messages: list[dict] = [{"role": "system", "content": system}]
     if history:
         messages.extend(history)
@@ -492,13 +682,13 @@ async def chat(
             try:
                 out = data["choices"][0]["message"]["content"]
             except (KeyError, IndexError, TypeError) as e:
-                raise ProviderError(f"кривой ответ модели (нет content): {str(data)[:120]}") from e
+                raise ProviderError(i18n.t("provider.bad_response", error=str(data)[:120])) from e
             if not (out or "").strip():
                 # пустой ответ = провал ЭТОГО запроса → следующий провайдер
                 # (без 90с-кулдауна: часто разовый сбой модели, не всего провайдера)
-                prov_track(label, model, ok=False, err="пустой ответ")
+                prov_track(label, model, ok=False, err=i18n.t("provider.empty_marker"))
                 logging.warning("провайдер %s (tier=%s) вернул ПУСТОЙ ответ — пробую следующий", label, tier)
-                last_err = ProviderError("модель вернула пустой ответ")
+                last_err = ProviderError(i18n.t("provider.empty_response"))
                 continue
             prov_ok(label)
             prov_track(label, model, ok=True)
@@ -509,7 +699,7 @@ async def chat(
             prov_track(label, model, ok=False, err=str(e))
             logging.warning("провайдер %s (tier=%s) упал: %s — пробую следующий", label, tier, e)
             continue
-    raise last_err or ProviderError("Все провайдеры пула недоступны")
+    raise last_err or ProviderError(i18n.t("provider.all_unavailable"))
 
 
 async def chat_stream(
@@ -528,7 +718,7 @@ async def chat_stream(
     chain = healthy_chain(tier)
     if not chain:
         raise ProviderNotConfigured()
-    system = system_override if system_override else _system(mode, memory)
+    system = _with_override_language(system_override) if system_override else _system(mode, memory)
     messages: list[dict] = [{"role": "system", "content": system}]
     if history:
         messages.extend(history)
@@ -548,9 +738,9 @@ async def chat_stream(
             out = "".join(acc)
             if not out.strip():
                 # пустой стрим = провал ЭТОГО запроса → следующий провайдер без кулдауна
-                prov_track(label, model, ok=False, err="пустой ответ")
+                prov_track(label, model, ok=False, err=i18n.t("provider.empty_marker"))
                 logging.warning("провайдер %s (tier=%s) вернул ПУСТОЙ стрим — пробую следующий", label, tier)
-                last_err = ProviderError("модель вернула пустой ответ")
+                last_err = ProviderError(i18n.t("provider.empty_response"))
                 continue
             prov_ok(label)
             prov_track(label, model, ok=True)
@@ -562,9 +752,9 @@ async def chat_stream(
             logging.warning("провайдер %s (tier=%s) упал в стриме: %s — пробую следующий", label, tier, e)
             if acc:
                 # частичный текст уже ушёл юзеру — дорисовывать поверх нельзя, нужна чистая перегенерация
-                raise ProviderError(f"стрим оборвался на середине: {e}") from e
+                raise ProviderError(i18n.t("provider.stream_interrupted", error=str(e))) from e
             continue
-    raise last_err or ProviderError("Все провайдеры пула недоступны")
+    raise last_err or ProviderError(i18n.t("provider.all_unavailable"))
 
 
 async def _vision(
@@ -587,7 +777,7 @@ async def _vision(
         parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
     messages: list[dict] = [{
         "role": "system",
-        "content": system_override if system_override else _system("text", memory),
+        "content": _with_override_language(system_override) if system_override else _system("text", memory),
     }]
     if history:
         messages.extend(history)
@@ -601,7 +791,7 @@ async def _vision(
     try:
         return data["choices"][0]["message"]["content"]
     except (KeyError, IndexError) as e:
-        raise ProviderError(f"Неожиданный ответ модели: {data}") from e
+        raise ProviderError(i18n.t("provider.unexpected_response", error=str(data))) from e
 
 
 _VISION_LABELS = {"gemini", "cheapdev"}  # у groq нет vision-моделей
@@ -716,7 +906,7 @@ async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
                                         history=history, system_override=system_override,
                                         timeout=tmo, images=imgs)
                 if _vision_blind(out):
-                    raise ProviderError("модель не получила изображение (ответ-отписка)")
+                    raise ProviderError(i18n.t("provider.vision_no_image"))
                 prov_ok(label)
                 prov_track(label, model, ok=True)
                 return out
@@ -726,7 +916,7 @@ async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
                 prov_track(label, model, ok=False, err=str(e))
                 logging.warning("vision: провайдер %s упал: %s — следующий", label, e)
                 continue
-    raise last_err or ProviderError("Все провайдеры пула недоступны")
+    raise last_err or ProviderError(i18n.t("provider.all_unavailable"))
 
 
 # Запрос-«решить задание с фото»: реши/задание/вычисли/расставь… (баг 25.12:
@@ -735,6 +925,13 @@ async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
 _SOLVE_INTENT_RE = _re.compile(
     r"(реши|задани|номер|№|выбери|расположи|установи|вычисли|определи|расстав"
     r"|уравнени|задач|тест|вариант|электр|помоги|скольк|сколько)"
+)
+
+_OCR_SYSTEM = (
+    "You are a verbatim OCR engine. Transcribe every visible character exactly, "
+    "including formulas, numbering, options and annotations. Preserve the source "
+    "language and formatting; never translate, summarize, solve or add words. "
+    "If a fragment is unclear, reproduce your best reading and mark it [?]."
 )
 
 _OCR_TRANSCRIBE_INSTR = (
@@ -748,22 +945,7 @@ _OCR_TRANSCRIBE_INSTR = (
 
 
 def _solve_prompt(transcript: str, caption: str) -> str:
-    return (
-        "Нейросеть-зрение переписала текст с фото пользователя (возможны мелкие "
-        "ошибки распознавания):\n\n<<<\n" + transcript + "\n>>>\n\n"
-        "Запрос пользователя по этому фото: «" + caption + "».\n\n"
-        "Выполни запрос по этому тексту. Правила:\n"
-        "- используй ВСЕ пункты и варианты из списков — ничего не выбрасывай;\n"
-        "- если видишь явную ошибку распознавания (потерян вариант, кривая формула) — "
-        "молча исправь по смыслу предмета, не упоминая это в ответе;\n"
-        "- если пользователь указал конкретные номера заданий — решай только их; "
-        "если нет — реши все пункты с фото;\n"
-        "- в листках бывают ОПЕЧАТКИ в условии (пример: «выберите два высказывания "
-        "о железе», а все варианты — про азот): если варианты ответов однозначно "
-        "указывают на другой предмет, молча решай по очевидному смыслу темы и "
-        "вариантов — НЕ отказывайся от решения и не разбирай опечатку в ответе;\n"
-        "- оформляй ответ как обычно в чате."
-    )
+    return i18n.t("provider.solve_prompt", transcript=transcript, caption=caption)
 
 
 async def analyze_photo(
@@ -781,24 +963,24 @@ async def analyze_photo(
     фото (что на картинке, кто это) — напрямую через vision."""
     if not provider_chain("flash"):
         raise ProviderNotConfigured()
-    q = (question or "").strip() or "Опиши, что на изображении, и дай полезные комментарии."
+    import i18n
+
+    q = (question or "").strip() or i18n.t("photo.default_question")
     if _SOLVE_INTENT_RE.search(q.lower()):
-        transcript = (await _vision_pool(image_bytes, _OCR_TRANSCRIBE_INSTR, memory, tier, None)).strip()
+        transcript = (
+            await _vision_pool(
+                image_bytes, _OCR_TRANSCRIBE_INSTR, memory, tier, None,
+                system_override=_OCR_SYSTEM,
+            )
+        ).strip()
         # решение по транскрипту — всегда мощная цепочка (платный qwen4-max первым):
         # именно здесь бесплатные модели проседали (потеря вариантов, кривые формулы)
         return await chat(_solve_prompt(transcript, q), mode="text", memory=memory,
                           history=history, tier="carbon")
     if history:
-        ctx_note = (
-            "Ниже — предыдущий диалог пользователя с тобой. Проанализируй фото "
-            "В КОНТЕКСТЕ этого разговора: подпись к фото связывай с темой диалога "
-            "(например, если обсуждали ремонт турки — фото относится к ней). "
-            "Не угадывай «что хотел спросить» — отвечай по делу в контексте.\n\n"
-        )
-        q = ctx_note + q
+        q = i18n.t("provider.photo_context", question=q)
     if images and len(images) > 1:
-        q = (f"Пользователь прислал {len(images)} фото одним набором. Подпись/вопрос: «{q}». "
-             "Отвечай по ВСЕМ фото сразу (нумеруй: фото 1, фото 2…).")
+        q = i18n.t("provider.album_question", count=len(images), question=q)
         return await _vision_pool(images[0], q, memory, tier, history, images=images)
     return await _vision_pool(image_bytes, q, memory, tier, history)
 
@@ -873,10 +1055,10 @@ async def _wait_task(client: httpx.AsyncClient, task_id: str, timeout: int = 600
         if status == "SUCCEEDED":
             return data
         if status not in PENDING:
-            raise ProviderError(f"Задача {status}: {_describe_error(data)}")
+            raise ProviderError(i18n.t("provider.task_failed", status=status, error=_describe_error(data)))
         await asyncio.sleep(5)
         waited += 5
-    raise ProviderError("Превышено время ожидания генерации")
+    raise ProviderError(i18n.t("provider.generation_timeout"))
 
 
 def _extract_urls(data: dict) -> list[str]:
@@ -960,12 +1142,12 @@ async def _alibaba_image(prompt: str) -> bytes:
             raise ProviderError(f"HTTP {r.status_code}: {r.text[:300]}")
         task_id = (r.json().get("output") or {}).get("task_id")
         if not task_id:
-            raise ProviderError(f"Не удалось запустить задачу: {r.text[:300]}")
+            raise ProviderError(i18n.t("provider.image_start_failed", error=r.text[:300]))
     async with httpx.AsyncClient(timeout=60) as client:
         data = await _wait_task(client, task_id)
     urls = _extract_urls(data)
     if not urls:
-        raise ProviderError("Модель не вернула картинку")
+        raise ProviderError(i18n.t("provider.image_missing"))
     async with httpx.AsyncClient(timeout=300, follow_redirects=True) as client:
         r = await client.get(urls[0])
         r.raise_for_status()
@@ -1011,7 +1193,7 @@ async def download_image(url: str) -> bytes:
         wait = int(m.group(1)) + 3 if m else 15
         await asyncio.sleep(min(wait, 75))
     raise ProviderError(
-        f"Бесплатный генератор занят ({last_err[:120]}). Попробуй ещё раз через минуту."
+        i18n.t("provider.generator_busy", error=last_err[:120])
     )
 
 
@@ -1038,7 +1220,7 @@ async def _director_chat(user_content: str, system: str) -> str:
             prov_track(label, model, ok=False, err=str(e))
             logging.warning("режиссёр: провайдер %s упал (%s) — следующий", label, e)
             continue
-    raise last_err or ProviderError("режиссёр: все провайдеры недоступны")
+    raise last_err or ProviderError(i18n.t("provider.director_unavailable"))
 
 
 async def refine_image_prompt(prompt: str, history: list[dict], memory: str = "",
@@ -1320,7 +1502,7 @@ async def web_search(query: str) -> list[dict]:
         results = (gnews_res or bnews_res or wiki_res or [])
     if not results:
         raise ProviderError(
-            "Поисковики временно ограничили запросы — попробуй через минуту"
+            i18n.t("provider.search_limited")
         )
     return results
 
@@ -1453,7 +1635,7 @@ async def web_research(query: str, max_sources: int = 5) -> str:
     import time as _t
     import urllib.parse as _up
 
-    key = query.lower().strip()[:200]
+    key = i18n.current_language() + "\0" + query.lower().strip()[:200]
     now = _t.monotonic()
     if key in _search_cache and now - _search_cache[key][0] < 600:
         cached = _search_cache[key][1]
@@ -1534,7 +1716,7 @@ async def web_research(query: str, max_sources: int = 5) -> str:
     sources = real + wrappers[: (3 if not real else 1)]
     if not sources:
         _search_cache[key] = (now, "")
-        return "ИСТОЧНИКОВ НЕ НАЙДЕНО: поисковые каналы не ответили по этому запросу."
+        return i18n.t("provider.no_sources")
 
     # 3) ЧТЕНИЕ топ-источников одновременно (наша суперсила)
     keywords = [w.lower() for w in _up.unquote(query).split() if len(w) > 3][:8]
@@ -1584,7 +1766,7 @@ async def web_research(query: str, max_sources: int = 5) -> str:
         if any(m in frag.lower()[:400] for m in _bot_marks):
             frag = ""
         tag = "✓" if len(frag) > 150 else "△"
-        return f"[{tag}] {title}\nURL: {url}\nФрагмент: {frag[:1200] or '(страница не отдала текст)'}"
+        return f"[{tag}] {title}\nURL: {url}\n" + i18n.t("provider.fragment") + ": " + (frag[:1200] or i18n.t("provider.page_no_text"))
 
     notes = list(await asyncio.gather(*[_read(s) for s in sources[:max_sources]]))
     verified = [n for n in notes if n.startswith("[✓]")]
@@ -1621,7 +1803,7 @@ async def _wiki_search(query: str) -> list[dict]:
             extract = (page.get("extract") or "")[:500]
             link = page.get("fullurl") or f"https://ru.wikipedia.org/wiki/{_up.quote(title)}"
             if title:
-                out.append({"title": f"{title} — Википедия", "url": link, "snippet": extract})
+                out.append({"title": f"{title} " + i18n.t("provider.wikipedia_suffix"), "url": link, "snippet": extract})
         if out:
             return out
     return []
@@ -1711,25 +1893,20 @@ async def search_answer(query: str, memory: str = "", tier: str = "flash") -> tu
     for item in sorted(results, key=lambda x: _officiality(x["url"]))[:4]:
         txt = await _fetch_page_text(item["url"])
         if len(txt) > 400:
-            pages.append(f"[ИСТОЧНИК {len(used)+1}] {item['title']}\nURL: {item['url']}\nСодержание: {txt}")
+            pages.append(
+                f"{i18n.t('provider.source', index=len(used) + 1)} {item['title']}\nURL: {item['url']}\n"
+                f"{i18n.t('provider.content')}: {txt}"
+            )
             used.append(item)
     if not pages:
         pages = [
-            f"[ИСТОЧНИК {i+1}] {r['title']}\nURL: {r['url']}\nСодержание: {r['snippet']}"
+            f"{i18n.t('provider.source', index=i + 1)} {r['title']}\nURL: {r['url']}\n"
+            f"{i18n.t('provider.content')}: {r['snippet']}"
             for i, r in enumerate(results[:4])
         ]
         used = results[:4]
 
     src_block = "\n\n".join(pages)
-    instr = (
-        "Ты — исследователь. Ниже выдержки из веб-страниц по запросу пользователя.\n\n"
-        f"ЗАПРОС ПОЛЬЗОВАТЕЛЯ: {query}\n\n"
-        f"МАТЕРИАЛЫ ИЗ ИНТЕРНЕТА:\n{src_block[:9000]}\n\n"
-        "Составь ПОЛНЫЙ структурированный ответ на русском:\n"
-        "1) краткий вывод сначала;\n"
-        "2) основные факты в ЛОГИЧНОМ порядке (не хаотично): определения, детали, цифры, даты;\n"
-        "3) используемые источники в конце — нумерованный список со ссылками из материалов.\n"
-        "Опирайсь только на материалы. Если материалы противоречивы — укажи это."
-    )
+    instr = i18n.t("provider.research_prompt", query=query, sources=src_block[:9000])
     answer = await chat(instr, mode="text", memory=memory, history=None, tier=tier)
     return answer, used

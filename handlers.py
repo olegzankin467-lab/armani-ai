@@ -38,6 +38,8 @@ from aiogram.types import Update as TgUpdate
 import agent as agent_mod
 import config
 import db
+import i18n
+import memory as memory_mod
 import photos
 import db_helpers
 from providers import (
@@ -58,10 +60,6 @@ router = Router()
 
 class Wait(StatesGroup):
     prompt = State()
-
-
-class Memory(StatesGroup):
-    input = State()
 
 
 class ChatRename(StatesGroup):
@@ -92,32 +90,89 @@ def _is_admin(user_id: int) -> bool:
     return user_id in config.ADMIN_IDS
 
 
-class AccessGate(BaseMiddleware):
-    """Приватный режим: чужие апдейты молча игнорируются (токены не тратятся).
+def _capture_profile(user) -> None:
+    """Сохранить актуальные публичные поля Telegram-профиля пользователя."""
+    if user is None or getattr(user, "is_bot", False) or getattr(user, "id", None) is None:
+        return
+    try:
+        db.update_profile(
+            user.id,
+            username=getattr(user, "username", None),
+            first_name=getattr(user, "first_name", None),
+            last_name=getattr(user, "last_name", None),
+        )
+    except Exception as exc:
+        log.warning("profile capture failed: %s", exc)
 
-    Пропускаются: админы, одобренные (/allow или код-приглашение),
-    и только /start у чужих — чтобы они могли ввести код.
+
+FIRST_LANGUAGE_TEXT = i18n.FIRST_LANGUAGE_TEXT
+
+
+def _is_language_update(event: TgUpdate) -> bool:
+    message = getattr(event, "message", None)
+    if message is not None:
+        text = (getattr(message, "text", None) or "").strip()
+        command = text.split(maxsplit=1)[0].split("@", 1)[0].casefold() if text else ""
+        return command in {"/start", "/language"}
+    callback = getattr(event, "callback_query", None)
+    if callback is not None:
+        data = getattr(callback, "data", None) or ""
+        return data == "language" or data.startswith("lang:")
+    return False
+
+
+async def _first_language_prompt(event: TgUpdate) -> None:
+    """Ask for the mandatory choice without assuming a language yet."""
+    message = getattr(event, "message", None)
+    callback = getattr(event, "callback_query", None)
+    if message is not None:
+        await message.answer(FIRST_LANGUAGE_TEXT, reply_markup=language_keyboard())
+    elif callback is not None:
+        await callback.answer()
+        if getattr(callback, "message", None) is not None:
+            await callback.message.answer(FIRST_LANGUAGE_TEXT, reply_markup=language_keyboard())
+
+
+class AccessGate(BaseMiddleware):
+    """Private access gate plus the mandatory first-entry language choice.
+
+    Foreign users are silently ignored in private mode (tokens are not spent).
+    Approved/admin users must choose RU, EN or ZH before any other action;
+    /start, /language and the language callbacks remain available.
     """
 
     async def __call__(self, handler, event: TgUpdate, data):
-        if config.ACCESS_MODE != "private":
-            return await handler(event, data)
         obj = (
             event.message
+            or getattr(event, "edited_message", None)
             or event.callback_query
             or event.my_chat_member
             or event.pre_checkout_query
             or event.chat_join_request
         )
         user = getattr(obj, "from_user", None)
-        if user is None:
+        _capture_profile(user)
+        language = db.get_user_language(user.id) if user is not None else None
+        with i18n.use_language(language or "ru"):
+            if user is None:
+                return await handler(event, data)
+            message = getattr(event, "message", None)
+            if message is not None and not any(
+                getattr(message, field, None)
+                for field in ("text", "caption", "photo", "document", "voice", "audio", "video", "sticker", "animation")
+            ):
+                # Service/malformed updates have no user-facing content to gate.
+                return await handler(event, data)
+            allowed = _is_admin(user.id) or db.is_approved(user.id)
+            if config.ACCESS_MODE == "private" and not allowed:
+                # A foreign user may only use /start to redeem an invitation.
+                if message and (message.text or "").startswith("/start"):
+                    return await handler(event, data)
+                return
+            if not i18n.is_supported(language) and not _is_language_update(event):
+                await _first_language_prompt(event)
+                return
             return await handler(event, data)
-        if _is_admin(user.id) or db.is_approved(user.id):
-            return await handler(event, data)
-        # чужой: пропускаем только /start (ввод кода-приглашения)
-        if event.message and (event.message.text or "").startswith("/start"):
-            return await handler(event, data)
-        return  # всё остальное молча игнорируем
 
 
 
@@ -130,7 +185,7 @@ def norm_tier(model_in_db: str) -> str:
 
 # ------------------------------------------------------------------ клавиатуры
 
-UNNAMED_TITLES = ("New chat", "Мой чат")
+UNNAMED_TITLES = ("New chat", "Новый чат", "Мой чат", "My chat", "我的聊天")
 
 
 def _is_unnamed(title: str) -> bool:
@@ -144,13 +199,12 @@ async def _autoname_chat(user_id: int, prompt: str):
         chat_row = db.get_chat(chat_id)
         if not chat_row or not _is_unnamed(chat_row["title"]):
             return
-        name = await chat(
-            "Придумай очень короткое и точное название для этого диалога (2–4 слова). "
-            "Только название: без кавычек, без точки в конце. "
-            "Примеры: «Поиск о Роналду», «Рецепт пирога», «Код для C#».\n\n"
-            f"Первое сообщение пользователя: {prompt[:500]}",
-            mode="text", memory="", history=None, tier="flash",
-        )
+        language = _language_for(user_id) or i18n.current_language()
+        with i18n.use_language(language):
+            name = await chat(
+                _tr("chat.autoname_prompt", language, prompt=prompt[:500]),
+                mode="text", memory="", history=None, tier="flash",
+            )
         name = name.strip().strip('\"«»„““').splitlines()[0][:60]
         if name:
             db.rename_chat(user_id, chat_id, name)
@@ -158,34 +212,72 @@ async def _autoname_chat(user_id: int, prompt: str):
         pass  # имя не критично — останется New chat
 
 
-def return_kb() -> InlineKeyboardMarkup:
+def _tr(key: str, language: str | None = None, **kwargs) -> str:
+    return i18n.t(key, language, **kwargs)
+
+
+def _language_for(user_id: int) -> str | None:
+    try:
+        return db.get_user_language(user_id)
+    except Exception:
+        return None
+
+
+async def _refresh_command_menu(owner, user_id: int, language: str) -> None:
+    """Keep Telegram's per-user command menu in the same language as the UI."""
+    bot = getattr(owner, "bot", None)
+    if bot is None:
+        bot = getattr(getattr(owner, "message", None), "bot", None)
+    if bot is None:
+        return
+    try:
+        from commands import set_user_commands
+
+        await set_user_commands(bot, user_id, language)
+    except Exception as exc:
+        log.warning("command menu language refresh failed: %s", exc)
+
+
+def language_keyboard(current: str | None = None) -> InlineKeyboardMarkup:
+    """Native-language labels make the first choice understandable to everyone."""
+    rows = []
+    for code in i18n.SUPPORTED:
+        mark = "✓ " if current == code else ""
+        rows.append([InlineKeyboardButton(
+            text=f"{mark}{i18n.LANGUAGES[code]['emoji']} {i18n.LANGUAGES[code]['name']}",
+            callback_data=f"lang:{code}",
+        )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def return_kb(language: str | None = None) -> InlineKeyboardMarkup:
     """Кнопка возврата в меню — под подсказками."""
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="↩️ В меню", callback_data="menu")
+        InlineKeyboardButton(text=_tr("common.back", language), callback_data="menu")
     ]])
 
 
-def main_menu() -> InlineKeyboardMarkup:
+def main_menu(language: str | None = None) -> InlineKeyboardMarkup:
     """Главное меню: широкие стандартные кнопки Telegram, без декоративных перегрузок."""
     history_button = (
         InlineKeyboardButton(
-            text="🗂 История",
-            web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp"),
+            text=_tr("menu.history", language),
+            web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp?lang={i18n.normalize(language or i18n.current_language())}"),
         )
         if config.WEBAPP_READY and config.PUBLIC_URL
-        else InlineKeyboardButton(text="🗂 История", callback_data="history")
+        else InlineKeyboardButton(text=_tr("menu.history", language), callback_data="history")
     )
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="💬 Текст", callback_data="mode:text")],
-            [InlineKeyboardButton(text="💻 Код", callback_data="mode:code")],
-            [InlineKeyboardButton(text="🎨 Картинка", callback_data="mode:image")],
-            [InlineKeyboardButton(text="🤖 Агент", callback_data="mode:agent")],
-            [InlineKeyboardButton(text="⚙️ Модель", callback_data="models")],
+            [InlineKeyboardButton(text=_tr("menu.text", language), callback_data="mode:text")],
+            [InlineKeyboardButton(text=_tr("menu.code", language), callback_data="mode:code")],
+            [InlineKeyboardButton(text=_tr("menu.image", language), callback_data="mode:image")],
+            [InlineKeyboardButton(text=_tr("menu.agent", language), callback_data="mode:agent")],
+            [InlineKeyboardButton(text=_tr("menu.model", language), callback_data="models")],
+            [InlineKeyboardButton(text=_tr("menu.language", language), callback_data="language")],
             [history_button],
-            [InlineKeyboardButton(text="🧠 Память", callback_data="meminfo")],
-            [InlineKeyboardButton(text="📁 Файлы", callback_data="filesui")],
-            [InlineKeyboardButton(text="🔗 Сервисы", callback_data="svcopen")],
+            [InlineKeyboardButton(text=_tr("menu.files", language), callback_data="filesui")],
+            [InlineKeyboardButton(text=_tr("menu.services", language), callback_data="svcopen")],
         ]
     )
 
@@ -196,7 +288,7 @@ def _tier_menu_parts(tier: str) -> tuple[dict, str, str]:
     return t, t["emoji"], t.get("menu_mult", t["mult"])
 
 
-def models_keyboard(current: str) -> InlineKeyboardMarkup:
+def models_keyboard(current: str, language: str | None = None) -> InlineKeyboardMarkup:
     rows = []
     for key in config.TIERS:
         t, emoji, menu_mult = _tier_menu_parts(key)
@@ -208,36 +300,22 @@ def models_keyboard(current: str) -> InlineKeyboardMarkup:
                 callback_data=f"setmodel:{key}",
             )
         ])
-    rows.append([InlineKeyboardButton(text="↩️ В меню", callback_data="menu")])
+    rows.append([InlineKeyboardButton(text=_tr("common.back", language), callback_data="menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def history_keyboard(user_id: int) -> InlineKeyboardMarkup:
+def history_keyboard(user_id: int, language: str | None = None) -> InlineKeyboardMarkup:
     """Единственный вход к чатам: мини-ап с вкладками (весь менеджмент там)."""
     if config.WEBAPP_READY and config.PUBLIC_URL:
         return InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(
-                text="🗂 История чатов",
-                web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp"),
+                text=_tr("menu.history_chats", language),
+                web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp?lang={i18n.normalize(language or i18n.current_language())}"),
             )
         ]])
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🗂 Чаты недоступны (нет мини-апа)", callback_data="noop")
+        InlineKeyboardButton(text=_tr("menu.unavailable", language), callback_data="noop")
     ]])
-
-
-def memory_keyboard(has_memory: bool) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(text="✏️ Изменить", callback_data="memory_edit")]]
-    if has_memory:
-        rows.append([InlineKeyboardButton(text="🗑 Очистить", callback_data="memory_clear")])
-    rows.append([InlineKeyboardButton(text="↩️ В меню", callback_data="menu")])
-    rows.append([
-        InlineKeyboardButton(
-            text="🗂 История",
-            web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp"),
-        ) if config.WEBAPP_READY and config.PUBLIC_URL else InlineKeyboardButton(text="🗂 История", callback_data="history")
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 _IMAGE_INTENT_RE = re.compile(
@@ -245,7 +323,10 @@ _IMAGE_INTENT_RE = re.compile(
     r"(?<!как )(?<!Как )\b(нарисуй|нарисуйте|нарисовать)\b"
     # остальные глаголы-команды — только рядом с «картинкой/изображением/…»
     r"|\b(сгенерируй|сгенерируйте|создай|создайте|сделай|сделайте|покажи|покажите|хочу|нужна|нужен)\b[^.]{0,60}?"
-    r"\b(картинк|изображени|рисунок|рисов|пейзаж|портрет|логотип|лого\b|аватарк|аватар|аву\b|ава\b|иконк|обои|арт\b|фото)",
+    r"\b(картинк|изображени|рисунок|рисов|пейзаж|портрет|логотип|лого\b|аватарк|аватар|аву\b|ава\b|иконк|обои|арт\b|фото)"
+    r"|\b(draw|generate|create|make|edit|enhance)\b[^.]{0,60}?\b(image|picture|photo|logo|avatar|wallpaper|icon)\b"
+    r"|\b(remove|delete|enhance|upscale)\b[^.]{0,40}?\b(background|photo|image|picture)\b"
+    r"|[画生成图片图像头像]",
     re.I,
 )
 
@@ -286,15 +367,8 @@ async def _bot_avatar_bytes(bot) -> bytes | None:
     return None
 
 
-MODE_INFO = {
-    "text": "💬 Текст\n\nПришли вопрос — отвечу с учётом памяти и контекста чата.",
-    "code": "💻 Код\n\nПришли задачу — напишу код.",
-    "image": "🎨 Картинка\n\nОпиши, что нарисовать.\nИли пришли фото с подписью, что сделать — перерисую.",
-    "agent": "🤖 Агент\n\nАвтономный исполнитель: сам планирует шаги, пишет и проверяет код, "
-             "ищет в интернете, ведёт заметки, работает с GitHub (после привязки).\n\n"
-             "Примеры: «сделай сайт-визитку кофейни», «найди цены на турки и сравни», "
-             "«напиши и протестируй функцию…»",
-}
+# Values are catalog keys; the text itself is always rendered through _tr().
+MODE_INFO = {mode: f"mode.{mode}" for mode in ("text", "code", "image", "agent")}
 
 # ---------------------------------------------------------------- формат ответов
 
@@ -426,8 +500,8 @@ def split_llm_answer(text: str, max_parts: int = 12) -> list[str]:
 
     if len(merged) > max_parts:
         merged = merged[:max_parts]
-        merged[-1] += "\n\n… (ответ сокращён)"
-    return merged or ["(пустой ответ)"]
+        merged[-1] += "\n\n" + _tr("answer.truncated")
+    return merged or [_tr("answer.empty_plain")]
 
 
 def _preview_html(result: str, limit: int = 800) -> str:
@@ -442,13 +516,14 @@ def _preview_html(result: str, limit: int = 800) -> str:
 
 async def _follow_up(message: Message):
     """После ответа — выбор: продолжить / новый чат / панель чатов / меню."""
+    language = _language_for(message.from_user.id) if getattr(message, "from_user", None) else None
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💬 Продолжить", callback_data="follow:stay")],
-        [InlineKeyboardButton(text="➕ Новый чат", callback_data="follow:new")],
-        [InlineKeyboardButton(text="☰ Меню", callback_data="menu")],
+        [InlineKeyboardButton(text=_tr("menu.continue", language), callback_data="follow:stay")],
+        [InlineKeyboardButton(text=_tr("menu.new_chat", language), callback_data="follow:new")],
+        [InlineKeyboardButton(text=_tr("menu.menu", language), callback_data="menu")],
     ])
     try:
-        await message.answer("Что дальше?", reply_markup=kb)
+        await message.answer(_tr("follow.question", language), reply_markup=kb)
     except TelegramBadRequest:
         pass
 
@@ -474,17 +549,11 @@ async def _send_html(message: Message, html_text: str):
 
 
 MODE_EMOJI = {"text": "💬", "code": "💻", "image": "🎨", "agent": "🤖"}
-MODE_LABEL = {
-    "text": "Текст",
-    "code": "Код",
-    "image": "Генерация",
-    "agent": "Агент",
-}
-
-
-def status_line(user_row) -> str:
+def status_line(user_row, language: str | None = None) -> str:
     tier = norm_tier(user_row["model"])
     t = config.TIERS[tier]
+    if language is None and "language" in user_row.keys() and user_row["language"]:
+        language = user_row["language"]
     try:
         chat = db.get_chat(db.get_current_chat(user_row["user_id"]))
         chat_str = chat["title"] if chat else "—"
@@ -494,9 +563,10 @@ def status_line(user_row) -> str:
         mode = user_row["mode"] if "mode" in user_row.keys() else "text"
     except Exception:
         mode = "text"
+    mode_key = mode if mode in ("text", "code", "image", "agent") else "text"
     return (
         f"{t['label']} {t['emoji']} · {chat_str} 📜"
-        f" · {MODE_LABEL.get(mode, 'Текст')} {MODE_EMOJI.get(mode, '💬')}"
+        f" · {_tr('status.' + mode_key, language)} {MODE_EMOJI.get(mode, '💬')}"
     )
 
 
@@ -509,8 +579,9 @@ def eta_seconds(mode: str, tier: str) -> int:
     return int(base)
 
 
-async def run_with_eta(status: Message, coro, total: int, label: str = "⏳ Думаю"):
+async def run_with_eta(status: Message, coro, total: int, label: str | None = None):
     """Вращает статус с обратным отсчётом, пока выполняется генерация."""
+    label = label or _tr("status.thinking")
     task = asyncio.create_task(coro)
     t0 = time.monotonic()
     while True:
@@ -520,9 +591,9 @@ async def run_with_eta(status: Message, coro, total: int, label: str = "⏳ Ду
         elapsed = int(time.monotonic() - t0)
         left = max(0, total - elapsed)
         if left > 0:
-            text = f"{label}… осталось ~{left} с"
+            text = _tr("status.eta_remaining", label=label, seconds=left)
         else:
-            text = f"{label}… финализирую"
+            text = _tr("status.finalizing", label=label)
         try:
             await status.edit_text(text)
         except TelegramBadRequest:
@@ -531,39 +602,85 @@ async def run_with_eta(status: Message, coro, total: int, label: str = "⏳ Ду
 
 # ---------------------------------------------------------------------- старт
 
-@router.message(CommandStart())
+async def _show_language_picker(message: Message, current: str | None = None) -> None:
+    if current and i18n.is_supported(current):
+        text = f"{_tr('language.title', current)}\n{_tr('language.subtitle', current)}"
+        keyboard = language_keyboard(current)
+    else:
+        text = FIRST_LANGUAGE_TEXT
+        keyboard = language_keyboard()
+    await message.answer(text, reply_markup=keyboard)
+
+
+@router.message(Command("language", ignore_case=True))
+async def cmd_language(message: Message, state: FSMContext):
+    """Open the language picker; the next callback applies it immediately."""
+    await state.clear()
+    await _show_language_picker(message, db.get_user_language(message.from_user.id))
+
+
+@router.callback_query(F.data.startswith("lang:"))
+async def cb_language(cb: CallbackQuery, state: FSMContext):
+    code = cb.data.split(":", 1)[1]
+    if not i18n.is_supported(code):
+        await cb.answer(_tr("common.error"), show_alert=True)
+        return
+    uid = cb.from_user.id
+    previous_state = await state.get_data()
+    db.set_language(uid, code)
+    await _refresh_command_menu(cb, uid, code)
+    row = db.ensure_user(uid)
+    await state.clear()
+    await state.set_state(Wait.prompt)
+    await state.update_data(mode=row["mode"] if "mode" in row.keys() else "text")
+    with i18n.use_language(code):
+        changed = _tr("language.changed", code, language=i18n.language_name(code))
+        prefix = _tr("start.invite", code) + "\n" if previous_state.get("access_granted") else ""
+        text = f"{prefix}{changed}\n{status_line(row, code)}\n\n{_tr('menu.choose', code)}"
+        try:
+            await cb.message.edit_text(text, reply_markup=main_menu(code))
+        except TelegramBadRequest:
+            await cb.message.answer(text, reply_markup=main_menu(code))
+    await cb.answer()
+
+
+@router.message(CommandStart(ignore_case=True))
 async def cmd_start(message: Message, state: FSMContext, command: CommandObject):
     await state.clear()
     uid = message.from_user.id
-    # приватный режим: вход только по одноразовой ссылке-приглашению
-    if config.ACCESS_MODE == "private" and not _is_admin(uid):
+    access_granted = False
+    # Приватный режим: только новые/неодобренные пользователи проходят приглашение.
+    if config.ACCESS_MODE == "private" and not _is_admin(uid) and not db.is_approved(uid):
         payload = (command.args or "").strip()
         if payload and db.redeem_invite(payload, uid):
             db.approve_user(uid)
-            await message.answer(
-                "🔑 Приглашение принято — доступ открыт. Добро пожаловать!"
-            )
+            access_granted = True
         elif payload and payload == config.INVITE_CODE:
             db.approve_user(uid)
-            await message.answer("🔑 Код принят — доступ открыт.")
+            access_granted = True
         elif config.ACCESS_SILENT:
             return  # чужой без кода: бот молчит, будто не существует
         else:
-            await message.answer(
-                "🔒 <b>Приватный бот</b>\n\n"
-                "Доступ — по личному приглашению владельца."
-            )
+            await message.answer(i18n.PRIVATE_NOTICE)
             return
+    language = db.get_user_language(uid)
+    if not i18n.is_supported(language):
+        # Language is deliberately the first required step; no chat is created yet.
+        if access_granted:
+            await state.update_data(access_granted=True)
+        await _show_language_picker(message)
+        return
+    await _refresh_command_menu(message, uid, language)
     row = db.ensure_user(uid)
     await message.answer(
-        f"<b>ARMANI AI</b> · привет, {html.escape(message.from_user.first_name or '')}\n"
-        f"{status_line(row)}\n\nВыбери режим:",
-        reply_markup=main_menu(),
+        f"<b>ARMANI AI</b> · {_tr('start.hello', language, name=html.escape(message.from_user.first_name or ''))}\n"
+        f"{status_line(row, language)}\n\n{_tr('menu.choose', language)}",
+        reply_markup=main_menu(language),
     )
 
 
 
-@router.message(Command("new"))
+@router.message(Command("new", ignore_case=True))
 async def cmd_new(message: Message, state: FSMContext):
     cid = db.create_chat(message.from_user.id)
     chat = db.get_chat(cid)
@@ -574,10 +691,10 @@ async def cmd_new(message: Message, state: FSMContext):
     await state.clear()
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
+    language = db.get_user_language(message.from_user.id)
     await message.answer(
-        f"🆕 Новый чат создан: <b>{html.escape(chat['title'])}</b>\n"
-        "Контекст чистый — просто пиши, я в режиме текста.",
-        reply_markup=main_menu(),
+        _tr("new.created", language, title=html.escape(chat["title"])),
+        reply_markup=main_menu(language),
     )
 
 
@@ -614,89 +731,91 @@ def _workspace_files(user_id: int) -> list:
     return sorted([f for f in base.rglob("*") if f.is_file()])[:15]
 
 
-@router.message(Command("files"))
+@router.message(Command("files", ignore_case=True))
 async def cmd_files(message: Message):
     from pathlib import Path as _P
 
+    language = _language_for(message.from_user.id)
     root = _P("/data/workspace") if _P("/data").is_dir() else _P("workspace")
     base = root / str(message.from_user.id)
     files = _workspace_files(message.from_user.id)
     if not files:
-        await message.answer(
-            "📁 Папка агента пуста.\n"
-            "Когда агент создаёт файлы (сайты, код, картинки) — они появляются здесь, "
-            "и их можно забрать кнопками."
-        )
+        await message.answer(_tr("files.empty", language))
         return
     total_kb = sum(f.stat().st_size for f in files) // 1024
     rows = [
-        [InlineKeyboardButton(text="📦 Скачать всё (архив)", callback_data="zipall")],
+        [InlineKeyboardButton(text=_tr("files.download_all", language), callback_data="zipall")],
     ]
     if (base / "index.html").is_file() and config.PUBLIC_URL:
         tok = db_helpers.ensure_site_token(message.from_user.id)
         rows.append([InlineKeyboardButton(
-            text="🌐 Открыть сайт (превью)",
+            text=_tr("files.open_site", language),
             url=f"{config.PUBLIC_URL}/site/{tok}",
         )])
     rows += [
         [InlineKeyboardButton(
-            text=f"📄 {str(f.relative_to(base))} ({f.stat().st_size // 1024} КБ)",
+            text=f"📄 {str(f.relative_to(base))} ({f.stat().st_size // 1024} {_tr('common.kb', language)})",
             callback_data=f"fl:{str(f.relative_to(base))}",
         )]
         for f in files
     ]
-    kb = InlineKeyboardMarkup(inline_keyboard=rows + [[InlineKeyboardButton(text="↩️ В меню", callback_data="menu")]])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows + [[InlineKeyboardButton(text=_tr("common.back", language), callback_data="menu")]])
     await message.answer(
-        f"📁 <b>Файлы агента</b> ({len(files)} шт., {total_kb} КБ)\n"
-        "Нажми на файл — пришлю его сюда:",
+        _tr("files.title", language, count=len(files), size=total_kb),
         reply_markup=kb,
     )
 
 
 @router.callback_query(F.data == "runagent")
 async def cb_runagent(cb: CallbackQuery, state: FSMContext):
+    language = _language_for(cb.from_user.id)
     prompt = db_helpers.get_user_setting(cb.from_user.id, "pending_agent_prompt")
     db_helpers.delete_user_setting(cb.from_user.id, "pending_agent_prompt")
     if not prompt:
-        await cb.answer("Задача не найдена — напиши её заново", show_alert=True)
+        await cb.answer(_tr("agent.task_missing", language), show_alert=True)
         return
     await cb.answer()
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
     row = db.ensure_user(cb.from_user.id)
     tier = norm_tier(row["model"])
-    status: Message = await cb.message.answer(f"🤖 Агент работает… ~{eta_seconds('agent', tier)} с")
-    await _run_agent_task(cb.message, status, prompt, tier, "🤖 Агент работает", uid=cb.from_user.id)
+    label = _tr("agent.working_label", language)
+    status: Message = await cb.message.answer(_tr("agent.working", language, seconds=eta_seconds("agent", tier)))
+    await _run_agent_task(cb.message, status, prompt, tier, label, uid=cb.from_user.id)
 
 
 @router.callback_query(F.data == "noauth")
 async def cb_noauth(cb: CallbackQuery, state: FSMContext):
+    language = _language_for(cb.from_user.id)
     prompt = db_helpers.get_user_setting(cb.from_user.id, "pending_agent_prompt")
     db_helpers.delete_user_setting(cb.from_user.id, "pending_agent_prompt")
     if not prompt:
-        await cb.answer("Задача не найдена — напиши её заново", show_alert=True)
+        await cb.answer(_tr("agent.task_missing", language), show_alert=True)
         return
     await cb.answer()
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
     row = db.ensure_user(cb.from_user.id)
     tier = norm_tier(row["model"])
-    status: Message = await cb.message.answer("⏳ Думаю… ~15 с")
-    await _run_text_task(cb.message, status, prompt, "text", row["memory"], tier, "⏳ Думаю", uid=cb.from_user.id)
+    label = _tr("status.thinking", language)
+    status: Message = await cb.message.answer(_tr("status.eta", language, label=label, seconds=15))
+    await _run_text_task(cb.message, status, prompt, "text", row["memory"], tier, label, uid=cb.from_user.id)
 
 
 @router.callback_query(F.data == "zipall")
 async def cb_zipall(cb: CallbackQuery):
+    language = _language_for(cb.from_user.id)
     data, n, total = await asyncio.to_thread(_build_zip_bytes, cb.from_user.id)
     if data is None:
-        await cb.answer("Папка пуста" if n == 0 else "Слишком большой архив", show_alert=True)
+        key = "files.archive_empty" if n == 0 else "files.archive_large"
+        await cb.answer(_tr(key, language), show_alert=True)
         return
     from aiogram.types import BufferedInputFile
 
     await cb.answer()
     await cb.message.answer_document(
         BufferedInputFile(data, filename="armani-site.zip"),
-        caption=f"📦 Все файлы проекта ({n} шт., {total // 1024} КБ)",
+        caption=_tr("files.archive_caption", language, count=n, size=total // 1024),
     )
 
 
@@ -710,78 +829,44 @@ async def cb_file(cb: CallbackQuery, bot: Bot):
     root = _P("/data/workspace") if _P("/data").is_dir() else _P("workspace")
     f = (root / str(cb.from_user.id) / rel).resolve()
     if not str(f).startswith(str((root / str(cb.from_user.id)).resolve())) or not f.is_file():
-        await cb.answer("Файл не найден", show_alert=True)
+        await cb.answer(_tr("files.not_found", _language_for(cb.from_user.id)), show_alert=True)
         return
     await cb.answer()
     await cb.message.answer_document(FSInputFile(f), caption=f"📄 {rel}")
 
 
-# ------------------------------------------------------- долгосрочная память
-
-def _profile_add(user_id: int, fact: str) -> None:
-    fact = fact.strip().lstrip("•-; ")[:300]
-    if not fact:
-        return
-    cur = db.get_memory(user_id)
-    low_cur = cur.lower()
-    for piece in fact.split(";"):
-        piece = piece.strip()[:300]
-        if piece and piece.lower() not in low_cur:
-            cur = (cur + "\n• " + piece).strip()[:2000]
-            low_cur = cur.lower()
-    db.set_memory(user_id, cur)
-
-
-@router.message(Command("memory"))
-async def cmd_memory(message: Message):
-    mem = db.get_memory(message.from_user.id)
-    if not mem:
-        await message.answer(
-            "🧠 <b>Долгосрочная память пуста</b>\n\n"
-            "Бот запоминает важное о тебе сам по ходу chats, а ещё понимает команды:\n"
-            "▸ «запомни я живу в Казани»\n"
-            "▸ «запомни пиши кратко и по делу»"
-        )
-        return
-    await message.answer(
-        f"🧠 <b>Что бот помнит о тебе:</b>\n{mem}\n\n"
-        "<i>/forget — забыть всё</i>"
-    )
-
-
-@router.message(Command("forget"))
-async def cmd_forget(message: Message):
-    db.set_memory(message.from_user.id, "")
-    await message.answer("🧠 Память очищена — бот ничего о тебе не помнит.")
+# Долговременная память управляется только в мини-апе.
+# Telegram-команды и callback-обработчики памяти намеренно не зарегистрированы.
 
 
 # ------------------------------------------------------- экспорт чата
 
-@router.message(Command("export"))
+@router.message(Command("export", ignore_case=True))
 async def cmd_export(message: Message):
     import tempfile
     import webapp as webapp_mod
 
     uid = message.from_user.id
+    language = i18n.normalize(_language_for(uid) or i18n.current_language())
     cid = db.get_current_chat(uid)
     chat_row = db.get_chat(cid)
-    name = (chat_row["name"] if chat_row and chat_row["name"] else "Чат")[:60]
+    name = (chat_row["title"] if chat_row and chat_row["title"] else _tr("chat.default_name", language))[:60]
     history = db.get_history(uid, limit=200)
     if not history:
-        await message.answer("Чат пуст — экспортировать нечего. Напиши что-нибудь сначала.")
+        await message.answer(_tr("export.empty", language))
         return
     rows: list[str] = []
     for m in history:
         if m["role"] == "user":
             rows.append(
-                '<div class="msg user"><div class="who">👤 Ты</div>'
-                f"<div>{html.escape((m.get('content') or '')[:4000])}</div></div>"
+                f'<div class="msg user"><div class="who">👤 {html.escape(_tr("chat.user", language))}</div>'
+                f"<div>{html.escape(photos.render_history_labels((m.get('content') or '')[:4000], language))}</div></div>"
             )
         else:
-            body = webapp_mod._answer_html((m.get("content") or "")[:8000])
+            body = webapp_mod._answer_html(photos.render_history_labels((m.get("content") or "")[:8000], language))
             rows.append(f'<div class="msg bot"><div class="who">🤖 ARMANI</div><div>{body}</div></div>')
     page = (
-        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+        f"<!doctype html><html lang=\"{language}\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         f"<title>{html.escape(name)} — ARMANI AI</title><style>"
         "body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Roboto,sans-serif;padding:16px}"
@@ -797,7 +882,7 @@ async def cmd_export(message: Message):
         "table{border-collapse:collapse}td,th{border:1px solid #2c2c34;padding:4px 8px}"
         "</style></head><body>"
         f'<div class="top"><h1>{html.escape(name)}</h1>'
-        f'<div class="sub">ARMANI AI · {len(history)} сообщений · экспорт из Telegram</div></div>'
+        f'<div class="sub">{html.escape(_tr("export.subtitle", language, count=len(history)))}</div></div>'
         + "".join(rows) + "</body></html>"
     )
     with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False, encoding="utf-8") as f:
@@ -807,29 +892,37 @@ async def cmd_export(message: Message):
 
     await message.answer_document(
         FSInputFile(path, filename=f"armani-{name.replace(' ', '_')[:30]}.html"),
-        caption=f"📜 Экспорт чата «{name}» — открой в браузере и поделись",
+        caption=_tr("export.caption", language, name=html.escape(name)),
     )
 
 
-@router.message(Command("cancel"))
+@router.message(Command("cancel", ignore_case=True))
 async def cmd_cancel(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Отменено.", reply_markup=main_menu())
+    language = db.get_user_language(message.from_user.id)
+    await message.answer(_tr("cancel.done", language), reply_markup=main_menu(language))
 
 
 # ---------------------------------------------------------------------- меню
+
+@router.callback_query(F.data == "language")
+async def cb_language_menu(cb: CallbackQuery):
+    await _show_language_picker(cb.message, db.get_user_language(cb.from_user.id))
+    await cb.answer()
+
 
 @router.callback_query(F.data == "menu")
 async def cb_menu(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     row = db.ensure_user(cb.from_user.id)
+    language = db.get_user_language(cb.from_user.id)
     try:
         await cb.message.edit_text(
-            f"{status_line(row)}\n\nВыбери режим:",
-            reply_markup=main_menu(),
+            f"{status_line(row, language)}\n\n{_tr('menu.choose', language)}",
+            reply_markup=main_menu(language),
         )
     except TelegramBadRequest:
-        await cb.message.answer("Главное меню:", reply_markup=main_menu())
+        await cb.message.answer(_tr("menu.main", language), reply_markup=main_menu(language))
     await cb.answer()
 
 
@@ -839,7 +932,7 @@ async def cb_follow_stay(cb: CallbackQuery, state: FSMContext):
     await state.set_state(Wait.prompt)
     if "mode" not in data:
         await state.update_data(mode="text")
-    await cb.answer("Продолжаем здесь")
+    await cb.answer(_tr("follow.continue"))
     try:
         await cb.message.delete()  # убираем выбор, чтобы не мусорить
     except TelegramBadRequest:
@@ -855,9 +948,10 @@ async def cb_follow_new(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
-    await cb.answer("Новый чат создан")
+    language = db.get_user_language(cb.from_user.id)
+    await cb.answer(_tr("follow.created", language))
     try:
-        await cb.message.edit_text("🆕 Новый чат создан — пиши вопрос.")
+        await cb.message.edit_text(_tr("follow.created_message", language))
     except TelegramBadRequest:
         pass
 
@@ -865,20 +959,18 @@ async def cb_follow_new(cb: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "chatstab")
 async def cb_chatstab(cb: CallbackQuery):
     """🗂 Панель чатов — мини-ап с настоящими вкладками-модулями."""
+    language = _language_for(cb.from_user.id)
     if not config.WEBAPP_READY:
-        await cb.answer("Мини-ап выключен", show_alert=True)
+        await cb.answer(_tr("chat_panel.disabled", language), show_alert=True)
         return
     import webapp as _wa
 
     token = _wa.chats_token_create(cb.from_user.id)
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🗂 Открыть панель чатов", url=f"{config.PUBLIC_URL}/chats/{token}"),
+        InlineKeyboardButton(text=_tr("chat_panel.open", language), url=f"{config.PUBLIC_URL}/chats/{token}"),
     ]])
     await cb.message.answer(
-        "🗂 <b>Панель чатов</b>\n"
-        "▸ вкладки сверху — тап → ты в том чате, видны только его сообщения\n"
-        "▸ «Сделать текущим» — переключает контекст бота на выбранный чат\n"
-        "▸ переименование/удаление — как раньше, в 📜 Истории",
+        _tr("chat_panel.title", language) + "\n" + _tr("chat_panel.help", language),
         reply_markup=kb,
     )
     await cb.answer()
@@ -892,6 +984,10 @@ def _tier_status_label(tier: str) -> str:
     return f"{t['label']} {emoji}{suffix}"
 
 
+def _tier_description(tier: str, language: str | None = None) -> str:
+    return _tr(f"tier.{tier}.desc", language) or config.TIERS[tier]["desc"]
+
+
 def _carbon_password_valid(value: str) -> bool:
     expected = config.CARBON_PASSWORD
     if not expected:
@@ -903,58 +999,63 @@ def _carbon_password_valid(value: str) -> bool:
 async def cb_models(cb: CallbackQuery):
     row = db.ensure_user(cb.from_user.id)
     tier = norm_tier(row["model"])
-    t = config.TIERS[tier]
-    text = (
-        f"Модель: сейчас <b>{_tier_status_label(tier)}</b>\n"
-        f"{t['desc']}\n\nВыбери уровень:"
+    language = db.get_user_language(cb.from_user.id)
+    text = _tr(
+        "models.title", language,
+        tier=_tier_status_label(tier), description=_tier_description(tier, language),
     )
     try:
-        await cb.message.edit_text(text, reply_markup=models_keyboard(tier))
+        await cb.message.edit_text(text, reply_markup=models_keyboard(tier, language))
     except TelegramBadRequest:
-        await cb.message.answer(text, reply_markup=models_keyboard(tier))
+        await cb.message.answer(text, reply_markup=models_keyboard(tier, language))
     await cb.answer()
 
 
 @router.callback_query(F.data.startswith("setmodel:"))
 async def cb_setmodel(cb: CallbackQuery, state: FSMContext):
     tier = cb.data.split(":", 1)[1]
+    language = _language_for(cb.from_user.id)
     if tier not in config.TIERS:
-        await cb.answer("Неизвестная модель", show_alert=True)
+        await cb.answer(_tr("models.unknown", language), show_alert=True)
         return
     if tier == "carbon":
         if not config.CARBON_PASSWORD:
-            await cb.answer("Доступ к Carbon не настроен", show_alert=True)
+            await cb.answer(_tr("models.carbon_unavailable", language), show_alert=True)
             return
         await state.clear()
         await state.set_state(CarbonPassword.code)
-        prompt = "🔒 <b>Carbon</b>\n\nВведи пароль для доступа к модели. Отмена — /cancel"
+        prompt = _tr("models.carbon_prompt", language)
         try:
-            await cb.message.edit_text(prompt, reply_markup=return_kb())
+            await cb.message.edit_text(prompt, reply_markup=return_kb(language))
         except TelegramBadRequest:
-            await cb.message.answer(prompt, reply_markup=return_kb())
-        await cb.answer("Введите пароль")
+            await cb.message.answer(prompt, reply_markup=return_kb(language))
+        await cb.answer(_tr("common.loading", language))
         return
     db.set_model(cb.from_user.id, tier)
     t = config.TIERS[tier]
     try:
         await cb.message.edit_text(
-            f"✓ Уровень: <b>{_tier_status_label(tier)}</b>\n\n{t['desc']}",
-            reply_markup=models_keyboard(tier),
+            _tr(
+                "models.changed", language,
+                tier=_tier_status_label(tier), description=_tier_description(tier, language),
+            ),
+            reply_markup=models_keyboard(tier, language),
         )
     except TelegramBadRequest:
         pass
-    await cb.answer(f"Модель: {t['label']} {t['emoji']}")
+    await cb.answer(_tr("models.selected", language, tier=t["label"], emoji=t["emoji"]))
 
 
 @router.message(CarbonPassword.code)
 async def on_carbon_password(message: Message, state: FSMContext):
     """Принимаем пароль отдельным FSM-состоянием, никогда не показываем его в ответе."""
+    language = _language_for(message.from_user.id)
     value = (message.text or "").strip()
     if not value:
-        await message.answer("Введи пароль цифрами или /cancel")
+        await message.answer(_tr("models.password_empty", language))
         return
     if not _carbon_password_valid(value):
-        await message.answer("🔒 Неверный пароль. Попробуй ещё раз или /cancel")
+        await message.answer(_tr("models.password_invalid", language))
         return
     await state.clear()
     db.set_model(message.from_user.id, "carbon")
@@ -965,8 +1066,11 @@ async def on_carbon_password(message: Message, state: FSMContext):
         pass
     t = config.TIERS["carbon"]
     await message.answer(
-        f"✓ Доступ к <b>{t['label']}</b> открыт.\n\n{t['desc']}",
-        reply_markup=models_keyboard("carbon"),
+        _tr(
+            "models.unlocked", language,
+            tier=t["label"], description=_tier_description("carbon", language),
+        ),
+        reply_markup=models_keyboard("carbon", language),
     )
 
 
@@ -976,17 +1080,18 @@ async def on_carbon_password(message: Message, state: FSMContext):
 async def cb_history(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     db.ensure_user(cb.from_user.id)
+    language = _language_for(cb.from_user.id)
     current = db.get_chat(db.get_current_chat(cb.from_user.id))
     title = html.escape(current["title"]) if current else "—"
     try:
         await cb.message.edit_text(
-            f"📜 Чаты · текущий: <b>{title}</b>\n"
-            "Тапни чат — продолжить. ✏️ переименовать · 🗑 удалить · 📤 файл/ссылка",
-            reply_markup=history_keyboard(cb.from_user.id),
+            _tr("history.title", language, title=title),
+            reply_markup=history_keyboard(cb.from_user.id, language),
         )
     except TelegramBadRequest:
         await cb.message.answer(
-            "📜 История чатов:", reply_markup=history_keyboard(cb.from_user.id)
+            _tr("history.fallback", language),
+            reply_markup=history_keyboard(cb.from_user.id, language),
         )
     await cb.answer()
 
@@ -1001,11 +1106,12 @@ async def cb_chatnew(cb: CallbackQuery, state: FSMContext):
     db.set_mode(cb.from_user.id, "text")
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
-    await cb.answer("Новый чат создан")
+    language = _language_for(cb.from_user.id)
+    await cb.answer(_tr("history.created", language))
     try:
         await cb.message.edit_text(
-            f"🆕 Создан <b>{html.escape(chat['title'])}</b> — он теперь текущий.",
-            reply_markup=history_keyboard(cb.from_user.id),
+            _tr("history.created_message", language, title=html.escape(chat["title"])),
+            reply_markup=history_keyboard(cb.from_user.id, language),
         )
     except TelegramBadRequest:
         pass
@@ -1014,18 +1120,19 @@ async def cb_chatopen(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     chat_id = int(cb.data.split(":", 1)[1])
     chat = db.get_chat(chat_id)
+    language = _language_for(cb.from_user.id)
     if not chat or chat["user_id"] != cb.from_user.id:
-        await cb.answer("Чат не найден", show_alert=True)
+        await cb.answer(_tr("history.not_found", language), show_alert=True)
         return
     db.set_current_chat(cb.from_user.id, chat_id)
     db.set_mode(cb.from_user.id, "text")
     await state.set_state(Wait.prompt)
     await state.update_data(mode="text")
-    await cb.answer(f"Открыт: {chat['title']}")
+    await cb.answer(_tr("history.opened", language, title=chat["title"]))
     try:
         await cb.message.edit_text(
-            f"✓ Ты в чате <b>{html.escape(chat['title'])}</b> — пишешь сюда.",
-            reply_markup=history_keyboard(cb.from_user.id),
+            _tr("history.opened_message", language, title=html.escape(chat["title"])),
+            reply_markup=history_keyboard(cb.from_user.id, language),
         )
     except TelegramBadRequest:
         pass
@@ -1036,22 +1143,23 @@ async def cb_chatren(cb: CallbackQuery, state: FSMContext):
     chat_id = int(cb.data.split(":", 1)[1])
     await state.set_state(ChatRename.input)
     await state.update_data(chat_id=chat_id)
-    await cb.message.answer("✏️ Напиши новое название чата одним сообщением.\n(/cancel — отмена)")
+    await cb.message.answer(_tr("history.rename_prompt", _language_for(cb.from_user.id)))
     await cb.answer()
 
 
 @router.message(ChatRename.input)
 async def on_chat_rename(message: Message, state: FSMContext):
+    language = _language_for(message.from_user.id)
     text = (message.text or "").strip()
     if not text:
-        await message.answer("Пришли название текстом или /cancel")
+        await message.answer(_tr("history.rename_empty", language))
         return
     data = await state.get_data()
     db.rename_chat(message.from_user.id, data["chat_id"], text)
     await state.clear()
     await message.answer(
-        f"✓ Переименовано: <b>{html.escape(text[:60])}</b>",
-        reply_markup=main_menu(),
+        _tr("history.renamed", language, title=html.escape(text[:60])),
+        reply_markup=main_menu(language),
     )
 
 
@@ -1060,10 +1168,12 @@ async def cb_chatdel(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     chat_id = int(cb.data.split(":", 1)[1])
     db.delete_chat(cb.from_user.id, chat_id)
-    await cb.answer("Чат удалён")
+    language = _language_for(cb.from_user.id)
+    await cb.answer(_tr("history.deleted", language))
     try:
         await cb.message.edit_text(
-            "🗑 Чат удалён.", reply_markup=history_keyboard(cb.from_user.id)
+            _tr("history.deleted_message", language),
+            reply_markup=history_keyboard(cb.from_user.id, language),
         )
     except TelegramBadRequest:
         pass
@@ -1073,74 +1183,20 @@ async def cb_chatdel(cb: CallbackQuery, state: FSMContext):
 async def cb_chatshare(cb: CallbackQuery, bot: Bot):
     chat_id = int(cb.data.split(":", 1)[1])
     chat = db.get_chat(chat_id)
+    language = _language_for(cb.from_user.id)
     if not chat or chat["user_id"] != cb.from_user.id:
-        await cb.answer("Чат не найден", show_alert=True)
+        await cb.answer(_tr("history.not_found", language), show_alert=True)
         return
     txt = db.chat_export_text(chat_id)
     doc = BufferedInputFile(txt.encode("utf-8"), filename=f"chat-{chat_id}.txt")
-    await bot.send_document(cb.from_user.id, document=doc, caption=f"📜 Чат «{chat['title']}»")
+    await bot.send_document(cb.from_user.id, document=doc, caption=f"📜 {chat['title']}")
     if config.WEBAPP_READY:
         url = f"{config.PUBLIC_URL}/chat/{chat['share_token']}"
         kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="🔗 Открыть как страницу", url=url)
+            InlineKeyboardButton(text=_tr("history.open_page", language), url=url)
         ]])
-        await cb.message.answer("Или поделись ссылкой — страница чата в мини-приложении:", reply_markup=kb)
+        await cb.message.answer(_tr("history.share_prompt", language), reply_markup=kb)
     await cb.answer()
-
-
-# ------------------------------------------------------- память (как на сайте)
-
-@router.callback_query(F.data == "memory")
-async def cb_memory(cb: CallbackQuery, state: FSMContext):
-    await state.clear()
-    row = db.ensure_user(cb.from_user.id)
-    mem = row["memory"]
-    mem_text = html.escape(mem) if mem else "пусто"
-    text = (
-        f"🧠 Память — указания для всех чатов и генераций фото.\n"
-        f"Сейчас: <b>{mem_text}</b>"
-    )
-    try:
-        await cb.message.edit_text(text, reply_markup=memory_keyboard(bool(mem)))
-    except TelegramBadRequest:
-        await cb.message.answer(text, reply_markup=memory_keyboard(bool(mem)))
-    await cb.answer()
-
-
-@router.callback_query(F.data == "memory_edit")
-async def cb_memory_edit(cb: CallbackQuery, state: FSMContext):
-    await state.set_state(Memory.input)
-    await cb.message.answer(
-        "✏️ Напиши инструкции одним сообщением.\n\n"
-        "Например: «Отвечай кратко», «Я из Москвы», «Зовите меня Дима», "
-        "«Всегда добавляй эмодзи».\n\n(/cancel — отмена)"
-    )
-    await cb.answer()
-
-
-@router.message(Memory.input)
-async def on_memory_input(message: Message, state: FSMContext):
-    text = (message.text or "").strip()
-    if not text:
-        await message.answer("Пришли текст инструкций или /cancel")
-        return
-    db.set_memory(message.from_user.id, text[:1000])
-    await state.clear()
-    await message.answer(
-        f"🧠 Память сохранена:\n\n«{html.escape(text[:1000])}»\n\n"
-        "Теперь я учитываю это во всех чатах и при генерации фото.",
-        reply_markup=main_menu(),
-    )
-
-
-@router.callback_query(F.data == "memory_clear")
-async def cb_memory_clear(cb: CallbackQuery):
-    db.set_memory(cb.from_user.id, "")
-    try:
-        await cb.message.edit_text("🧠 Память очищена.")
-    except TelegramBadRequest:
-        pass
-    await cb.answer("Память очищена")
 
 
 # ------------------------------------------------------------- выбор режима
@@ -1148,8 +1204,9 @@ async def cb_memory_clear(cb: CallbackQuery):
 @router.callback_query(F.data.startswith("mode:"))
 async def cb_mode(cb: CallbackQuery, state: FSMContext):
     mode = cb.data.split(":", 1)[1]
+    language = _language_for(cb.from_user.id)
     if mode not in MODE_INFO:
-        await cb.answer("Неизвестный режим", show_alert=True)
+        await cb.answer(_tr("mode.unknown", language), show_alert=True)
         return
     if mode != "image":
         _ART_LAST.pop(cb.from_user.id, None)  # смена режима = контекст правки закрыт
@@ -1158,10 +1215,11 @@ async def cb_mode(cb: CallbackQuery, state: FSMContext):
     await state.set_state(Wait.prompt)
     await state.update_data(mode=mode)
     db.set_mode(cb.from_user.id, mode)
+    text = _tr(f"mode.{mode}", language)
     try:
-        await cb.message.edit_text(MODE_INFO[mode], reply_markup=return_kb())
+        await cb.message.edit_text(text, reply_markup=return_kb(language))
     except TelegramBadRequest:
-        await cb.message.answer(MODE_INFO[mode], reply_markup=return_kb())
+        await cb.message.answer(text, reply_markup=return_kb(language))
     await cb.answer()
 
 
@@ -1191,18 +1249,24 @@ _TOOL_ICON = {
 }
 
 
-def _fmt_steps(steps: list[str]) -> list[str]:
+def _fmt_steps(steps: list[str], language: str | None = None) -> list[str]:
     """Шаги агента → компактный читаемый лог без сырых URL и каш."""
+    language = language or i18n.current_language()
     out: list[str] = []
     fails: list[str] = []
     for s in steps:
         tool = s.split("(", 1)[0].strip()
         low = s.lower()
         icon = _TOOL_ICON.get(tool, "⚙️")
-        # настоящие сбои (честная «не найдено» — нормальный результат, не сбой)
+        # Detect failures in every UI language; source absence is a normal result.
+        bad_words = {
+            "ru": ("ошибка инструмента", "не удался", "заблокиров", "капч"),
+            "en": ("tool error", "failed", "blocked", "captcha"),
+            "zh": ("工具错误", "失败", "被阻止", "验证码"),
+        }.get(i18n.normalize(language), ())
         bad = any(w in low for w in (
-            "ошибка инструмента", "не удался", "crash", "403", "422", "424",
-            "429", "timeout", "заблокиров", "капч", "error:", "failed:", "⚠️",
+            *bad_words, "crash", "403", "422", "424", "429", "timeout",
+            "error:", "failed:", "错误：", "⚠️",
         ))
         if bad:
             fails.append(tool)
@@ -1211,17 +1275,20 @@ def _fmt_steps(steps: list[str]) -> list[str]:
         domain = m_url.group(1)[:40] if m_url else ""
         if tool in ("web_fetch", "web_search", "deep_research"):
             line = f"{tool} → {domain}" if domain and tool == "web_fetch" else tool
-            if "не найдено" in low or "не наш" in low:
-                line += " → источников не нашёл (честный итог)"
-            elif "источников не найдено" in low:
-                line += " → источников не нашёл (честный итог)"
+            absent_words = {
+                "ru": ("не найдено", "не наш", "источников не найдено"),
+                "en": ("not found", "no sources found"),
+                "zh": ("未找到", "没有找到", "未找到来源"),
+            }.get(i18n.normalize(language), ())
+            if any(w in low for w in absent_words):
+                line += " → " + _tr("agent.sources_not_found", language)
         else:
             line = re.sub(r"https?://\S+", "", s)
             line = re.sub(r"\s{2,}", " ", line).strip()
         out.append(f"{icon} {line[:80]}")
     if fails:
         uniq = sorted(set(fails))
-        out.append("⚠️ " + ", ".join(uniq) + " — часть источников не ответила, но работа продолжена")
+        out.append(_tr("agent.partial", language, tools=", ".join(uniq)))
     return out[-6:]
 
 
@@ -1323,14 +1390,12 @@ async def _run_text_task(message: Message, status: Message, prompt: str, mode: s
     db.add_history(uid, "user", prompt)
     db.add_history(uid, "assistant", result)
     asyncio.create_task(_autoname_chat(uid, prompt))
-    if len(db.get_history(uid)) % 6 == 0:
-        asyncio.create_task(_auto_profile(uid))
     try:
         await _deliver_llm(message, status, prompt, result, uid)
     except Exception as e:
         log.warning("deliver fail: %s", e)
         try:
-            await message.answer(html.escape((result or "Пустой ответ")[:3500]))
+            await message.answer(html.escape((result or _tr("answer.empty"))[:3500]))
         except Exception:
             pass
     await _follow_up(message)
@@ -1340,6 +1405,7 @@ async def _run_agent_task(message: Message, status: Message, prompt: str, tier: 
     """Полный агентный цикл: задача -> шаги -> финал. ВСЁ со страховками.
     Агентные задачи сложные по определению — эскалация на carbon."""
     uid = uid or message.from_user.id
+    language = _language_for(uid) or i18n.current_language()
     tier = _escalate_tier(prompt, tier)
     snap = _ws_snapshot(uid)
     try:
@@ -1351,15 +1417,15 @@ async def _run_agent_task(message: Message, status: Message, prompt: str, tier: 
         )
     except Exception as e:
         log.warning("agent crash: %s", e)
-        result, steps = f"⚠️ Агент упал с ошибкой ({type(e).__name__}). Попробуй ещё раз — задача не потеряна.", []
-    result = result or "⚠️ Агент вернул пустой ответ — попробуй переформулировать."
+        result, steps = _tr("agent.failed", error=type(e).__name__), []
+    result = result or _tr("agent.empty")
     db.add_history(uid, "user", f"[агент] {prompt}")
     db.add_history(uid, "assistant", result)
     if steps:
-        await _safe_edit(status, "🤖 Как работал агент:\n" + "\n".join(f"▸ {s}" for s in _fmt_steps(steps[-12:])))
+        await _safe_edit(status, _tr("agent.how", language) + "\n".join(f"▸ {s}" for s in _fmt_steps(steps[-12:], language)))
         await asyncio.sleep(0.3)  # Telegram применяет правки по порядку
     try:
-        await _deliver_llm(message, status, f"🤖 Агент: {prompt}", result, uid)
+        await _deliver_llm(message, status, _tr("agent.request_prefix", language) + prompt, result, uid)
     except Exception as e:
         log.warning("deliver fail: %s", e)
         try:
@@ -1371,34 +1437,22 @@ async def _run_agent_task(message: Message, status: Message, prompt: str, tier: 
     if (snap2[0] > snap[0] or (snap[1] and snap2[1] > snap[1])):
         tok = db_helpers.ensure_site_token(uid)
         await message.answer(
-            "📦 <b>Проект обновлён</b> — забирай как удобно:",
+            _tr("agent.project_updated"),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="🖥 Открыть сайт", url=f"{config.PUBLIC_URL}/site/{tok}"),
-                InlineKeyboardButton(text="📦 Скачать архив", callback_data="zipall"),
+                InlineKeyboardButton(text=_tr("agent.open_site"), url=f"{config.PUBLIC_URL}/site/{tok}"),
+                InlineKeyboardButton(text=_tr("agent.download_archive"), callback_data="zipall"),
             ]]),
         )
     await _follow_up(message)
 
 
-async def _auto_profile(user_id: int):
-    """Фоновое извлечение постоянных фактов о юзере из свежего диалога (flash, дёшево)."""
+def _auto_profile(user_id: int, text: str) -> list[str]:
+    """Извлечь память только из текста самого пользователя, без истории и модели."""
     try:
-        hist = db.get_history(user_id, limit=6)
-        if not hist:
-            return
-        convo = "\n".join(f"{'ЮЗЕР' if m['role']=='user' else 'БОТ'}: {(m.get('content') or '')[:300]}" for m in hist)
-        r = await chat(
-            "Из диалога извлеки ТОЛЬКО устойчивые факты О ПОЛЬЗОВАТЕЛЕ, полезные для будущих ответов "
-            "(город, профессия, предпочтения в стиле ответов, постоянные проекты, известные данные). "
-            "Временные/случайные вещи игнорируй. Если фактов нет — верни ровно NOTHING. "
-            "Формат: факты через ; без вступлений. Диалог:\n" + convo,
-            mode="text", tier="flash",
-        )
-        r = (r or "").strip()
-        if r and r.upper() != "NOTHING" and len(r) < 800:
-            _profile_add(user_id, r)
-    except Exception:
-        pass
+        return memory_mod.remember_explicit(user_id, text)
+    except Exception as exc:
+        log.warning("memory extraction failed: %s", exc)
+        return []
 
 
 async def _deliver_llm(message: Message, status: Message, request: str, result: str, user_id: int):
@@ -1412,11 +1466,11 @@ async def _deliver_llm(message: Message, status: Message, request: str, result: 
         preview = _preview_html(result)
         url = f"{config.PUBLIC_URL}/app/{rid}"
         kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="📄 Полный ответ", web_app=WebAppInfo(url=url))
+            InlineKeyboardButton(text=_tr("answer.full"), web_app=WebAppInfo(url=url))
         ]])
         try:
             await status.edit_text(
-                preview + "\n\n<i>▸ Ответ длинный — целиком в мини-приложении</i>",
+                preview + "\n\n<i>" + _tr("answer.long") + "</i>",
                 reply_markup=kb,
             )
             return
@@ -1470,10 +1524,11 @@ _EDIT_CMD_RE = re.compile(
     r"(встав|замени|перерис|перенес|поменя|исправ|убери|убрал|удал|добав|налож|"
     r"улучш|сдела|отредактир|обои|сочнее|четче|ярче)", re.IGNORECASE)
 
-_TOOL_KB = InlineKeyboardMarkup(inline_keyboard=[[
-    InlineKeyboardButton(text="✨ Улучшить", callback_data="imgtool:up"),
-    InlineKeyboardButton(text="🧹 Убрать фон", callback_data="imgtool:bg"),
-]])
+def _tool_kb(language: str | None = None) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=_tr("photo.enhance", language), callback_data="imgtool:up"),
+        InlineKeyboardButton(text=_tr("photo.remove_bg", language), callback_data="imgtool:bg"),
+    ]])
 
 
 def _pick_insert_photo(instr: str, photos: list[bytes]) -> int:
@@ -1488,28 +1543,28 @@ def _pick_insert_photo(instr: str, photos: list[bytes]) -> int:
 
 async def _run_photo_tool(message: Message, uid: int, kind: str, data: bytes) -> None:
     """Выполняет инструмент и отправляет результат (PNG-документом для альфы)."""
-    status: Message = await message.answer("🧹 Убираю фон…" if kind == "bg" else "✨ Улучшаю качество…")
+    language = _language_for(uid)
+    status: Message = await message.answer(
+        _tr("photo.bg_working" if kind == "bg" else "photo.up_working", language)
+    )
     if kind == "bg":
         out = await asyncio.to_thread(remove_bg, data)
         if not out:
-            await status.edit_text(
-                "🧹 Фон слишком пёстрый — вырезать без косяков не смогу.\n"
-                "Попробуй фото с однотонным фоном или пришли это же фото в режиме 🖼 Картинка."
-            )
+            await status.edit_text(_tr("photo.bg_failed", language))
             return
         await status.delete()
         await message.answer_document(
             BufferedInputFile(out, filename="transparent.png"),
-            caption="🧹 Фон убран — PNG с прозрачностью",
-            reply_markup=_TOOL_KB,
+            caption=_tr("photo.bg_done", language),
+            reply_markup=_tool_kb(language),
         )
     else:
         out = await asyncio.to_thread(enhance_image, data)
         await status.delete()
         await message.answer_photo(
             BufferedInputFile(out, filename="enhanced.jpg"),
-            caption="✨ Готово: апскейл ×2 + детализация",
-            reply_markup=_TOOL_KB,
+            caption=_tr("photo.up_done", language),
+            reply_markup=_tool_kb(language),
         )
     _art_last_put(uid, out)  # результат доступен следующему инструменту/правке
 
@@ -1548,7 +1603,7 @@ async def _album_flush(key: str, bot: Bot, state: FSMContext) -> None:
     if not caption:
         if mode == "image":
             _art_photo_put(uid, photos)
-            await rep_msg.answer(f"📷 Фото получены ({len(photos)} шт). Напиши, что с ними сделать.")
+            await rep_msg.answer(_tr("photo.received", _language_for(uid), count=len(photos)))
         else:
             await _handle_photo_analysis(rep_msg, bot, images=photos)
         return
@@ -1588,7 +1643,7 @@ async def cb_imgtool(cb: CallbackQuery, state: FSMContext):
     uid = cb.from_user.id
     src = _ART_LAST.get(uid)
     if not src:
-        await cb.answer("Фото не найдено — пришли его заново (или прошло >30 мин)", show_alert=True)
+        await cb.answer(_tr("photo.tool_missing", _language_for(uid)), show_alert=True)
         return
     await cb.answer()
     await state.set_state(Wait.prompt)
@@ -1609,7 +1664,8 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
     номер которого указан в инструкции («вставь 1 фото…»), иначе первое."""
     uid = message.from_user.id
     user_row = db.ensure_user(uid)
-    status: Message = await message.answer("🎨 Смотрю фото…")
+    language = _language_for(uid)
+    status: Message = await message.answer(_tr("photo.looking", language))
     try:
         if photos is None:
             if photo_bytes is None:
@@ -1620,7 +1676,7 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
             _art_photo_put(uid, photos)
             await state.update_data(mode="photoedit", art_photo_ready=True)
             await status.delete()
-            await message.answer("Фото получено. Напиши, что с ним сделать.")
+            await message.answer(_tr("photo.received_one", language))
             return
 
         tier = norm_tier(user_row["model"])
@@ -1628,7 +1684,7 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
             status,
             transform_prompt(photos, instr, memory=user_row["memory"]),
             total=25,
-            label="📝 Составляю промпт",
+            label=_tr("photo.prompt_building", language),
         )
         pick = _pick_insert_photo(instr, photos)
         ref_bytes = photos[pick]
@@ -1644,7 +1700,7 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
             status,
             create_image(art_prompt, ref_image=ref_bytes, ref_url=ref_url),
             total=60,
-            label="🎨 Рисую",
+            label=_tr("photo.draw", language),
         )
         await _send_picture(message, status, img_bytes, model, instr)
         _art_last_put(uid, img_bytes)  # следующая инструкция продолжает эту правку
@@ -1654,16 +1710,10 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
         await state.update_data(mode="image")
     except ProviderError as e:
         logging.warning("Каскад картинок исчерпан: %s", e)
-        await status.edit_text(
-            "🎨 Все генераторы картинок сейчас перегружены.\n"
-            "Попробуй ещё раз через пару минут — обычно это помогает."
-        )
+        await status.edit_text(_tr("photo.generators_busy", language))
     except Exception as e:
         logging.warning("Сбой в режиме картинки: %s", e)
-        await status.edit_text(
-            "🎨 Что-то пошло не так при рисовании. Попробуй ещё раз — "
-            "если повторится, нажми 🆕 Новый чат и отправь запрос заново."
-        )
+        await status.edit_text(_tr("photo.draw_error", language))
 
 
 async def _photo_auto_retry(message: Message, status: Message, image_bytes: bytes,
@@ -1677,7 +1727,7 @@ async def _photo_auto_retry(message: Message, status: Message, image_bytes: byte
             status,
             analyze_photo(image_bytes, q, memory=row["memory"], tier=tier,
                           history=db.get_history(message.from_user.id)),
-            total=120, label="🔍 Вторая попытка",
+            total=120, label=_tr("photo.retry", _language_for(message.from_user.id)),
         )
         db.add_history(message.from_user.id, "user", f"[фото] {q}")
         db.add_history(message.from_user.id, "assistant", result)
@@ -1689,10 +1739,7 @@ async def _photo_auto_retry(message: Message, status: Message, image_bytes: byte
     except Exception as e:
         logging.warning("Фото-ретрай тоже исчерпан: %s", e)
         try:
-            await status.edit_text(
-                "🔍 Не получилось рассмотреть фото и со второй попытки.\n"
-                "Отправь его ещё раз через пару минут."
-            )
+            await status.edit_text(_tr("photo.retry_failed", _language_for(message.from_user.id)))
         except Exception:
             pass
 
@@ -1702,10 +1749,11 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None,
     bot = bot or message.bot
     row = db.ensure_user(message.from_user.id)
     album_images = images
-    status: Message = await message.answer("⏳ Смотрю…")
+    language = _language_for(message.from_user.id)
+    status: Message = await message.answer(_tr("photo.analysis_looking", language))
     try:
         image_bytes = _shrink_for_vision(await _download_photo_message(message, bot))
-        q = (message.caption or "").strip() or "Опиши, что на изображении, и дай полезные комментарии."
+        q = (message.caption or "").strip() or _tr("photo.default_question", language)
         tier = norm_tier(row["model"])
         history = db.get_history(message.from_user.id)  # контекст диалога!
         result = await run_with_eta(
@@ -1713,7 +1761,7 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None,
             analyze_photo(image_bytes, q, memory=row["memory"], tier=tier, history=history,
                           images=album_images),
             total=eta_seconds("photo", tier),
-            label="🔍 Анализирую фото",
+            label=_tr("photo.analyzing", language),
         )
         # фото и ответ остаются в диалоге — следующие сообщения знают про фото
         _pid = photos.save_photo(message.from_user.id, image_bytes)
@@ -1728,13 +1776,11 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None,
         logging.warning("Vision-каскад исчерпан: %s", e)
         # авто-ретрай через ~42с: квоты gemini обновляются поминутно, дешёвые
         # модели успевают отдохнуть — чаще всего вторая попытка отвечает
-        await status.edit_text("🔍 Нейросети перегружены — попробую ещё раз сам через ~40 с…")
+        await status.edit_text(_tr("photo.busy_retry", language))
         asyncio.create_task(_photo_auto_retry(message, status, image_bytes, q, row, tier))
     except Exception as e:
         logging.warning("Сбой анализа фото: %s", e)
-        await status.edit_text(
-            "🔍 Что-то пошло не так с фото. Попробуй отправить его ещё раз."
-        )
+        await status.edit_text(_tr("photo.error", language))
 
 
 # ------------------------------------------------------------------ генерация
@@ -1743,7 +1789,8 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None,
 async def on_voice(message: Message, state: FSMContext, bot: Bot):
     """Голосовые и аудио → whisper распознаёт → работает как обычный текстовый запрос."""
     row = db.ensure_user(message.from_user.id)
-    status: Message = await message.answer("🎙 Слушаю…")
+    language = _language_for(message.from_user.id)
+    status: Message = await message.answer(_tr("voice.listening", language))
     try:
         f = message.voice or message.audio
         tg_file = await bot.get_file(f.file_id)
@@ -1755,12 +1802,12 @@ async def on_voice(message: Message, state: FSMContext, bot: Bot):
             status,
             transcribe_voice(data, mime),
             total=25,
-            label="🎙 Распознаю речь",
+            label=_tr("voice.recognizing", language),
         )
         if not (txt or "").strip().strip(".,!?—-… «»\"'"):
-            await status.edit_text("🎙 Не разобрал речь — скажи ещё раз, чуть ближе к микрофону.")
+            await status.edit_text(_tr("voice.not_understood", language))
             return
-        await status.edit_text(f"🎙 Ты сказал: «{html.escape(txt[:180])}»")
+        await status.edit_text(_tr("voice.said", language, text=html.escape(txt[:180])))
         msg2 = message.model_copy(update={"text": txt, "voice": None, "audio": None})
         await state.set_state(Wait.prompt)
         prev_mode = (await state.get_data()).get("mode") or (row["mode"] if "mode" in row.keys() else "text")
@@ -1774,13 +1821,13 @@ async def on_voice(message: Message, state: FSMContext, bot: Bot):
         db.set_mode(message.from_user.id, vmode)
         await on_prompt(msg2, state, bot)
     except ProviderNotConfigured:
-        await status.edit_text("🎙 Распознавание речи недоступно — напиши запрос текстом.")
+        await status.edit_text(_tr("voice.unavailable", language))
     except ProviderError as e:
         logging.warning("STT каскад исчерпан: %s", e)
-        await status.edit_text("🎙 Не получилось разобрать речь. Попробуй ещё раз или напиши текстом.")
+        await status.edit_text(_tr("voice.failed", language))
     except Exception as e:
         logging.warning("Сбой обработки голосового: %s", e)
-        await status.edit_text("🎙 Что-то пошло не так с голосовым. Напиши запрос текстом — отвечу как обычно.")
+        await status.edit_text(_tr("voice.error", language))
 
 
 @router.message(Wait.prompt, ~F.text.startswith("/"))
@@ -1789,6 +1836,17 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
     mode = data.get("mode", "text")
     row = db.ensure_user(message.from_user.id)
     tier = norm_tier(row["model"])
+    language = _language_for(message.from_user.id)
+
+    # Автопамять читаем только из сообщения пользователя (текст или подпись фото).
+    # Ответы бота и история не участвуют: память не пополняется догадками.
+    source_text = (message.text or message.caption or "").strip()
+    if source_text:
+        added_facts = _auto_profile(message.from_user.id, source_text)
+        if added_facts:
+            # The current turn must see the fact immediately, not only on the
+            # next message.  Re-read the user row after remembering it.
+            row = db.ensure_user(message.from_user.id)
 
     # фото: инструменты («убери фон»/«улучши») раньше всего, затем перерисовка/анализ
     if message.photo and message.media_group_id:
@@ -1819,7 +1877,7 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
 
     prompt = (message.text or "").strip()
     if not prompt:
-        await message.answer("Пришли промпт текстом.")
+        await message.answer(_tr("prompt.empty", language))
         return
 
     # «сгенерируй картинку…» из текста или голоса — молча едем в режим Картинка
@@ -1828,22 +1886,15 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
         await state.update_data(mode="image")
         db.set_mode(message.from_user.id, "image")
 
-    # «запомни …» — прямая запись в долгосрочную память
-    if mode in ("text", "code", "agent") and prompt.lower().startswith("запомни"):
-        fact = prompt[7:].strip()
-        if fact:
-            _profile_add(message.from_user.id, fact)
-            await message.answer(f"🧠 Запомнил: <b>{fact[:200]}</b>\n<i>буду учитывать всегда (/memory — что помню)</i>")
-            await _follow_up(message)
-            return
-
     label = {
-        "text": "⏳ Думаю",
-        "code": "⏳ Пишу код",
-        "image": "🎨 Рисую",
-        "agent": "🤖 Агент работает",
-    }.get(mode, "⏳ Думаю")
-    status: Message = await message.answer(f"{label}… ~{eta_seconds(mode, tier)} с")
+        "text": _tr("status.thinking", language),
+        "code": _tr("status.code_writing", language),
+        "image": _tr("photo.draw", language),
+        "agent": _tr("agent.working_label", language),
+    }.get(mode, _tr("status.thinking", language))
+    status: Message = await message.answer(
+        _tr("status.eta", language, label=label, seconds=eta_seconds(mode, tier))
+    )
 
     try:
         if mode in ("text", "code"):
@@ -1851,13 +1902,11 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
             if mode == "text" and _SEARCH_INTENT_RE.search(prompt):
                 db_helpers.set_user_setting(message.from_user.id, "pending_agent_prompt", prompt[:4000])
                 await status.edit_text(
-                    "🔍 Это запрос в интернет.\n"
-                    "У обычного Текста доступа к сети нет — честно признаю, вместо выдумок.\n"
-                    "Интернет умеет 🤖 Агент: поищет, откроет источники, даст ссылки.",
+                    _tr("search.bridge", language),
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                        [InlineKeyboardButton(text="🤖 Передать агенту", callback_data="runagent")],
-                        [InlineKeyboardButton(text="✏️ Ответить без интернета", callback_data="noauth")],
-                        [InlineKeyboardButton(text="↩️ В меню", callback_data="menu")],
+                        [InlineKeyboardButton(text=_tr("search.to_agent", language), callback_data="runagent")],
+                        [InlineKeyboardButton(text=_tr("search.without_agent", language), callback_data="noauth")],
+                        [InlineKeyboardButton(text=_tr("common.back", language), callback_data="menu")],
                     ]),
                 )
                 return
@@ -1873,7 +1922,7 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
             # не правим): «а сколько стоит айфон 15?» не должен становиться картинкой
             if ("?" in prompt and not _EDIT_CMD_RE.search(prompt)
                     and not _IMAGE_INTENT_RE.search(prompt)):
-                await _run_text_task(message, status, prompt, "text", row["memory"], tier, "⏳ Думаю")
+                await _run_text_task(message, status, prompt, "text", row["memory"], tier, _tr("status.thinking", language))
                 return
             # «Картинка» помнит контекст: есть последняя правка → текст продолжает её
             # («И фотореализма добавь» — новая итерация поверх результата, скрин IMG_2531)
@@ -1894,7 +1943,7 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
                           "different style." if ref else ""),
             )
             db.add_history(message.from_user.id, "user", prompt)
-            asyncio.create_task(_autoname_chat(message.from_user.id, f"Картинка: {prompt}"))
+            asyncio.create_task(_autoname_chat(message.from_user.id, f"{_tr('photo.image_prefix', language)}{prompt}"))
             img_bytes, model = await run_with_eta(
                 status,
                 create_image(full_prompt, ref_image=ref),
@@ -1908,25 +1957,22 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
             return
 
     except ProviderNotConfigured:
-        await status.edit_text("⚙️ Нейросеть ещё не подключена: админ не добавил API-ключ.")
+        await status.edit_text(_tr("error.provider_unconfigured", language))
     except ProviderError as e:
         logging.warning("Пул исчерпан: %s", e)
-        await status.edit_text(
-            "⏳ Все нейросети сейчас перегружены.\n"
-            "Отправь запрос ещё раз через минуту — отвечу как обычно."
-        )
+        await status.edit_text(_tr("error.provider_busy", language))
     except Exception as e:
         logging.warning("Сбой обработки запроса: %s", e)
-        await status.edit_text(
-            "⏳ Секунда тишины — сервис задумался.\n"
-            "Попробуй отправить сообщение ещё раз."
-        )
+        await status.edit_text(_tr("error.processing", language))
 
 
 # ------------------------------------------------- фото вне режимов = анализ
 
 @router.message(F.photo)
 async def on_photo(message: Message, state: FSMContext, bot: Bot):
+    source_text = (message.text or message.caption or "").strip()
+    if source_text:
+        _auto_profile(message.from_user.id, source_text)
     data = await state.get_data()
     mode = data.get("mode") or db.get_mode(message.from_user.id)
     if message.media_group_id:
@@ -1944,63 +1990,53 @@ async def on_photo(message: Message, state: FSMContext, bot: Bot):
 # ---------------------------------------------------------------------- админ
 
 def _mask(key: str) -> str:
-    return f"{key[:8]}…{key[-4:]}" if len(key) > 14 else "не задан"
+    return f"{key[:8]}…{key[-4:]}" if len(key) > 14 else _tr("common.key_missing")
 
 
 def _admin(m: Message) -> bool:
     return m.from_user.id in config.ADMIN_IDS
 
 
-@router.message(Command("stats"))
+@router.message(Command("stats", ignore_case=True))
 async def adm_stats(message: Message):
     if not _admin(message):
         return
     s = db.stats()
-    await message.answer(
-        "📊 <b>Статистика ARMANI AI</b>\n\n"
-        f"▸ Пользователей: <b>{s['users']}</b> (сегодня +{s['users_today']})\n"
-        f"▸ Чатов создано: <b>{s['chats']}</b>\n"
-        f"▸ Сообщений в истории: <b>{s['messages']}</b>\n"
-        f"▸ Длинных ответов (мини-ап): <b>{s['long_answers']}</b>"
-    )
+    await message.answer(_tr("admin.stats", **s))
 
 
-@router.message(Command("user"))
+@router.message(Command("user", ignore_case=True))
 async def adm_user(message: Message):
     if not _admin(message):
         return
+    language = _language_for(message.from_user.id)
     parts = (message.text or "").split()
     if len(parts) != 2 or not parts[1].lstrip("-").isdigit():
-        await message.answer("Формат: <code>/user id_пользователя</code>")
+        await message.answer(_tr("admin.user_format", language))
         return
     info = db.user_info(int(parts[1]))
     if not info:
-        await message.answer("Пользователь не найден.")
+        await message.answer(_tr("admin.user_not_found", language))
         return
-    mem = info["memory"] or "пусто"
-    await message.answer(
-        f"👤 <b>Юзер {info['user_id']}</b>\n"
-        f"▸ С нами с: {info['created_at']}\n"
-        f"▸ Модель: <b>{info['model']}</b>\n"
-        f"▸ Текущий чат: {html.escape(info['current_chat'])}\n"
-        f"▸ Чатов: {info['chats']} · сообщений: {info['messages']}\n"
-        f"▸ Память: <i>{html.escape(mem[:200])}</i>"
-    )
+    await message.answer(_tr(
+        "admin.user_info", language,
+        id=info["user_id"], created=html.escape(info["created_at"] or ""),
+        model=html.escape(info["model"] or ""), chat=html.escape(info["current_chat"]),
+        chats=info["chats"], messages=info["messages"],
+    ))
 
 
-@router.message(Command("broadcast"))
+@router.message(Command("broadcast", ignore_case=True))
 async def adm_broadcast(message: Message, bot: Bot):
     if not _admin(message):
         return
+    language = _language_for(message.from_user.id)
     text = (message.text or "").partition(" ")[2].strip()
     if not text:
-        await message.answer(
-            "Формат: <code>/broadcast текст рассылки</code>\n"
-            "Сообщение уйдёт всем пользователям бота."
-        )
+        await message.answer(_tr("admin.broadcast_format", language))
         return
     ids = db.all_user_ids()
-    status: Message = await message.answer(f"📣 Рассылка на {len(ids)} пользователей…")
+    status: Message = await message.answer(_tr("admin.broadcast_started", language, count=len(ids)))
     ok = fail = 0
     for uid in ids:
         try:
@@ -2009,77 +2045,67 @@ async def adm_broadcast(message: Message, bot: Bot):
         except Exception:
             fail += 1
         await asyncio.sleep(0.1)  # лимит Telegram ~30 сообщ/сек
-    await status.edit_text(
-        f"✓ Рассылка завершена: доставлено <b>{ok}</b>, не доставлено <b>{fail}</b>."
-    )
+    await status.edit_text(_tr("admin.broadcast_done", language, ok=ok, fail=fail))
 
 
-@router.message(Command("sys"))
+@router.message(Command("sys", ignore_case=True))
 async def adm_sys(message: Message):
     if not _admin(message):
         return
+    language = _language_for(message.from_user.id)
     engine = "Gemini" if config.GEMINI_READY else "Qwen (cheapdev.store)"
     key = effective_text_key()
-    cf_state = "не подключён"
+    cf_state = _tr("common.key_missing" if not config.CF_READY else "common.unavailable", language)
     if config.CF_READY:
         try:
             async with httpx.AsyncClient(timeout=8) as client:
                 r = await client.get(config.CF_WORKER_URL.replace("/ai/image", "/health"))
-            cf_state = "FLUX.2 активен" if r.status_code == 200 else f"HTTP {r.status_code}"
+            cf_state = _tr("admin.sys_image_active", language) if r.status_code == 200 else f"HTTP {r.status_code}"
         except Exception as e:
-            cf_state = f"недоступен ({type(e).__name__})"
-    webapp_state = config.PUBLIC_URL if config.WEBAPP_READY else "выключен"
+            cf_state = _tr("common.unavailable", language) + f" ({type(e).__name__})"
+    webapp_state = config.PUBLIC_URL if config.WEBAPP_READY else _tr("common.disabled", language)
     tiers = " · ".join(
         f"{t['label']} {t['emoji']}→{t['qwen'].replace('qwen', 'q')}"
         for t in config.TIERS.values()
     )
-    await message.answer(
-        "🛠 <b>Состояние систем</b>\n\n"
-        f"▸ Движок текста: <b>{engine}</b>\n"
-        f"▸ Ключ текста: <code>{_mask(key)}</code>\n"
-        f"▸ Картинка (осн. канал): {cf_state}\n"
-        f"▸ Мини-ап: {webapp_state}\n"
-        f"▸ База: <code>{config.DB_PATH}</code>\n"
-        f"▸ Уровни: {tiers}\n"
-        f"▸ Админы: {', '.join(str(i) for i in config.ADMIN_IDS)}"
-    )
+    await message.answer(_tr(
+        "admin.sys", language,
+        engine=engine, key=_mask(key), image=cf_state, miniapp=webapp_state,
+        db=config.DB_PATH, tiers=tiers, admins=", ".join(str(i) for i in config.ADMIN_IDS),
+    ))
 
 
-@router.message(Command("tokens"))
+@router.message(Command("tokens", ignore_case=True))
 async def adm_tokens(message: Message):
     if not _admin(message):
         return
     left = db.tokens_remaining()
     used = db.tokens_used_total()
     pct = round(used / db.TOKEN_PACK * 100, 1) if db.TOKEN_PACK else 0
-    await message.answer(
-        "🎟 <b>Токены нейросети</b>\n\n"
-        f"▸ Остаток (оценка): <b>~{left:,}</b> из {db.TOKEN_PACK:,}\n".replace(",", " ")
-        + f"▸ Потрачено ботом: ~{used:,} ({pct}%)\n".replace(",", " ")
-        + "▸ Счётчик считает usage из ответов API (с 18.12).\n"
-        "▸ Точный остаток: слово «остаток» в чате заказа 66431490177 на Маркете.\n"
-        "Сверил? Внеси: <code>/settokens точное_число</code>"
-    )
+    await message.answer(_tr(
+        "admin.tokens", _language_for(message.from_user.id),
+        left=f"{left:,}".replace(",", " "), pack=f"{db.TOKEN_PACK:,}".replace(",", " "),
+        used=f"{used:,}".replace(",", " "), pct=pct,
+    ))
 
 
-@router.message(Command("settokens"))
+@router.message(Command("settokens", ignore_case=True))
 async def adm_settokens(message: Message):
     if not _admin(message):
         return
+    language = _language_for(message.from_user.id)
     parts = (message.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer(
-            "Формат: <code>/settokens 4200000</code> — вносит точный остаток "
-            "(узнай словом «остаток» в чате заказа на Маркете)."
-        )
+        await message.answer(_tr("admin.settokens_format", language))
         return
     db.set_tokens_remaining(int(parts[1]))
-    await message.answer(
-        f"✓ Остаток зафиксирован: <b>{int(parts[1]):,}</b> токенов.".replace(",", " ")
-    )
+    await message.answer(_tr(
+        "admin.settokens_done", language,
+        count=f"{int(parts[1]):,}".replace(",", " "),
+    ))
 
 
-@router.message(Command("tiers"))
+@router.message(Command("tiers", ignore_case=True))
 async def adm_tiers(message: Message):
     """Команда 1: сколько осталось на Flash/Neon/Carbon (кто отвечает и его лимит)."""
     if not _admin(message):
@@ -2088,7 +2114,7 @@ async def adm_tiers(message: Message):
     await message.answer(tiers_quota_text())
 
 
-@router.message(Command("keys"))
+@router.message(Command("keys", ignore_case=True))
 async def adm_keys(message: Message):
     """Команда 2: остаток лимита отдельно по каждому ключу."""
     if not _admin(message):
@@ -2097,7 +2123,7 @@ async def adm_keys(message: Message):
     await message.answer(keys_quota_text())
 
 
-@router.message(Command("apis"))
+@router.message(Command("apis", ignore_case=True))
 async def adm_apis(message: Message):
     if not _admin(message):
         return
@@ -2105,12 +2131,13 @@ async def adm_apis(message: Message):
     await message.answer(pool_status())
 
 
-@router.message(Command("addapi"))
+@router.message(Command("addapi", ignore_case=True))
 async def adm_addapi(message: Message):
     """Добавить провайдера в пул: /addapi <base> <ключ> <модель> [имя].
     Модель ставится на все уровни; уточнить: /setmodel имя tier модель."""
     if not _admin(message):
         return
+    language = _language_for(message.from_user.id)
     import json as _json
     import httpx as _httpx
     from urllib.parse import urlparse as _urlparse
@@ -2118,95 +2145,93 @@ async def adm_addapi(message: Message):
 
     parts = (message.text or "").split()
     if len(parts) not in (4, 5):
-        await message.answer(
-            "Формат: <code>/addapi base ключ модель [имя]</code>\n\n"
-            "Примеры:\n"
-            "<code>/addapi https://generativelanguage.googleapis.com/v1beta/openai AIza… gemini-3.8-flash</code>\n"
-            "<code>/addapi https://api.x.ai/v1 xai-… grok-4-fast grok</code>\n\n"
-            "▸ Провайдер встаёт ПЕРВЫМ в пул на всех уровнях (Flash/Neon/Carbon)\n"
-            "▸ Модель на конкретный уровень: <code>/setmodel имя tier модель</code>\n"
-            "▸ Список пула: /apis · удалить: <code>/delapi имя</code>"
-        )
+        await message.answer(_tr("admin.addapi_format", language))
         return
     base, key, model = parts[1].rstrip("/"), parts[2], parts[3]
     label = parts[4] if len(parts) == 5 else _urlparse(base).netloc.split(".")[0]
     if not base.startswith("http"):
-        await message.answer("✕ base должен начинаться с http(s)://")
+        await message.answer(_tr("admin.base_invalid", language))
         return
-    status: Message = await message.answer("⏳ Проверяю провайдера тестовым запросом…")
+    status: Message = await message.answer(_tr("admin.checking_provider", language))
     try:
         async with _httpx.AsyncClient(timeout=30) as c:
             r = await c.post(
                 f"{base}/chat/completions",
-                json={"model": model, "messages": [{"role": "user", "content": "пинг"}], "max_tokens": 16},
+                json={"model": model, "messages": [{"role": "user", "content": _tr("admin.provider_ping", language)}], "max_tokens": 16},
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
             )
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:120]}")
         answer = (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
     except Exception as e:
-        await status.edit_text(f"✕ Провайдер не отвечает: {html.escape(str(e)[:180])}")
+        await status.edit_text(_tr(
+            "admin.provider_error", language, error=html.escape(str(e)[:180])
+        ))
         return
     extras = [p_ for p_ in _db_extra_providers() if p_["label"] != label]
     extras.insert(0, {"label": label, "base": base, "key": key,
                       "models": {"flash": model, "neon": model, "carbon": model}})
     _save_extra_providers(extras)
     tiers_now = {t: healthy_chain(t)[0][3] for t in ("flash", "neon", "carbon")}
-    await status.edit_text(
-        f"✓ Провайдер <b>{html.escape(label)}</b> добавлен и отвечает «{html.escape(str(answer)[:40])}»\n"
-        f"▸ Модель <code>{html.escape(model)}</code> на всех уровнях (уточнить: /setmodel)\n"
-        f"▸ Сейчас первый в цепочке: {', '.join(f'{t}→{l}' for t, l in tiers_now.items())}"
-    )
+    await status.edit_text(_tr(
+        "admin.provider_added", language,
+        label=html.escape(label), answer=html.escape(str(answer)[:40]),
+        model=html.escape(model),
+        chain=", ".join(f"{t}→{l}" for t, l in tiers_now.items()),
+    ))
 
 
-@router.message(Command("setmodel"))
+@router.message(Command("setmodel", ignore_case=True))
 async def adm_setmodel(message: Message):
     """Уточнить модель провайдера на уровне: /setmodel <имя> <flash|neon|carbon> <модель>."""
     if not _admin(message):
         return
+    language = _language_for(message.from_user.id)
     from providers.qwen import _db_extra_providers, _save_extra_providers
 
     parts = (message.text or "").split()
     if len(parts) != 4:
-        await message.answer("Формат: <code>/setmodel имя tier модель</code> (tier: flash/neon/carbon)")
+        await message.answer(_tr("admin.setmodel_format", language))
         return
     label, tier, model = parts[1], parts[2], parts[3]
     if tier not in ("flash", "neon", "carbon"):
-        await message.answer("✕ tier должен быть flash, neon или carbon")
+        await message.answer(_tr("admin.tier_invalid", language))
         return
     extras = _db_extra_providers()
     for p_ in extras:
         if p_["label"] == label:
             p_.setdefault("models", {})[tier] = model
             _save_extra_providers(extras)
-            await message.answer(
-                f"✓ {html.escape(label)} · {tier} → <code>{html.escape(model)}</code>\n"
-                f"Модели уровня: {html.escape(str(p_['models']))}"
-            )
+            await message.answer(_tr(
+                "admin.model_updated", language,
+                label=html.escape(label), tier=tier, model=html.escape(model),
+                models=html.escape(str(p_["models"])),
+            ))
             return
-    await message.answer(f"✕ Провайдер «{html.escape(label)}» не найден. Список: /apis")
+    await message.answer(_tr("admin.provider_missing", language, label=html.escape(label)))
 
 
-@router.message(Command("delapi"))
+@router.message(Command("delapi", ignore_case=True))
 async def adm_delapi(message: Message):
     if not _admin(message):
         return
+    language = _language_for(message.from_user.id)
     from providers.qwen import _db_extra_providers, _save_extra_providers
 
     parts = (message.text or "").split()
     if len(parts) != 2:
-        await message.answer("Формат: <code>/delapi имя</code> (список имён: /apis)")
+        await message.answer(_tr("admin.delapi_format", language))
         return
     extras = _db_extra_providers()
     left = [p_ for p_ in extras if p_["label"] != parts[1]]
     if len(left) == len(extras):
-        await message.answer(f"✕ «{html.escape(parts[1])}» не найден. Список: /apis")
+        await message.answer(_tr("admin.provider_missing", language, label=html.escape(parts[1])))
         return
     _save_extra_providers(left)
-    await message.answer(f"✓ Провайдер «{html.escape(parts[1])}» удалён из пула")
+    await message.answer(_tr("admin.provider_deleted", language, label=html.escape(parts[1])))
 
 
-@router.message(Command("invite"))
+@router.message(Command("invite", ignore_case=True))
 async def adm_invite(message: Message):
     """Одноразовая ссылка: при новом /invite прежняя (неиспользованная) гаснет."""
     if not _admin(message):
@@ -2215,13 +2240,10 @@ async def adm_invite(message: Message):
 
     code = secrets.token_urlsafe(9).replace("-", "").replace("_", "")[:10].upper()
     db.create_invite(code)
-    await message.answer(
-        "🎟 <b>Одноразовая ссылка-приглашение</b>\n\n"
-        f"<code>https://t.me/ai_gemi_superbot?start={code}</code>\n\n"
-        "▸ Сработает для первого, кто её откроет\n"
-        "▸ Сгенерируешь новую — эта погаснет (если не использована)\n"
-        f"▸ Вечный код (для себя): <code>/start {config.INVITE_CODE}</code>"
-    )
+    await message.answer(_tr(
+        "admin.invite", _language_for(message.from_user.id),
+        code=code, master=config.INVITE_CODE,
+    ))
 
 
 # ------------------------------------------------------- привязка сервисов
@@ -2231,52 +2253,19 @@ SERVICE_INFO = {
         "title": "🐙 GitHub",
         "key": "github_pat",
         "keys": ("github_pat",),
-        "desc": (
-            "<b>Как получить токен (2 минуты):</b>\n"
-            "1. Открой ссылку — страница «Generate new token» откроется уже с нужным "
-            "доступом (repo) и названием:\n"
-            "https://github.com/settings/tokens/new?scopes=repo&amp;description=ARMANI%20AI\n"
-            "2. Прокрути вниз → зелёная кнопка <b>Generate token</b>\n"
-            "3. Скопируй токен (вида <code>ghp_...</code>) и пришли его следующим сообщением.\n\n"
-            "/cancel — отмена"
-        ),
+        "desc_key": "service.github_desc",
     },
     "gmail": {
         "title": "📧 Gmail",
         "key": "gmail_app_password",
         "keys": ("gmail_app_password", "gmail_email"),
-        "desc": (
-            "<b>Как привязать Gmail (3 шага):</b>\n\n"
-            "1️⃣ Включи двухэтапную аутентификацию, если ещё выключена:\n"
-            "https://myaccount.google.com/security\n\n"
-            "2️⃣ Открой страницу «Пароли приложений» (без 2FA она не откроется):\n"
-            "https://myaccount.google.com/apppasswords\n"
-            "Введи название (например ARMANI) → <b>Создать</b>. Google покажет пароль: "
-            "16 символов четырьмя группами вида <code>abcd efgh ijkl mnop</code>. "
-            "Страницу не закрывай — пароль понадобится на следующем шаге.\n\n"
-            "3️⃣ Пришли сюда свой Gmail-адрес (например <code>ivan@gmail.com</code>) — "
-            "после этого спрошу сам пароль и проверю вход.\n\n"
-            "/cancel — отмена"
-        ),
+        "desc_key": "service.gmail_desc",
     },
     "gdrive": {
         "title": "📁 Google Drive",
         "key": "gdrive_sa_json",
         "keys": ("gdrive_sa_json", "gdrive_folder"),
-        "desc": (
-            "<b>Как привязать Google Drive (~5 минут, один раз):</b>\n\n"
-            "1️⃣ Создай проект в Google Cloud (бесплатно):\n"
-            "https://console.cloud.google.com/projectcreate\n"
-            "Назови как угодно, например <code>armani-bot</code>.\n\n"
-            "2️⃣ Включи Drive API (кнопка «Включить»):\n"
-            "https://console.cloud.google.com/apis/library/drive.googleapis.com\n\n"
-            "3️⃣ Создай сервисный аккаунт и ключ:\n"
-            "https://console.cloud.google.com/iam-admin/serviceaccounts\n"
-            "→ <b>+ Создать сервисный аккаунт</b> → имя <code>armani</code> → Готово\n"
-            "→ открой его → вкладка <b>Ключи</b> → <b>Добавить ключ</b> → <b>JSON</b> → "
-            "скачается файл <code>.json</code>\n\n"
-            "📎 <b>Пришли мне этот JSON-файл документом</b> (скрепка → Файл) — дальше я всё скажу сам."
-        ),
+        "desc_key": "service.gdrive_desc",
     },
 }
 
@@ -2284,6 +2273,7 @@ SERVICE_INFO = {
 def _services_kb(user_id: int) -> InlineKeyboardMarkup:
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+    language = _language_for(user_id)
     s = db_helpers.list_user_settings(user_id)
     rows = []
     for svc, info in SERVICE_INFO.items():
@@ -2291,50 +2281,45 @@ def _services_kb(user_id: int) -> InlineKeyboardMarkup:
             s.get(k) for k in info.get("keys", (info["key"],) if info["key"] else ())
         )
         mark = "✓ " if linked else ""
+        status = _tr("services.linked_status" if linked else "services.unlinked_status", language)
         rows.append([InlineKeyboardButton(
-            text=f"{mark}{info['title']} — {'привязан' if linked else 'привязать'}",
+            text=f"{mark}{info['title']} — {status}",
             callback_data=f"svc:{svc}",
         )])
-    rows.append([InlineKeyboardButton(text="↩️ В меню", callback_data="menu")])
+    rows.append([InlineKeyboardButton(text=_tr("common.back", language), callback_data="menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-@router.message(Command("services"))
+def _services_text(user_id: int, language: str | None = None, compact: bool = False) -> str:
+    language = language or _language_for(user_id)
+    settings = db_helpers.list_user_settings(user_id)
+    linked = [
+        svc for svc, info in SERVICE_INFO.items()
+        if (bool(settings.get("gdrive_oauth_refresh")) if svc == "gdrive" else all(
+            settings.get(k) for k in info.get("keys", ())
+        ))
+    ]
+    parts = [_tr("services.title", language), _tr("services.intro", language)]
+    if not compact:
+        parts.append(_tr("services.linked", language, count=len(linked)))
+    parts.extend([
+        _tr("services.github", language),
+        _tr("services.gmail", language),
+        _tr("services.drive", language),
+    ])
+    if not compact:
+        parts.append(_tr("services.choose", language))
+    return "\n\n".join(parts)
+
+
+@router.message(Command("services", ignore_case=True))
 async def cmd_services(message: Message, state: FSMContext):
     await state.clear()
-    s = db_helpers.list_user_settings(message.from_user.id)
-    linked = [
-        svc for svc, i in SERVICE_INFO.items()
-        if bool(s.get("gdrive_oauth_refresh")) and svc == "gdrive"
-        or svc != "gdrive" and all(s.get(k) for k in i.get("keys", ()))
-    ]
+    language = _language_for(message.from_user.id)
     await message.answer(
-        "🔗 <b>Привязанные сервисы</b>\n\n"
-        "Аккаунты агент использует сам при задачах.\n"
-        f"Сейчас привязано: <b>{len(linked)}</b>\n\n"
-        "› 🐙 GitHub — репозитории, файлы, коммиты\n"
-        "› 📧 Gmail — чтение, поиск, отправка писем\n"
-        "› 📁 Google Drive — файлы в твою папку\n\n"
-        "<i>Выбери сервис:</i>",
+        _services_text(message.from_user.id, language),
         reply_markup=_services_kb(message.from_user.id),
     )
-
-
-@router.callback_query(F.data == "meminfo")
-async def cb_meminfo(cb: CallbackQuery, state: FSMContext):
-    await state.clear()
-    mem = db.get_memory(cb.from_user.id)
-    body = (
-        "🧠 <b>Долгосрочная память</b>\n\n"
-        + (mem if mem else "Пока пусто — бот запоминает важное сам по ходу общения.")
-        + "\n\n› «запомни я живу в Казани» — добавить факт\n"
-        + "› /memory — что помню\n› /forget — забыть всё"
-    )
-    await cb.answer()
-    try:
-        await cb.message.edit_text(body, reply_markup=return_kb())
-    except TelegramBadRequest:
-        await cb.message.answer(body, reply_markup=return_kb())
 
 
 @router.callback_query(F.data == "filesui")
@@ -2346,31 +2331,29 @@ async def cb_filesui(cb: CallbackQuery):
 @router.callback_query(F.data == "svcopen")
 async def cb_svcopen(cb: CallbackQuery, state: FSMContext):
     await state.clear()
+    language = _language_for(cb.from_user.id)
     await cb.answer()
     try:
         await cb.message.edit_text(
-            "🔗 <b>Привязанные сервисы</b>\n\n"
-            "Аккаунты агент использует сам при задачах.\n\n"
-            "› 🐙 GitHub — репозитории, файлы, коммиты\n"
-            "› 📧 Gmail — чтение, поиск, отправка писем\n"
-            "› 📁 Google Drive — файлы в твою папку",
+            _services_text(cb.from_user.id, language, compact=True),
             reply_markup=_services_kb(cb.from_user.id),
         )
     except TelegramBadRequest:
         await cb.message.answer(
-            "🔗 <b>Привязанные сервисы</b>",
+            _tr("services.title", language),
             reply_markup=_services_kb(cb.from_user.id),
         )
 
 
 @router.callback_query(F.data == "svc:noop")
 async def cb_svc_noop(cb: CallbackQuery):
-    await cb.answer("Скоро — следи за обновлениями")
+    await cb.answer(_tr("services.soon", _language_for(cb.from_user.id)))
     return
 
 
 @router.callback_query(F.data.startswith("svc:"))
 async def cb_svc(cb: CallbackQuery, state: FSMContext):
+    language = _language_for(cb.from_user.id)
     svc = cb.data.split(":", 1)[1]
     info = SERVICE_INFO.get(svc)
     if not info or info["key"] is None:
@@ -2382,19 +2365,14 @@ async def cb_svc(cb: CallbackQuery, state: FSMContext):
         if config.GOOGLE_READY:
             kb = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(
-                    text="🔗 Войти через Google",
+                    text=_tr("service.google_login", language),
                     url=f"{config.PUBLIC_URL}/oauth/google/start?uid={cb.from_user.id}",
                 )],
-                [InlineKeyboardButton(text="🛠 Другой способ (сервисный аккаунт)", callback_data="svc:gdrive_sa")],
-                [InlineKeyboardButton(text="↩️ В меню", callback_data="menu")],
+                [InlineKeyboardButton(text=_tr("service.google_other", language), callback_data="svc:gdrive_sa")],
+                [InlineKeyboardButton(text=_tr("common.back", language), callback_data="menu")],
             ])
             await cb.message.answer(
-                "📁 <b>Google Drive — привязка в один клик:</b>\n"
-                "Жми «Войти через Google» → выбери аккаунт → «Разрешить». Всё.\n\n"
-                "⚠️ Если Google покажет «Приложение не проверено»: жми\n"
-                "«Дополнительные настройки» → «Перейти на страницу приложения (небезопасно)».\n"
-                "Это твоё же приложение — экран появляется, пока Google не проверил его (до 1 мин в консоли).\n\n"
-                "На Диске появится папка <b>ARMANI</b> — туда агент будет класть файлы.",
+                _tr("service.google_title", language) + "\n" + _tr("service.google_help", language),
                 reply_markup=kb,
             )
             await cb.answer()
@@ -2408,8 +2386,8 @@ async def cb_svc(cb: CallbackQuery, state: FSMContext):
     await state.update_data(service=svc)
     await cb.answer()
     await cb.message.answer(
-        f"{info['title']} — привязка:\n\n{info['desc']}\n\n"
-        "(просто пришли значение следующим сообщением, /cancel — отмена)"
+        f"{info['title']}\n\n{_tr(info['desc_key'], language)}\n\n"
+        + _tr("service.send_value", language)
     )
 
 
@@ -2426,12 +2404,12 @@ def _imap_check(email: str, pwd: str) -> str | None:
         msg = str(e)
         low = msg.lower()
         if "application-specific" in low or "web login required" in low:
-            return "Gmail отклонил вход: двухэтапная аутентификация не включена или это не App Password."
+            return _tr("service.gmail.error_2fa")
         if "invalid credentials" in low or "authenticationfailed" in low:
-            return "Gmail отклонил вход: адрес или пароль неверны."
-        return f"Gmail отклонил вход ({msg[:90]})."
+            return _tr("service.gmail.error_credentials")
+        return _tr("service.gmail.error_login", error=msg[:90])
     except Exception as e:
-        return f"Не удалось связаться с Gmail ({type(e).__name__}). Попробуй ещё раз."
+        return _tr("service.gmail.error_connection", error=type(e).__name__)
 
 
 def _gdrive_verify(sa_json: str, folder_id: str) -> str | None:
@@ -2443,16 +2421,16 @@ def _gdrive_verify(sa_json: str, folder_id: str) -> str | None:
     try:
         info = _json.loads(sa_json)
     except Exception:
-        return "Это не JSON-ключ Google. Скачай файл с вкладки «Ключи» сервисного аккаунта."
+        return _tr("service.drive.verify_json")
     if "client_email" not in info or "private_key" not in info:
-        return "В файле нет client_email/private_key — это не ключ сервисного аккаунта. Скачай JSON с вкладки «Ключи»."
+        return _tr("service.drive.verify_fields")
     try:
         creds = service_account.Credentials.from_service_account_info(
             info, scopes=["https://www.googleapis.com/auth/drive"]
         )
         creds.refresh(Request())
     except Exception as e:
-        return f"Ключ не активировался ({type(e).__name__}). Проверь, что Drive API включён."
+        return _tr("service.drive.verify_activation", error=type(e).__name__)
     r = httpx.get(
         f"https://www.googleapis.com/drive/v3/files/{folder_id}",
         params={"fields": "id,name", "supportsAllDrives": "true"},
@@ -2460,8 +2438,7 @@ def _gdrive_verify(sa_json: str, folder_id: str) -> str | None:
         timeout=30,
     )
     if r.status_code != 200:
-        return ("Не вижу папку: поделись ею с сервисным аккаунтом (Редактор) и пришли ссылку ещё раз. "
-                f"Проверь адрес: {info['client_email']}")
+        return _tr("service.drive.verify_folder", email=info["client_email"])
     return None
 
 
@@ -2474,6 +2451,7 @@ def _extract_folder_id(text: str) -> str:
 
 @router.message(ServiceFolder.input)
 async def on_service_folder(message: Message, state: FSMContext):
+    language = _language_for(message.from_user.id)
     raw = (message.text or "").strip()
     fid = _extract_folder_id(raw)
     data = await state.get_data()
@@ -2481,12 +2459,14 @@ async def on_service_folder(message: Message, state: FSMContext):
     sa_email = data.get("gdrive_sa_email", "")
     if not sa_json:
         await state.clear()
-        await message.answer("Контекст потерялся — начни заново: /services → Google Drive.")
+        await message.answer(_tr("service.drive.context_lost", language))
         return
-    thinking = await message.answer("⏳ Проверяю доступ к папке…")
+    thinking = await message.answer(_tr("service.drive.checking", language))
     err = await asyncio.to_thread(_gdrive_verify, sa_json, fid)
     try:
-        await thinking.edit_text(f"{'✓ Папка найдена.' if not err else '✕ ' + err}")
+        await thinking.edit_text(
+            _tr("service.drive.folder_found", language) if not err else "✕ " + err
+        )
     except TelegramBadRequest:
         pass
     if err:
@@ -2495,9 +2475,8 @@ async def on_service_folder(message: Message, state: FSMContext):
     db_helpers.set_user_setting(message.from_user.id, "gdrive_folder", fid)
     await state.clear()
     await message.answer(
-        f"✓ 📁 Google Drive привязан (папка <b>{fid[:20]}…</b>).\n"
-        "Агент теперь умеет: класть файлы в папку (со ссылками), показывать содержимое, читать файлы.",
-        reply_markup=main_menu(),
+        _tr("service.drive.connected", language, folder=html.escape(fid[:20])),
+        reply_markup=main_menu(language),
     )
 
 
@@ -2506,10 +2485,11 @@ async def on_service_file(message: Message, state: FSMContext, bot: Bot):
     import io as _io
     import json as _json
 
+    language = _language_for(message.from_user.id)
     payload = None
     if message.document:
         if (message.document.file_size or 0) > 131072:
-            await message.answer("Файл слишком большой — нужен именно ключ JSON (пару КБ).")
+            await message.answer(_tr("service.drive.file_large", language))
             return
         f = await bot.get_file(message.document.file_id)
         buf = _io.BytesIO()
@@ -2518,15 +2498,15 @@ async def on_service_file(message: Message, state: FSMContext, bot: Bot):
     elif message.text and message.text.strip().startswith("{"):
         payload = message.text.strip()
     else:
-        await message.answer("Пришли JSON-ключ документом (скрепка → Файл) или вставь его текст. /cancel — отмена.")
+        await message.answer(_tr("service.drive.send_json", language))
         return
     try:
         info = _json.loads(payload)
     except Exception:
-        await message.answer("Это не JSON-ключ. Скачай файл с вкладки «Ключи → Добавить ключ → JSON» и пришли документом.")
+        await message.answer(_tr("service.drive.invalid_json", language))
         return
     if "client_email" not in info or "private_key" not in info:
-        await message.answer("В файле нет client_email/private_key — это не ключ сервисного аккаунта.")
+        await message.answer(_tr("service.drive.missing_fields", language))
         return
     await state.update_data(gdrive_sa=payload, gdrive_sa_email=info["client_email"], service="gdrive")
     await state.set_state(ServiceFolder.input)
@@ -2534,23 +2514,18 @@ async def on_service_file(message: Message, state: FSMContext, bot: Bot):
         await message.delete()
     except TelegramBadRequest:
         pass
-    await message.answer(
-        f"✓ Ключ принят, аккаунт: <code>{info['client_email']}</code>\n\n"
-        "<b>Последний шаг — папка:</b>\n"
-        "1. Открой Google Drive → создай папку (например <code>ARMANI</code>)\n"
-        "2. Правой кнопкой по папке → <b>Настроить доступ</b>\n"
-        f"3. Добавь <code>{info['client_email']}</code> как <b>Редактор</b>\n"
-        "4. Пришли мне ссылку на папку (или просто скопируй её ID из адресной строки)"
-    )
+    await message.answer(_tr(
+        "service.drive.key_accepted", language,
+        email=html.escape(info["client_email"]),
+    ))
 
 
 @router.message(ServiceEmail.input)
 async def on_service_email(message: Message, state: FSMContext):
+    language = _language_for(message.from_user.id)
     email = (message.text or "").strip().lower()
     if "@" not in email or "." not in email.rsplit("@", 1)[-1]:
-        await message.answer(
-            "Это не похоже на email. Пришли адрес вида <code>ivan@gmail.com</code>, или /cancel."
-        )
+        await message.answer(_tr("service.email_invalid", language))
         return
     await state.update_data(gmail_email=email, service="gmail")
     await state.set_state(ServiceToken.input)
@@ -2558,23 +2533,20 @@ async def on_service_email(message: Message, state: FSMContext):
         await message.delete()
     except TelegramBadRequest:
         pass
-    await message.answer(
-        f"Адрес записал: <b>{email}</b>\n\n"
-        "Теперь пришли <b>App Password</b> — те самые 16 символов со страницы Google.\n"
-        "• Можно с пробелами — сам их уберу\n"
-        "• Если вставилось 32 символа — похоже, вставилось дважды: проверю обе половины входом\n\n"
-        "/cancel — отмена"
-    )
+    await message.answer(_tr(
+        "service.gmail.email_saved", language, email=html.escape(email)
+    ))
 
 
 @router.message(ServiceToken.input)
 async def on_service_token(message: Message, state: FSMContext):
+    language = _language_for(message.from_user.id)
     data = await state.get_data()
     svc = data.get("service")
     info = SERVICE_INFO.get(svc)
     token = (message.text or "").strip()
     if not info or not token:
-        await message.answer("Пришли значение текстом или /cancel")
+        await message.answer(_tr("service.value_empty", language))
         return
 
     if svc == "github":
@@ -2585,13 +2557,12 @@ async def on_service_token(message: Message, state: FSMContext):
                 timeout=20,
             )
         except Exception as e:
-            await message.answer(f"GitHub не ответил ({type(e).__name__}). Попробуй ещё раз или /cancel.")
+            await message.answer(_tr("service.github.error", language, error=type(e).__name__))
             return
         if r.status_code != 200:
-            await message.answer(
-                f"✕ Токен не работает (HTTP {r.status_code}). Открой ссылку из инструкции заново, "
-                "создай новый токен и пришли его. Или /cancel."
-            )
+            await message.answer(_tr(
+                "service.github.invalid_token", language, status=r.status_code
+            ))
             return
         who = r.json().get("login", "?")
         db_helpers.set_user_setting(message.from_user.id, info["key"], token)
@@ -2601,9 +2572,8 @@ async def on_service_token(message: Message, state: FSMContext):
         except TelegramBadRequest:
             pass
         await message.answer(
-            f"✓ 🐙 GitHub привязан (аккаунт <b>{who}</b>).\n"
-            "Агент теперь умеет: читать/создавать репо, класть файлы, коммитить.",
-            reply_markup=main_menu(),
+            _tr("service.github.connected", language, who=html.escape(who)),
+            reply_markup=main_menu(language),
         )
         return
 
@@ -2611,7 +2581,7 @@ async def on_service_token(message: Message, state: FSMContext):
     email = data.get("gmail_email", "")
     if not email:
         await state.set_state(ServiceEmail.input)
-        await message.answer("Сначала пришли Gmail-адрес (например <code>ivan@gmail.com</code>).")
+        await message.answer(_tr("service.gmail.first_email", language))
         return
     clean = "".join(c for c in token if c.isalnum())
     if len(clean) == 32:
@@ -2619,11 +2589,7 @@ async def on_service_token(message: Message, state: FSMContext):
     elif len(clean) == 16:
         candidates = [clean]
     else:
-        await message.answer(
-            "✕ Не похоже на App Password. Google показывает ровно <b>16 символов</b> "
-            "четырьмя группами (например <code>abcd efgh ijkl mnop</code>).\n"
-            "Открой страницу Паролей приложений заново и скопируй пароль целиком. Или /cancel."
-        )
+        await message.answer(_tr("service.gmail.invalid_password", language))
         return
     err = None
     accepted = None
@@ -2633,10 +2599,7 @@ async def on_service_token(message: Message, state: FSMContext):
             accepted = cand
             break
     if accepted is None:
-        await message.answer(
-            f"✕ {err}\n\nПроверь: 2FA включена? Пароль скопирован целиком (16 символов)? "
-            "Попробуй ещё раз или /cancel."
-        )
+        await message.answer(_tr("service.gmail.check", language, error=err or _tr("common.error", language)))
         return
     db_helpers.set_user_setting(message.from_user.id, "gmail_app_password", accepted)
     db_helpers.set_user_setting(message.from_user.id, "gmail_email", email)
@@ -2645,11 +2608,10 @@ async def on_service_token(message: Message, state: FSMContext):
         await message.delete()
     except TelegramBadRequest:
         pass
-    note = "\n(в твоём сообщении было 32 символа — взял рабочую половину, вход проверен)" if len(candidates) > 1 else ""
+    note = _tr("service.gmail.note32", language) if len(candidates) > 1 else ""
     await message.answer(
-        f"✓ 📧 Gmail привязан: <b>{email}</b>{note}\n"
-        "Агент теперь умеет: читать последние письма, искать по ящику, отправлять письма.",
-        reply_markup=main_menu(),
+        _tr("service.gmail.connected", language, email=html.escape(email), note=note),
+        reply_markup=main_menu(language),
     )
 
 
@@ -2686,12 +2648,13 @@ def _extract_doc_text(name: str, payload: bytes) -> str | None:
 async def on_document(message: Message, bot: Bot, state: FSMContext):
     import tempfile
 
+    language = _language_for(message.from_user.id)
     doc = message.document
-    name = doc.file_name or "документ"
+    name = doc.file_name or _tr("common.document", language)
     if doc.file_size and doc.file_size > 10_000_000:
-        await message.answer("Файл больше 10 МБ — не потяну. Пришли поменьше.")
+        await message.answer(_tr("document.too_large", language))
         return
-    thinking: Message = await message.answer("📄 Читаю документ…")
+    thinking: Message = await message.answer(_tr("document.reading", language))
     f = await bot.get_file(doc.file_id)
     with tempfile.NamedTemporaryFile(delete=False) as tmp:
         await bot.download_file(f.file_path, tmp)
@@ -2705,26 +2668,35 @@ async def on_document(message: Message, bot: Bot, state: FSMContext):
     text = _extract_doc_text(name, payload)
     if text is None:
         try:
-            await thinking.edit_text(
-                f"✕ Формат «{name.rsplit('.', 1)[-1]}» пока не умею. Поддерживаю: PDF, DOCX, TXT, CSV, MD, код и конфиги."
-            )
+            await thinking.edit_text(_tr(
+                "document.unsupported", language,
+                extension=html.escape(name.rsplit(".", 1)[-1]),
+            ))
         except TelegramBadRequest:
             pass
         return
     text = text[:40000]
     doc_id = db.save_doc(message.from_user.id, name, text)
     question = (message.caption or "").strip()
+    if question:
+        _auto_profile(message.from_user.id, question)
     if not question:
-        question = "Кратко: что это за документ, структура и главные пункты. По-русски."
+        question = _tr("document.default_question", language)
     try:
-        await thinking.edit_text(f"📄 <b>{html.escape(name)}</b> прочитан ({len(text) // 1024} КБ текста)\n⏳ Анализирую…")
+        await thinking.edit_text(_tr(
+            "document.read_status", language,
+            name=html.escape(name), size=len(text) // 1024,
+        ))
     except TelegramBadRequest:
         pass
     uid = message.from_user.id
     row = db.ensure_user(uid)
     tier = norm_tier(row["model"])
     result = await chat(
-        f"Документ «{name}»:\n\n{text[:15000]}\n\nВопрос пользователя: {question}",
+        _tr(
+            "document.chat_prompt", language,
+            name=name, text=text[:15000], question=question,
+        ),
         mode="text",
         memory=db.get_memory(uid),
         history=db.get_history(uid),
@@ -2734,88 +2706,158 @@ async def on_document(message: Message, bot: Bot, state: FSMContext):
     db.add_history(uid, "assistant", result)
     await _deliver_llm(message, thinking, f"📄 {name}: {question}", result, uid)
     await message.answer(
-        f"✓ Документ сохранён (id {doc_id}) — агент может читать его по запросу. "
-        "Задай вопрос по нему следующим сообщением или напиши агенту.",
-        reply_markup=main_menu(),
+        _tr("document.saved", language, id=doc_id),
+        reply_markup=main_menu(language),
     )
     await _follow_up(message)
 
 
-@router.message(Command("allow"))
+@router.message(Command("allow", ignore_case=True))
 async def adm_allow(message: Message):
     if not _admin(message):
         return
+    language = _language_for(message.from_user.id)
     parts = (message.text or "").split()
     if len(parts) != 2 or not parts[1].lstrip("-").isdigit():
-        await message.answer(
-            "Формат: <code>/allow id_пользователя</code> — открывает доступ."
-        )
+        await message.answer(_tr("admin.allow_format", language))
         return
     db.approve_user(int(parts[1]))
-    await message.answer(f"✓ Доступ открыт: <b>{parts[1]}</b>")
+    await message.answer(_tr("admin.access_opened", language, id=parts[1]))
 
 
-@router.message(Command("deny"))
+@router.message(Command("deny", ignore_case=True))
 async def adm_deny(message: Message):
     if not _admin(message):
         return
+    language = _language_for(message.from_user.id)
     parts = (message.text or "").split()
     if len(parts) != 2 or not parts[1].lstrip("-").isdigit():
-        await message.answer(
-            "Формат: <code>/deny id_пользователя</code> — закрывает доступ "
-            "(история сохраняется)."
-        )
+        await message.answer(_tr("admin.deny_format", language))
         return
     db.revoke_user(int(parts[1]))
-    await message.answer(f"✓ Доступ закрыт: <b>{parts[1]}</b>")
+    await message.answer(_tr("admin.access_closed", language, id=parts[1]))
 
 
-@router.message(Command("who"))
+USERS_PAGE_SIZE = 10
+
+
+def _format_users_page(rows: list[dict], total: int, approved_total: int, page: int, pages: int, language: str | None = None) -> str:
+    """Компактный HTML-список без имён/ID, которых нет в БД."""
+    language = language or i18n.current_language()
+    lines = [
+        _tr("admin.users.title", language, total=total),
+        _tr("admin.users.open", language, open=approved_total, page=page, pages=pages),
+    ]
+    if not rows:
+        lines.append(_tr("admin.users.empty", language))
+    for row in rows:
+        name = " ".join(
+            str(row.get(key) or "").strip() for key in ("first_name", "last_name")
+        ).strip() or _tr("admin.users.name_missing", language)
+        username = str(row.get("username") or "").strip().lstrip("@")
+        identity = f"@{html.escape(username)}" if username else _tr("admin.users.username_missing", language)
+        uid = int(row["user_id"])
+        if uid in config.ADMIN_IDS:
+            status = _tr("admin.users.admin", language)
+        elif row.get("approved"):
+            status = _tr("admin.users.open_status", language)
+        else:
+            status = _tr("admin.users.closed_status", language)
+        lines.append(f"▸ <b>{html.escape(name)}</b> · ID <code>{uid}</code>")
+        lines.append(f"  {identity} · {status}")
+    lines.append(_tr("admin.users.footer", language))
+    if page < pages:
+        lines.append(_tr("admin.users.next", language, page=page + 1))
+    return "\n".join(lines)
+
+
+async def _refresh_user_profiles(bot: Bot, rows: list[dict]) -> None:
+    """Дозаполнить старые записи, не превышая 10 Bot API-запросов на страницу."""
+    if bot is None:
+        return
+    for row in rows:
+        try:
+            chat = await asyncio.wait_for(bot.get_chat(row["user_id"]), timeout=4)
+            chat_type = getattr(chat, "type", None)
+            if chat_type is not None and getattr(chat_type, "value", chat_type) != "private":
+                continue
+            db.update_profile(
+                row["user_id"],
+                username=getattr(chat, "username", None),
+                first_name=getattr(chat, "first_name", None),
+                last_name=getattr(chat, "last_name", None),
+            )
+        except Exception:
+            # Бот мог быть заблокирован или профиль недоступен — показываем сохранённое.
+            pass
+        await asyncio.sleep(0.05)
+
+
+@router.message(Command("users", ignore_case=True))
+async def adm_users(message: Message, bot: Bot):
+    if not _admin(message):
+        return
+    language = _language_for(message.from_user.id)
+    parts = (message.text or "").split()
+    if len(parts) > 2 or (len(parts) == 2 and not parts[1].isdigit()):
+        await message.answer(_tr("admin.users.format", language))
+        return
+    page = max(1, int(parts[1])) if len(parts) == 2 else 1
+    total = db.user_count()
+    pages = max(1, (total + USERS_PAGE_SIZE - 1) // USERS_PAGE_SIZE)
+    if page > pages:
+        await message.answer(_tr("admin.users.no_page", language, page=page, pages=pages))
+        return
+    rows = db.list_users(limit=USERS_PAGE_SIZE, offset=(page - 1) * USERS_PAGE_SIZE)
+    if rows:
+        await _refresh_user_profiles(bot, rows)
+        rows = db.list_users(limit=USERS_PAGE_SIZE, offset=(page - 1) * USERS_PAGE_SIZE)
+    await message.answer(_format_users_page(rows, total, db.approved_count(), page, pages, language))
+
+
+@router.message(Command("who", ignore_case=True))
 async def adm_who(message: Message):
     if not _admin(message):
         return
+    language = _language_for(message.from_user.id)
     with db._lock:
         rows = db._get().execute(
             "SELECT user_id, created_at FROM users WHERE approved = 1 "
             "ORDER BY created_at DESC LIMIT 20"
         ).fetchall()
     if not rows:
-        await message.answer("Список пуст.")
+        await message.answer(_tr("admin.list_empty", language))
         return
     lines = "\n".join(f"▸ <code>{r['user_id']}</code> · {r['created_at']}" for r in rows)
     await message.answer(
-        f"👥 <b>Доступ открыт ({len(rows)}):</b>\n{lines}\n\n"
-        "Новая одноразовая ссылка: /invite\n"
-        "Закрыть доступ: /deny id"
+        _tr("admin.who_title", language, count=len(rows)) + "\n" + lines + "\n"
+        + _tr("admin.who_footer", language)
     )
 
 
-@router.message(Command("addkey"))
+@router.message(Command("addkey", ignore_case=True))
 async def adm_addkey(message: Message):
     if not _admin(message):
         return
+    language = _language_for(message.from_user.id)
     parts = (message.text or "").split()
     if len(parts) != 2 or not parts[1].startswith(("tpk_", "sk-", "AI")):
-        await message.answer(
-            "Формат: <code>/addkey новый_ключ</code>\n"
-            "Заменяет ключ текстовой нейросети (cheapdev/Gemini) на лету, без передеплоя. "
-            "Ключ проверяется тестовым запросом."
-        )
+        await message.answer(_tr("admin.addkey_format", language))
         return
     new_key = parts[1]
-    status: Message = await message.answer("⏳ Проверяю ключ тестовым запросом…")
+    status: Message = await message.answer(_tr("admin.checking_key", language))
     old = effective_text_key()
     try:
         import db as _db
 
         _db.admin_set_setting("text_api_key", new_key)
         result = await chat(
-            "Ответь одним словом: работает?",
+            _tr("admin.key_test_prompt", language),
             mode="text", memory="", history=None, tier="flash",
         )
-        await status.edit_text(
-            f"✓ Ключ заменён и работает. Ответ модели: «{html.escape(result[:50])}»"
-        )
+        await status.edit_text(_tr(
+            "admin.key_replaced", language, answer=html.escape(result[:50])
+        ))
     except Exception as e:
         # откат на старый ключ
         try:
@@ -2824,9 +2866,9 @@ async def adm_addkey(message: Message):
             _db.admin_set_setting("text_api_key", old)
         except Exception:
             pass
-        await status.edit_text(
-            f"✕ Новый ключ не работает ({html.escape(str(e)[:120])}). Старый возвращён."
-        )
+        await status.edit_text(_tr(
+            "admin.key_failed", language, error=html.escape(str(e)[:120])
+        ))
 
 
 @router.message()
@@ -2844,7 +2886,8 @@ async def fallback(message: Message, state: FSMContext):
         await on_prompt(message, state, None)
         return
     await state.clear()
+    language = _language_for(message.from_user.id)
     await message.answer(
-        "Не понял. Выбери действие в меню — или пришли фото, опишу его:",
-        reply_markup=main_menu(),
+        _tr("fallback.unknown", language),
+        reply_markup=main_menu(language),
     )

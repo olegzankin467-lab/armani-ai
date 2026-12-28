@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 
 import config
+import i18n
 
 _conn: sqlite3.Connection | None = None
 _lock = threading.Lock()
@@ -32,6 +33,11 @@ def _get() -> sqlite3.Connection:
             "ALTER TABLE users ADD COLUMN current_chat INTEGER",
             "ALTER TABLE users ADD COLUMN mode TEXT DEFAULT 'text'",
             "ALTER TABLE users ADD COLUMN approved INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN username TEXT DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN first_name TEXT DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN last_name TEXT DEFAULT ''",
+            # NULL means that the first-entry language choice is still required.
+            "ALTER TABLE users ADD COLUMN language TEXT",
             "ALTER TABLE chat_history ADD COLUMN chat_id INTEGER DEFAULT 1",
         ):
             try:
@@ -117,6 +123,17 @@ def _get() -> sqlite3.Connection:
     return _conn
 
 
+def _default_chat_title(conn: sqlite3.Connection, user_id: int) -> str:
+    try:
+        row = conn.execute("SELECT language FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    language = row["language"] if row else None
+    import i18n
+
+    return i18n.t("chat.default_title", language or "ru")
+
+
 def ensure_user(user_id: int) -> sqlite3.Row:
     with _lock:
         conn = _get()
@@ -129,7 +146,7 @@ def ensure_user(user_id: int) -> sqlite3.Row:
             token = uuid.uuid4().hex[:16]
             cur = conn.execute(
                 "INSERT INTO chats (user_id, title, share_token) VALUES (?, ?, ?)",
-                (user_id, "Мой чат", token),
+                (user_id, _default_chat_title(conn, user_id), token),
             )
             first_chat = cur.lastrowid
             conn.execute(
@@ -144,6 +161,69 @@ def ensure_user(user_id: int) -> sqlite3.Row:
         return conn.execute(
             "SELECT * FROM users WHERE user_id = ?", (user_id,)
         ).fetchone()
+
+
+def update_profile(
+    user_id: int,
+    username: str | None = None,
+    first_name: str | None = None,
+    last_name: str | None = None,
+) -> None:
+    """Сохранить публичные данные Telegram-профиля без создания чата."""
+    values = (
+        str(username or "").strip().lstrip("@")[:32],
+        str(first_name or "").strip()[:64],
+        str(last_name or "").strip()[:64],
+    )
+    with _lock:
+        conn = _get()
+        row = conn.execute(
+            "SELECT username, first_name, last_name FROM users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        current = tuple((row[key] or "") for key in ("username", "first_name", "last_name")) if row else None
+        if current == values:
+            return
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        conn.execute(
+            "UPDATE users SET username = ?, first_name = ?, last_name = ? WHERE user_id = ?",
+            (*values, user_id),
+        )
+        conn.commit()
+
+
+def get_user_language(user_id: int) -> str | None:
+    """Return the saved UI language, or None when first entry is incomplete."""
+    with _lock:
+        row = _get().execute(
+            "SELECT language FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return row["language"] if row else None
+
+
+def set_language(user_id: int, language: str) -> None:
+    """Persist the per-user RU/EN/ZH preference without creating a chat."""
+    language = str(language or "").strip().lower()
+    if language not in {"ru", "en", "zh"}:
+        raise ValueError("unsupported language")
+    with _lock:
+        conn = _get()
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        # Only unnamed/default titles follow the interface language.  A user-
+        # supplied chat name is storage content and must remain untouched.
+        default_titles = ("Мой чат", "My chat", "我的聊天", "New chat", "Новый чат")
+        conn.execute(
+            "UPDATE users SET language = ? WHERE user_id = ?", (language, user_id)
+        )
+        has_chats = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chats'"
+        ).fetchone()
+        if has_chats:
+            conn.execute(
+                "UPDATE chats SET title = ? WHERE user_id = ? AND title IN (?,?,?,?,?)",
+                (i18n.t("chat.default_title", language), user_id, *default_titles),
+            )
+        conn.commit()
 
 
 # ------------------------------------------------------------------- чаты
@@ -176,7 +256,7 @@ def create_chat(user_id: int, title: str = "") -> int:
     with _lock:
         conn = _get()
         if not title:
-            title = "New chat"
+            title = _default_chat_title(conn, user_id)
         cur = conn.execute(
             "INSERT INTO chats (user_id, title, share_token) VALUES (?, ?, ?)",
             (user_id, title[:60], uuid.uuid4().hex[:16]),
@@ -277,7 +357,7 @@ def delete_chat(user_id: int, chat_id: int) -> None:
             else:
                 cur = conn.execute(
                     "INSERT INTO chats (user_id, title, share_token) VALUES (?, ?, ?)",
-                    (user_id, "New chat", uuid.uuid4().hex[:16]),
+                    (user_id, _default_chat_title(conn, user_id), uuid.uuid4().hex[:16]),
                 )
                 conn.execute(
                     "UPDATE users SET current_chat = ? WHERE user_id = ?",
@@ -315,15 +395,20 @@ def chat_messages_after(chat_id: int, after_id: int, limit: int = 50) -> list[di
 
 
 def chat_export_text(chat_id: int) -> str:
+    import i18n
+
     chat = get_chat(chat_id)
+    language = get_user_language(chat["user_id"])
     msgs = chat_messages(chat_id, limit=500)
-    lines = [f"ARMANI AI — чат «{chat['title']}»", ""]
+    import photos
+
+    lines = [i18n.t("export.chat_title", language, title=chat["title"]), ""]
     for m in msgs:
-        who = "Пользователь" if m["role"] == "user" else "ARMANI AI"
+        who = i18n.t("chat.user", language) if m["role"] == "user" else "ARMANI AI"
         lines.append(f"[{who}] ({m['time']})")
-        lines.append(m["content"])
+        lines.append(photos.render_history_labels(m["content"], language))
         lines.append("")
-    return "\n".join(lines) or "Чат пуст"
+    return "\n".join(lines) or i18n.t("export.empty_chat", language)
 
 
 # ------------------------------------------------------- модель и память
@@ -449,6 +534,24 @@ def all_user_ids() -> list[int]:
         return [r["user_id"] for r in rows]
 
 
+def user_count() -> int:
+    with _lock:
+        return int(_get().execute("SELECT COUNT(*) FROM users").fetchone()[0])
+
+
+def list_users(limit: int = 10, offset: int = 0) -> list[dict]:
+    """Постраничный список профилей для admin-команды /users."""
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    with _lock:
+        rows = _get().execute(
+            "SELECT user_id, username, first_name, last_name, approved, created_at "
+            "FROM users ORDER BY created_at DESC, user_id DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
 def stats() -> dict:
     with _lock:
         conn = _get()
@@ -468,7 +571,8 @@ def user_info(user_id: int) -> dict | None:
     with _lock:
         conn = _get()
         row = conn.execute(
-            "SELECT user_id, model, memory, created_at FROM users WHERE user_id = ?",
+            "SELECT user_id, model, memory, username, first_name, last_name, approved, created_at "
+            "FROM users WHERE user_id = ?",
             (user_id,),
         ).fetchone()
         if not row:
@@ -488,6 +592,10 @@ def user_info(user_id: int) -> dict | None:
             "user_id": row["user_id"],
             "model": row["model"],
             "memory": row["memory"],
+            "username": row["username"] or "",
+            "first_name": row["first_name"] or "",
+            "last_name": row["last_name"] or "",
+            "approved": bool(row["approved"]),
             "created_at": row["created_at"],
             "chats": chats,
             "messages": msgs,

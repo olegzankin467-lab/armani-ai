@@ -23,6 +23,7 @@ def check(name: str, fn):
 
 # ---------------------------------------------------------------- импорты
 import handlers  # noqa: E402
+import memory as memory_mod  # noqa: E402
 import photos  # noqa: E402
 import sanitizer as S  # noqa: E402
 import webapp  # noqa: E402
@@ -749,8 +750,369 @@ def new_clears_pending_and_question_guard():
     assert "максимальную поддерживаемую версию" in sys_txt, "запрет списков совместимости потерян"
 
 
+# ------------------------------------------------------------- память и redesign
+
+def telegram_memory_removed():
+    src = open("handlers.py", encoding="utf-8").read()
+    bot_src = open("bot.py", encoding="utf-8").read()
+    for forbidden in (
+        'Command("memory")', 'Command("forget")', 'F.data == "meminfo"',
+        'F.data == "memory"', 'F.data == "memory_edit"', 'F.data == "memory_clear"',
+        "memory_keyboard", "on_memory_input", "_profile_add",
+        'prompt.lower().startswith("запомни")',
+    ):
+        assert forbidden not in src, f"TG memory entry point остался: {forbidden}"
+    assert 'BotCommand(command="memory"' not in bot_src, "команда /memory вернулась в шапку"
+    for name in ("Memory", "cmd_memory", "cmd_forget", "cb_memory", "cb_meminfo"):
+        assert not hasattr(handlers, name), f"TG handler ещё существует: {name}"
+    labels = [b.text for row in handlers.main_menu().inline_keyboard for b in row]
+    assert not any("Память" in label for label in labels), labels
+
+
+def profile_storage_and_users_query():
+    import sqlite3
+
+    import db
+
+    old_conn = db._conn
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE users (user_id INTEGER PRIMARY KEY, "
+        "created_at TEXT DEFAULT (datetime('now')), username TEXT DEFAULT '', "
+        "first_name TEXT DEFAULT '', last_name TEXT DEFAULT '', approved INTEGER DEFAULT 0)"
+    )
+    db._conn = conn
+    try:
+        db.update_profile(9001, username="@ivan_p", first_name="Иван", last_name="Петров")
+        db.update_profile(9002, username="friend", first_name="Друг", last_name="Тест")
+        db.approve_user(9001)
+        assert db.user_count() == 2 and db.approved_count() == 1
+        rows = {row["user_id"]: row for row in db.list_users()}
+        assert rows[9001]["username"] == "ivan_p"
+        assert rows[9001]["first_name"] == "Иван" and rows[9001]["last_name"] == "Петров"
+        assert rows[9001]["approved"] == 1 and rows[9002]["approved"] == 0
+        db.update_profile(9001, username=None, first_name="Новое", last_name=None)
+        updated = next(row for row in db.list_users() if row["user_id"] == 9001)
+        assert updated["username"] == "" and updated["first_name"] == "Новое"
+        assert updated["last_name"] == ""
+        assert len(db.list_users(limit=1, offset=1)) == 1
+    finally:
+        db._conn = old_conn
+        conn.close()
+
+
+def profile_capture_middleware():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    captured = []
+    user = SimpleNamespace(
+        id=9003, username="profile_user", first_name="Профиль", last_name="Тест", is_bot=False
+    )
+    event = SimpleNamespace(
+        message=SimpleNamespace(from_user=user), callback_query=None,
+        my_chat_member=None, pre_checkout_query=None, chat_join_request=None,
+    )
+
+    async def handler(event, data):
+        return "ok"
+
+    old_mode = handlers.config.ACCESS_MODE
+    handlers.config.ACCESS_MODE = "open"
+    try:
+        with patch.object(
+            handlers.db, "update_profile",
+            side_effect=lambda *args, **kwargs: captured.append((args, kwargs)),
+        ):
+            result = asyncio.run(handlers.AccessGate()(handler, event, {}))
+        assert result == "ok" and len(captured) == 1
+        assert captured[0][0][0] == 9003
+        assert captured[0][1]["username"] == "profile_user"
+    finally:
+        handlers.config.ACCESS_MODE = old_mode
+
+
+def admin_users_command():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    admin_id = 9100
+    state = {
+        9101: {"user_id": 9101, "username": "", "first_name": "", "last_name": "", "approved": 1},
+        9102: {"user_id": 9102, "username": "friend", "first_name": "Друг <b>", "last_name": "Тест", "approved": 0},
+    }
+    calls = []
+
+    class FakeBot:
+        async def get_chat(self, uid):
+            calls.append(uid)
+            if uid == 9101:
+                return SimpleNamespace(
+                    id=uid, username="ivan_p", first_name="Иван", last_name="Петров", type="private"
+                )
+            return SimpleNamespace(
+                id=uid, username="friend", first_name="Друг <b>", last_name="Тест", type="private"
+            )
+
+    class FakeMessage:
+        def __init__(self, uid):
+            self.from_user = SimpleNamespace(id=uid)
+            self.text = "/users"
+            self.answers = []
+
+        async def answer(self, text, **kwargs):
+            self.answers.append(text)
+
+    def list_users(limit=10, offset=0):
+        return [dict(state[uid]) for uid in sorted(state, reverse=True)]
+
+    def update_profile(uid, username=None, first_name=None, last_name=None):
+        state[uid].update({
+            "username": str(username or "").lstrip("@"),
+            "first_name": str(first_name or ""),
+            "last_name": str(last_name or ""),
+        })
+
+    async def scenario():
+        with (
+            patch.object(handlers.config, "ADMIN_IDS", {admin_id}),
+            patch.object(handlers.db, "user_count", return_value=2),
+            patch.object(handlers.db, "approved_count", return_value=1),
+            patch.object(handlers.db, "list_users", side_effect=list_users),
+            patch.object(handlers.db, "update_profile", side_effect=update_profile),
+        ):
+            message = FakeMessage(admin_id)
+            await handlers.adm_users(message, FakeBot())
+            assert len(message.answers) == 1
+            text = message.answers[0]
+            assert "Пользователи: 2" in text and "Иван Петров" in text
+            assert "@ivan_p" in text and "ID <code>9101</code>" in text
+            assert "Друг &lt;b&gt;" in text and "доступ закрыт" in text
+            assert "Отключить: /deny ID" in text
+            assert calls == [9102, 9101], calls
+            outsider = FakeMessage(9999)
+            await handlers.adm_users(outsider, FakeBot())
+            assert not outsider.answers and calls == [9102, 9101]
+
+    asyncio.run(scenario())
+    import commands
+
+    assert "users" in [cmd.command for cmd in commands.make_commands("ru", admin=True)]
+
+
+def explicit_self_fact_extraction():
+    positive = [
+        "Я живу в Казани", "Я учусь в университете", "Я работаю в Москве",
+        "Я увлекаюсь фотографией", "Я был в Москве", "Мне 30 лет",
+        "У меня есть собака", "Я из Казани", "Меня зовут Иван",
+        "Живу в Казани", "Увлекаюсь фотографией",
+    ]
+    for text in positive:
+        assert memory_mod.extract_self_facts(text) == [text], (text, memory_mod.extract_self_facts(text))
+    negative = [
+        "Как дела?", "Напиши, что я живу в Казани", "Я хочу жить в Казани",
+        "Он живёт в Казани", "Я был уверен", "Я живу в Казани?",
+        "БОТ: я живу в Казани", "ЮЗЕР: я живу в Казани",
+        "Бот ответил: я работаю в Москве", "Вот текст: я живу в Казани",
+        "Я работал бы в Москве",
+    ]
+    for text in negative:
+        assert not memory_mod.extract_self_facts(text), (text, memory_mod.extract_self_facts(text))
+    multi = memory_mod.extract_self_facts("Я живу в Казани.\nЯ учусь в университете")
+    assert len(multi) == 2, multi
+
+    import db
+
+    old_get, old_set = db.get_memory, db.set_memory
+    values: dict[int, str] = {}
+    db.get_memory = lambda uid: values.get(uid, "")
+    db.set_memory = lambda uid, value: values.__setitem__(uid, value)
+    try:
+        added = memory_mod.remember_explicit(UID, "Я живу в Казани")
+        assert added == ["Я живу в Казани"] and "Я живу в Казани" in values[UID]
+        before = values[UID]
+        memory_mod.remember_explicit(UID, "БОТ: я работаю в Москве")
+        memory_mod.remember_explicit(UID, "Я живу в Казани")
+        assert values[UID] == before, "бот/дубль должны игнорироваться"
+    finally:
+        db.get_memory, db.set_memory = old_get, old_set
+
+
+def telegram_auto_memory_current_turn():
+    """A newly remembered fact is available to the model in this same turn."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    values: dict[int, str] = {}
+    row = {"user_id": UID, "model": "flash", "memory": ""}
+    captured: dict[str, str] = {}
+
+    class FakeState:
+        async def get_data(self):
+            return {"mode": "text"}
+
+        async def set_state(self, state):
+            return None
+
+        async def update_data(self, **kwargs):
+            return None
+
+    class FakeStatus:
+        async def edit_text(self, text, **kwargs):
+            return None
+
+    class FakeMessage:
+        from_user = SimpleNamespace(id=UID)
+        text = "Я живу в Казани"
+        caption = None
+        photo = None
+        media_group_id = None
+        bot = None
+
+        async def answer(self, text, **kwargs):
+            return FakeStatus()
+
+    def ensure_user(uid):
+        row["memory"] = values.get(uid, "")
+        return row
+
+    async def fake_run(message, status, prompt, mode, memory, tier, label):
+        captured["memory"] = memory
+
+    async def scenario():
+        with (
+            patch.object(handlers.db, "ensure_user", side_effect=ensure_user),
+            patch.object(handlers.db, "get_user_language", return_value="ru"),
+            patch.object(handlers.db, "get_memory", side_effect=lambda uid: values.get(uid, "")),
+            patch.object(handlers.db, "set_memory", side_effect=lambda uid, value: values.__setitem__(uid, value)),
+            patch.object(handlers.db, "get_history", return_value=[]),
+            patch.object(handlers, "_run_text_task", new=fake_run),
+        ):
+            await handlers.on_prompt(FakeMessage(), FakeState(), None)
+
+    asyncio.run(scenario())
+    assert "Я живу в Казани" in values[UID], values
+    assert "Я живу в Казани" in captured["memory"], captured
+
+
+def memory_api_edit_and_auth():
+    async def scenario():
+        from aiohttp.test_utils import TestClient, TestServer
+
+        import db
+
+        old_get, old_set = db.get_memory, db.set_memory
+        values = {UID: "Старая память"}
+        db.get_memory = lambda uid: values.get(uid, "")
+        db.set_memory = lambda uid, value: values.__setitem__(uid, value)
+        app = webapp.build_app()
+        server = TestServer(app)
+        await server.start_server()
+        client = TestClient(server)
+        token = webapp.chats_token_create(UID)
+        try:
+            r = await client.get(f"/chats/{token}/memory")
+            assert r.status == 200 and (await r.json())["memory"] == "Старая память"
+            r = await client.post(f"/chats/{token}/memory", json={"memory": "  Я живу в Казани.  "})
+            assert r.status == 200 and values[UID] == "Я живу в Казани."
+            r = await client.post(f"/chats/{token}/memory", json={"memory": ""})
+            assert r.status == 200 and values[UID] == "", "очистка памяти сломалась"
+            r = await client.post(f"/chats/{token}/memory", json={"memory": "x" * 2001})
+            assert r.status == 400, "лимит памяти не enforced"
+            r = await client.get("/chats/not-a-valid-token/memory")
+            assert r.status == 404, "чужой/expired токен получил доступ к памяти"
+        finally:
+            await client.close()
+            await server.close()
+            webapp._CHATS_TOKENS.pop(token, None)
+            db.get_memory, db.set_memory = old_get, old_set
+
+    asyncio.run(scenario())
+
+
+def miniapp_chat_send_preserved():
+    """HTTP /send: чат отвечает, IDs сохраняются, явный факт попадает в память."""
+    from unittest.mock import patch
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def scenario():
+        chat_row = {"user_id": UID, "title": "Тестовый чат"}
+        values: dict[int, str] = {}
+        history: list[dict] = []
+        ids = iter((10, 11))
+        captured: dict = {}
+
+        async def fake_chat(prompt, mode="text", memory="", history=None, tier="flash"):
+            captured.update({"prompt": prompt, "memory": memory, "tier": tier})
+            return "Ответ модели"
+
+        async def fake_autoname(uid, prompt):
+            return None
+
+        def add_history(uid, role, content):
+            history.append({"role": role, "content": content})
+            return next(ids)
+
+        with (
+            patch.object(webapp.db, "get_chat", return_value=chat_row),
+            patch.object(webapp.db, "get_current_chat", return_value=1),
+            patch.object(webapp.db, "set_current_chat", lambda *args: None),
+            patch.object(
+                webapp.db, "ensure_user",
+                side_effect=lambda uid: {"memory": values.get(uid, ""), "model": "flash"},
+            ),
+            patch.object(webapp.db, "get_history", return_value=[]),
+            patch.object(webapp.db, "add_history", side_effect=add_history),
+            patch.object(webapp.db, "get_memory", side_effect=lambda uid: values.get(uid, "")),
+            patch.object(webapp.db, "set_memory", side_effect=lambda uid, value: values.__setitem__(uid, value)),
+            patch.object(qwen, "chat", new=fake_chat),
+            patch.object(handlers, "_autoname_chat", new=fake_autoname),
+            patch.object(webapp, "_mirror_text", lambda *args: None),
+        ):
+            app = webapp.build_app()
+            server = TestServer(app)
+            await server.start_server()
+            client = TestClient(server)
+            token = webapp.chats_token_create(UID)
+            webapp._SEND_LAST.clear()
+            try:
+                r = await client.post(
+                    f"/chats/{token}/send",
+                    json={"chat_id": 1, "text": "Я живу в Казани"},
+                )
+                d = await r.json()
+                assert r.status == 200 and d.get("ok") == 1, d
+                assert d["ids"] == {"user": 10, "assistant": 11}, d
+                assert "Ответ модели" in d["answer_html"]
+                assert "Я живу в Казани" in values[UID]
+                assert "Я живу в Казани" in captured["memory"], captured
+                assert len(history) == 2
+                await asyncio.sleep(0)
+            finally:
+                await client.close()
+                await server.close()
+                webapp._CHATS_TOKENS.pop(token, None)
+                webapp._SEND_LAST.clear()
+
+    asyncio.run(scenario())
+
+
+def miniapp_redesign():
+    t = asyncio.run(_page())
+    assert "<svg" in t and "min-height:58px" in t and "min-height:52px" in t, \
+        "крупные плоские кнопки/SVG lost"
+    assert 'id="memoryinput"' in t and "saveMemory()" in t and "clearMemory()" in t, \
+        "редактирование памяти отсутствует в мини-апе"
+    assert "showSection('memory')" in t and "loadMemory()" in t, "memory tab not wired"
+    assert "aurora" not in t and "initDodge" not in t, "старый анимированный/glass UI вернулся"
+    assert "Выберите чат или напишите сообщение" in t
+
+
 # ------------------------------------------------------------- 5. панель мини-апа
 async def _page():
+    from unittest.mock import patch
     from aiohttp.test_utils import TestClient, TestServer
 
     app = webapp.build_app()
@@ -758,7 +1120,10 @@ async def _page():
     await server.start_server()
     client = TestClient(server)
     token = webapp.chats_token_create(UID)
-    t = await (await client.get(f"/chats/{token}")).text()
+    # Existing-panel regressions start after onboarding; first-entry is covered separately.
+    with patch.object(webapp.db, "get_user_language", return_value="ru"):
+        t = await (await client.get(f"/chats/{token}")).text()
+    await client.close()
     await server.close()
     return t
 
@@ -774,12 +1139,12 @@ def page_zoom_fix():
 def page_features():
     t = __import__("asyncio").run(_page())
     assert "lastId=" in t, "потеряна живая синхронизация (lastId)"
-    assert ">New<" in t and ">Edit<" in t and ">Delete<" in t and ">Share<" in t and ">Send<" in t, \
-        "кнопки-слова (iOS-стиль) потеряны"
-    assert "aurora" in t, "потерян живой градиент"
-    assert "initDodge" in t, "потеряны магнитные кнопки"
-    assert "Тапни вкладку сверху" in t, "потеряна подсказка-навигация"
+    assert ">Новый<" in t and ">Изменить<" in t and ">Удалить<" in t and ">Поделиться<" in t, \
+        "кнопки управления чатом потеряны"
+    assert 'aria-label="Отправить"' in t and 'id="sendbtn"' in t, "кнопка отправки потерялась"
+    assert "Выберите чат или напишите сообщение" in t, "потеряна подсказка-навигация"
     assert ".photo{width:100%;max-width:420px" in t, "фото в панели перестало быть крупным"
+    assert "viewportStableHeight" in t and "},3000)" in t, "flex/viewport или polling сломаны"
 
 
 def share_page_ok():
@@ -848,6 +1213,270 @@ def photo_routes_registered():
     assert any(p.startswith("/chat/") and "/photo/{pid}" in p for p in paths), "нет /chat/{token}/photo/{pid}"
 
 
+# ------------------------------------------------------------- localization
+
+
+def localization_catalog_and_menus():
+    import i18n
+
+    i18n.validate_catalog()
+    expected = {
+        "ru": "🎨 Картинка",
+        "en": "🎨 Image",
+        "zh": "🎨 图像",
+    }
+    for language, label in expected.items():
+        labels = [b.text for row in handlers.main_menu(language).inline_keyboard for b in row]
+        assert label in labels, (language, labels)
+        assert any("🌐" in text for text in labels), labels
+    keyboard = handlers.language_keyboard()
+    callbacks = [b.callback_data for row in keyboard.inline_keyboard for b in row]
+    assert callbacks == ["lang:ru", "lang:en", "lang:zh"], callbacks
+    import commands
+
+    for language, expected in (("ru", "Язык"), ("en", "Language"), ("zh", "语言")):
+        descriptions = [cmd.description for cmd in commands.make_commands(language)]
+        assert expected in descriptions, (language, descriptions)
+
+
+def command_menu_registration_defaults():
+    """Legacy users must not inherit an English menu at bot startup."""
+    import commands
+
+    class FakeBot:
+        def __init__(self):
+            self.calls = []
+
+        async def set_my_commands(self, items, scope):
+            self.calls.append((items, scope))
+
+    async def scenario():
+        bot = FakeBot()
+        languages = {1001: None, 1002: "en", 1003: "unsupported"}
+        await commands.register_command_menus(
+            bot, languages, lambda uid: languages[uid]
+        )
+        assert len(bot.calls) == 4, bot.calls
+        global_descriptions = [c.description for c in bot.calls[0][0]]
+        assert "Язык" in global_descriptions, global_descriptions
+        by_user = {
+            getattr(scope, "chat_id", None): [c.description for c in items]
+            for items, scope in bot.calls[1:]
+        }
+        assert "Язык" in by_user[1001], by_user
+        assert "Language" in by_user[1002], by_user
+        assert "Язык" in by_user[1003], by_user
+
+    asyncio.run(scenario())
+
+
+def admin_commands_always_russian():
+    """Developer/admin command descriptions never follow the UI language."""
+    import commands
+    from unittest.mock import patch
+
+    class FakeBot:
+        def __init__(self):
+            self.calls = []
+
+        async def set_my_commands(self, items, scope):
+            self.calls.append((items, scope))
+
+    async def scenario():
+        with patch.object(commands.config, "ADMIN_IDS", {1002}):
+            admin_bot = FakeBot()
+            await commands.set_user_commands(admin_bot, 1002, "en")
+            admin_descriptions = [c.description for c in admin_bot.calls[0][0]]
+            assert "Язык" in admin_descriptions, admin_descriptions
+            assert "Language" not in admin_descriptions, admin_descriptions
+            assert "users" in [c.command for c in admin_bot.calls[0][0]]
+
+            user_bot = FakeBot()
+            await commands.set_user_commands(user_bot, 1001, "en")
+            user_descriptions = [c.description for c in user_bot.calls[0][0]]
+            assert "Language" in user_descriptions, user_descriptions
+            assert "users" not in [c.command for c in user_bot.calls[0][0]]
+
+    asyncio.run(scenario())
+
+
+def command_filters_accept_capitalized():
+    """/Language must open the picker instead of falling into unknown-command."""
+    from types import SimpleNamespace
+    from aiogram.filters.command import Command, CommandStart
+
+    language_handler = next(
+        h for h in handlers.router.message.handlers if h.callback is handlers.cmd_language
+    )
+    start_handler = next(
+        h for h in handlers.router.message.handlers if h.callback is handlers.cmd_start
+    )
+    language_filter = language_handler.filters[0].callback
+    start_filter = start_handler.filters[0].callback
+    assert isinstance(language_filter, Command) and language_filter.ignore_case
+    assert isinstance(start_filter, CommandStart) and start_filter.ignore_case
+
+    async def scenario():
+        for text in ("/language", "/Language", "/LANGUAGE"):
+            parsed = await language_filter.parse_command(text, None)
+            assert parsed.command.casefold() == "language", parsed
+        for text in ("/start", "/Start"):
+            parsed = await start_filter.parse_command(text, None)
+            assert parsed.command.casefold() == "start", parsed
+
+    asyncio.run(scenario())
+    for text in ("/language", "/Language", "/start", "/Start"):
+        event = SimpleNamespace(message=SimpleNamespace(text=text))
+        assert handlers._is_language_update(event), text
+
+
+def language_persistence():
+    import sqlite3
+    import db
+
+    old_conn = db._conn
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE users (user_id INTEGER PRIMARY KEY, language TEXT)")
+    db._conn = conn
+    try:
+        assert db.get_user_language(7001) is None
+        db.set_language(7001, "en")
+        assert db.get_user_language(7001) == "en"
+        db.set_language(7001, "zh")
+        assert db.get_user_language(7001) == "zh"
+        try:
+            db.set_language(7001, "de")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unsupported language was accepted")
+        assert db.get_user_language(7001) == "zh"
+    finally:
+        db._conn = old_conn
+        conn.close()
+
+
+def first_entry_language_gate():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    calls = []
+
+    class FakeMessage:
+        def __init__(self, text):
+            self.text = text
+            self.from_user = SimpleNamespace(id=7002, is_bot=False)
+            self.answers = []
+
+        async def answer(self, text, **kwargs):
+            self.answers.append((text, kwargs))
+
+    async def scenario():
+        message = FakeMessage("/new")
+        event = SimpleNamespace(
+            message=message, callback_query=None, my_chat_member=None,
+            pre_checkout_query=None, chat_join_request=None,
+        )
+
+        async def handler(event, data):
+            calls.append("handled")
+            return "ok"
+
+        with (
+            patch.object(handlers.config, "ACCESS_MODE", "open"),
+            patch.object(handlers.db, "get_user_language", return_value=None),
+            patch.object(handlers.db, "is_approved", return_value=True),
+            patch.object(handlers, "_capture_profile", lambda user: None),
+        ):
+            result = await handlers.AccessGate()(handler, event, {})
+            assert result is None and not calls
+            assert message.answers and "Choose your language" in message.answers[0][0]
+            markup = message.answers[0][1]["reply_markup"]
+            assert {b.callback_data for row in markup.inline_keyboard for b in row} == {
+                "lang:ru", "lang:en", "lang:zh"
+            }
+            message.text = "/language"
+            result = await handlers.AccessGate()(handler, event, {})
+            assert result == "ok" and calls == ["handled"]
+
+    asyncio.run(scenario())
+
+
+def provider_language_instructions():
+    import i18n
+
+    for language, needle in (
+        ("ru", "всегда отвечай по-русски"),
+        ("en", "Always write your answer in English"),
+        ("zh", "始终使用简体中文回复"),
+    ):
+        with i18n.use_language(language):
+            prompt = qwen._system("text", "")
+            assert needle in prompt, (language, prompt[:300])
+            # Explicit internal pipelines own their output contract. They must
+            # not inherit a conflicting UI-language instruction.
+            assert qwen._with_override_language("internal") == "internal"
+    assert "Preserve the source" in qwen._OCR_SYSTEM
+    assert "never translate" in qwen._OCR_SYSTEM
+
+
+def miniapp_language_rendering():
+    expected = {
+        "en": "Choose a chat or write a message",
+        "zh": "选择聊天或发送消息",
+    }
+    for language, text in expected.items():
+        page = webapp._render_i18n(
+            webapp.CHATS_PAGE, language, TABS="", BODY="", TOKEN="token",
+            VIEW="1", CUR="1", LASTID="0",
+        )
+        assert text in page, language
+        assert "Private chats" in page if language == "en" else "私人聊天" in page
+        assert "id=\"memoryinput\"" in page and "saveMemory()" in page
+        assert "__H_" not in page and "__I18N__" not in page and "__TABS__" not in page
+        assert "aurora" not in page and "initDodge" not in page
+        for russian in ("Выберите чат", "Память", "Новый", "Изменить", "Поделиться"):
+            assert russian not in page, (language, russian)
+
+
+def miniapp_language_routes():
+    from unittest.mock import patch
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def scenario():
+        token = "language-token"
+        values = {UID: None}
+
+        def get_language(uid):
+            return values.get(uid)
+
+        def set_language(uid, language):
+            values[uid] = language
+
+        with (
+            patch.object(webapp, "chats_token_uid", return_value=UID),
+            patch.object(webapp.db, "get_user_language", side_effect=get_language),
+            patch.object(webapp.db, "set_language", side_effect=set_language),
+            patch.object(webapp, "_chats_body", return_value=("", "", 1, 1, 0)),
+        ):
+            app = webapp.build_app()
+            server = TestServer(app)
+            await server.start_server()
+            client = TestClient(server)
+            first = await (await client.get(f"/chats/{token}")).text()
+            assert "Choose your language" in first and "/language/en" in first
+            changed = await client.get(f"/chats/{token}/language/en", allow_redirects=False)
+            assert changed.status in (302, 303, 307, 308)
+            assert values[UID] == "en"
+            page = await (await client.get(f"/chats/{token}")).text()
+            assert "Choose a chat or write a message" in page
+            await client.close()
+            await server.close()
+
+    asyncio.run(scenario())
+
+
 # ------------------------------------------------------------- run
 ALL = [
     ("дроби-ТГ: инлайн без «</>» и LaTeX", frac_tg_symbolic),
@@ -863,6 +1492,14 @@ ALL = [
     ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
     ("пул: полные каскады neon/carbon/flash", pool_full_cascade),
     ("меню: Flash/Neon/Carbon + широкие кнопки", model_menu_labels_and_shape),
+    ("TG: память удалена, управление только в мини-апе", telegram_memory_removed),
+    ("профили: username/имя/ID и постраничный запрос", profile_storage_and_users_query),
+    ("middleware: сохранение Telegram-профиля", profile_capture_middleware),
+    ("admin /users: список, refresh, статусы и гейт", admin_users_command),
+    ("автопамять: только явные сведения пользователя", explicit_self_fact_extraction),
+    ("автопамять: Telegram факт доступен в текущем ответе", telegram_auto_memory_current_turn),
+    ("мини-ап: authenticated редактирование/очистка памяти", memory_api_edit_and_auth),
+    ("мини-ап: /send сохраняет чат, IDs и автопамять", miniapp_chat_send_preserved),
     ("Carbon: пароль + неверный/верный код", carbon_password_flow),
     ("пустой ответ модели → фейовер без кулдауна", chat_empty_answer_failover),
     ("интент поиска («посмотри на вб»)", search_intent),
@@ -889,12 +1526,22 @@ ALL = [
     ("систем-промпт: дата + актуальность (IMG_2539)", system_date_and_recency),
     ("/new чистит фото-контекст + гард вопросов + эскалация ОС", new_clears_pending_and_question_guard),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
-    ("панель: слова-кнопки, градиент, dodge, poll", page_features),
+    ("панель: крупные кнопки, SVG, flex и poll", page_features),
+    ("панель: плоский redesign + вкладка памяти", miniapp_redesign),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),
     ("фото: битые/чужие pid → 404", photo_security),
     ("БД: id реплик и chat_messages_after", db_row_ids),
     ("метка «🗂 чат» в ленте", mirror_label_signature),
     ("маршруты фото зарегистрированы", photo_routes_registered),
+    ("локализация: каталог RU/EN/ZH и меню", localization_catalog_and_menus),
+    ("команды: startup fallback остаётся русским", command_menu_registration_defaults),
+    ("команды: admin всегда на русском", admin_commands_always_russian),
+    ("команды: /Language не попадает в fallback", command_filters_accept_capitalized),
+    ("язык: персистентность и валидация", language_persistence),
+    ("язык: обязательный первый вход", first_entry_language_gate),
+    ("язык: инструкции модели и internal pipeline", provider_language_instructions),
+    ("мини-ап: локализованный рендер RU/EN/ZH", miniapp_language_rendering),
+    ("мини-ап: маршрут выбора языка", miniapp_language_routes),
 ]
 
 
