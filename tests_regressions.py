@@ -1867,9 +1867,9 @@ def agent_mode_uses_terra():
         assert seen == ["agent"], seen
         route = qwen.provider_chain("agent")
         assert len(route) == 1, route
-        assert route[0][0] == "https://cheapdev.ru/v1", route
+        assert route[0][0] == "https://cheaptoken.ru/v1", route
         assert route[0][2] == "gpt-6.1-terra", route
-        assert route[0][3] == "cheapdev-agent", route
+        assert route[0][3] == "cheaptoken-agent", route
         assert qwen.provider_chain("flash")[0][2] == "deepseek-v4-pro"
         assert qwen.provider_chain("neon")[0][2] == "qwen4-max"
         assert qwen.provider_chain("carbon")[0][2] == "grok-4.7"
@@ -1884,7 +1884,7 @@ def agent_terra_tool_cycle():
     import agent as agent_mod
     from unittest.mock import patch
 
-    terra = ("https://agent.invalid/v1", "agent-key", "gpt-6.1-terra", "cheapdev-agent")
+    terra = ("https://agent.invalid/v1", "agent-key", "gpt-6.1-terra", "cheaptoken-agent")
     calls = []
 
     class Response:
@@ -1951,7 +1951,7 @@ def agent_fixed_route_finalization():
     old_healthy = qwen.healthy_chain
     old_memory = agent_mod.db.get_memory
     old_cooldown = qwen._PROV_COOLDOWN.copy()
-    terra = ("https://cheapdev.ru/v1", "test-agent", "gpt-6.1-terra", "cheapdev-agent")
+    terra = ("https://cheaptoken.ru/v1", "test-agent", "gpt-6.1-terra", "cheaptoken-agent")
     calls = []
 
     class Response:
@@ -1995,7 +1995,7 @@ def agent_fixed_route_finalization():
 
     assert result == "FINAL", result
     assert len(calls) == 2, calls
-    assert all(url == "https://cheapdev.ru/v1/chat/completions" for url, _ in calls)
+    assert all(url == "https://cheaptoken.ru/v1/chat/completions" for url, _ in calls)
     assert all(payload["model"] == "gpt-6.1-terra" for _, payload in calls)
     assert all("reasoning_effort" not in payload for _, payload in calls)
     assert "tools" in calls[0][1] and "tools" not in calls[1][1]
@@ -2180,7 +2180,7 @@ def agent_retry_uses_same_fixed_route():
     import agent as agent_mod
     from unittest.mock import patch
 
-    terra = ("https://agent.invalid/v1", "agent-key", "gpt-6.1-terra", "cheapdev-agent")
+    terra = ("https://agent.invalid/v1", "agent-key", "gpt-6.1-terra", "cheaptoken-agent")
     calls = []
 
     class Response:
@@ -2237,7 +2237,7 @@ def agent_malformed_response_forced_final():
     import agent as agent_mod
     from unittest.mock import patch
 
-    terra = ("https://agent.invalid/v1", "agent-key", "gpt-6.1-terra", "cheapdev-agent")
+    terra = ("https://agent.invalid/v1", "agent-key", "gpt-6.1-terra", "cheaptoken-agent")
     calls = []
 
     class Response:

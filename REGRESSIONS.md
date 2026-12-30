@@ -16,13 +16,13 @@ a push as successful without it.
 | Flash | CheapToken | `deepseek-v4-pro` | `https://cheaptoken.ru/v1` |
 | Neon | cheapdev | `qwen4-max` | `https://cheapdev.ru/v1` |
 | Carbon | CheapToken | `grok-4.7` | `https://cheaptoken.ru/v1` |
-| Agent (orchestrator only) | CheapDev | `gpt-6.1-terra` | `https://cheapdev.ru/v1` |
+| Agent (orchestrator only) | CheapToken | `gpt-6.1-terra` | `https://cheaptoken.ru/v1` |
 
 - Carbon uses `grok-4.7` with `reasoning_effort="xhigh"` and at most eight
   previous messages in text, streaming, vision and image-direction requests.
   `xhigh` increases reasoning depth and may increase token usage.
   Flash/Neon routes and history behavior are unchanged.
-- The agent orchestrator uses only its dedicated CheapDev/Terra route, with an
+- The agent orchestrator uses only its dedicated CheapToken/Terra route, with an
   independent eight-message history cap. It never selects Flash, Neon, Carbon,
   Grok or Claude and has no fallback to another model or provider. Tool-free
   finalization stays on that same Terra route.

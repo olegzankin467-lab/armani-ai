@@ -474,9 +474,9 @@ def fixed_route(tier: str) -> tuple[str, str, str, str] | None:
         # Dedicated orchestrator route. It never changes Flash/Neon/Carbon.
         return (
             config.AGENT_BASE_URL,
-            effective_text_key(),
+            effective_cheaptoken_key(),
             config.AGENT_MODEL,
-            "cheapdev-agent",
+            "cheaptoken-agent",
         )
     return None
 
@@ -487,6 +487,7 @@ def provider_chain(tier: str) -> list[tuple[str, str, str, str]]:
     Flash  → CheapToken / deepseek-v4-pro
     Neon   → cheapdev   / qwen4-max
     Carbon → CheapToken / grok-4.7
+    Agent  → CheapToken / gpt-6.1-terra (dedicated orchestrator route)
 
     A missing key deliberately produces an empty chain: the bot reports that
     the route is unavailable instead of silently spending another provider's
