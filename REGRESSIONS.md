@@ -143,8 +143,11 @@ The hermetic regression suite contains 84 tests and is the deployment gate.
 Earlier live probes confirmed canonical CheapDev text/vision, CheapToken text,
 Carbon media reader, Flash/Neon/Carbon media executors, synthetic media
 preprocessing and Groq STT. The Carbon/Grok route, low reasoning setting and
-eight-message history cap are covered synthetically. No live Grok/CheapToken
-generation was performed for this model switch. A complete real Telegram media
-session and live agent retry/finalization session remain outstanding; do not
-claim they passed. GitHub pushes require valid authentication; deployment
-health must be checked separately.
+eight-message history cap are covered synthetically. A one-off fixed-route
+compatibility check sent exactly two requests with retries disabled: text
+returned `CARBON_GROK_TEXT_OK` (232 reported total tokens), and a generated
+photo returned `PHOTO OK 42` (569 reported total tokens). This was not a real
+Telegram own-agent E2E; streaming, video and audio remain unverified. A complete
+real Telegram media session and live agent retry/finalization session remain
+outstanding; do not claim they passed. GitHub pushes require valid
+authentication; deployment health must be checked separately.
