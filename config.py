@@ -34,7 +34,7 @@ CHEAPTOKEN_FLASH_MODEL: str = os.getenv(
     "CHEAPTOKEN_FLASH_MODEL", "deepseek-v4-pro"
 ).strip()
 CHEAPTOKEN_CARBON_MODEL: str = os.getenv(
-    "CHEAPTOKEN_CARBON_MODEL", "claude-sonnet-5-5"
+    "CHEAPTOKEN_CARBON_MODEL", "grok-4.7"
 ).strip()
 CHEAPTOKEN_READY: bool = bool(CHEAPTOKEN_API_KEY)
 # --- Уровни моделей (пользователь сам выбирает, сколько токенов потратить) ---
@@ -64,10 +64,11 @@ TIERS: dict = {
         "label": "Carbon",
         "emoji": "🔒",
         "desc": "универсальный супер-агент: текст, анализ, инструменты и код",
-        "mult": "×9",
+        # Public CheapToken all-network catalog multiplier; key-specific billing may vary.
+        "mult": "×2.04",
         # Пароль запрашивается при выборе Carbon; коэффициент в меню не показываем.
         "menu_mult": "",
-        # Final fixed route: CheapToken Claude Sonnet 5.5, no fallback.
+        # Final fixed route: CheapToken Grok 4.7, no fallback.
         "qwen": CHEAPDEV_MODEL,
         "cheaptoken": CHEAPTOKEN_CARBON_MODEL,
         "pool": ["cheaptoken"],

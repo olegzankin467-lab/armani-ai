@@ -425,6 +425,26 @@ def _save_extra_providers(items: list[dict]) -> None:
     db.admin_set_setting("extra_providers", _json.dumps(items, ensure_ascii=False))
 
 
+CARBON_HISTORY_LIMIT = 8
+GROK_REASONING_EFFORT = "low"
+
+
+def _bounded_history(tier: str, history: list[dict] | None) -> list[dict] | None:
+    """Keep Carbon's input bounded without changing Flash/Neon history."""
+    if tier == "carbon" and history:
+        return history[-CARBON_HISTORY_LIMIT:]
+    return history
+
+
+def _request_payload(model: str, messages: list[dict], **extra) -> dict:
+    """Build one OpenAI-compatible request, with cost controls for Grok Carbon."""
+    payload = {"model": model, "messages": messages}
+    if model == "grok-4.7":
+        payload["reasoning_effort"] = GROK_REASONING_EFFORT
+    payload.update(extra)
+    return payload
+
+
 def fixed_route(tier: str) -> tuple[str, str, str, str] | None:
     """Return the fixed route even when its key is temporarily missing.
 
@@ -458,7 +478,7 @@ def provider_chain(tier: str) -> list[tuple[str, str, str, str]]:
 
     Flash  → CheapToken / deepseek-v4-pro
     Neon   → cheapdev   / qwen4-max
-    Carbon → CheapToken / claude-sonnet-5-5
+    Carbon → CheapToken / grok-4.7
 
     A missing key deliberately produces an empty chain: the bot reports that
     the route is unavailable instead of silently spending another provider's
@@ -704,6 +724,7 @@ async def chat(
     chain = healthy_chain(tier)
     if not chain:
         raise ProviderNotConfigured()
+    history = _bounded_history(tier, history)
 
     system = _with_override_language(system_override) if system_override else _system(mode, memory)
     messages: list[dict] = [{"role": "system", "content": system}]
@@ -714,7 +735,7 @@ async def chat(
     last_err: Exception | None = None
     for base, key, model, label in chain:
         try:
-            data = await _post_chat(base, key, {"model": model, "messages": messages})
+            data = await _post_chat(base, key, _request_payload(model, messages))
             try:
                 out = data["choices"][0]["message"]["content"]
             except (KeyError, IndexError, TypeError) as e:
@@ -752,6 +773,7 @@ async def chat_stream(
     chain = healthy_chain(tier)
     if not chain:
         raise ProviderNotConfigured()
+    history = _bounded_history(tier, history)
     system = _with_override_language(system_override) if system_override else _system(mode, memory)
     messages: list[dict] = [{"role": "system", "content": system}]
     if history:
@@ -762,7 +784,7 @@ async def chat_stream(
     for base, key, model, label in chain:
         acc: list[str] = []
         try:
-            async for delta in _post_chat_stream(base, key, {"model": model, "messages": messages}):
+            async for delta in _post_chat_stream(base, key, _request_payload(model, messages)):
                 acc.append(delta)
                 if on_chunk:
                     try:
@@ -818,10 +840,7 @@ async def _vision(
     if history:
         messages.extend(history)
     messages.append({"role": "user", "content": parts})
-    payload = {
-        "model": model,
-        "messages": messages,
-    }
+    payload = _request_payload(model, messages)
     url = f"{base}/chat/completions"
     data = await _post_chat(base, key, payload, timeout=timeout, retries=0)
     try:
@@ -896,6 +915,7 @@ async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
     chain = _vision_chain(tier)
     if not chain:
         raise ProviderNotConfigured()
+    history = _bounded_history(tier, history)
     image_bytes = _shrink_for_vision(image_bytes)
     last_err: Exception | None = None
     deadline = time.monotonic() + deadline_s
@@ -1337,10 +1357,10 @@ async def _director_chat(user_content: str, system: str) -> str:
     last_err: Exception | None = None
     for base, key, model, label in ordered:
         try:
-            data = await _post_chat(base, key, {"model": model, "messages": [
+            data = await _post_chat(base, key, _request_payload(model, [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user_content},
-            ]})
+            ]))
             prov_ok(label)
             prov_track(label, model, ok=True)
             return data["choices"][0]["message"]["content"]

@@ -15,8 +15,11 @@ a push as successful without it.
 |---|---|---|---|
 | Flash | CheapToken | `deepseek-v4-pro` | `https://cheaptoken.ru/v1` |
 | Neon | cheapdev | `qwen4-max` | `https://cheapdev.ru/v1` |
-| Carbon | CheapToken | `claude-sonnet-5-5` | `https://cheaptoken.ru/v1` |
+| Carbon | CheapToken | `grok-4.7` | `https://cheaptoken.ru/v1` |
 
+- Carbon uses `grok-4.7` with `reasoning_effort="low"` and at most eight
+  previous messages in text, streaming, vision, image-direction and agent
+  requests. Flash/Neon routes and history behavior are unchanged.
 - `provider_chain(tier)` returns exactly one configured route or an empty list.
   A missing key/model/base never selects another provider or model.
 - `healthy_chain` may retry the **same** fixed route after a cooldown. It must
@@ -136,10 +139,12 @@ a push as successful without it.
 
 ## 7. Verification status
 
-The hermetic regression suite is the deployment gate. Earlier live probes
-confirmed canonical CheapDev text/vision, CheapToken text, Carbon media reader,
-Flash/Neon/Carbon media executors, synthetic media preprocessing and Groq STT.
-Synthetic agent calculator, retry and forced-finalization checks are now in the
-suite. A complete real Telegram media session and live agent retry/finalization
-session are still outstanding; do not claim they passed. GitHub push remains
-blocked until valid authentication is available.
+The hermetic regression suite contains 84 tests and is the deployment gate.
+Earlier live probes confirmed canonical CheapDev text/vision, CheapToken text,
+Carbon media reader, Flash/Neon/Carbon media executors, synthetic media
+preprocessing and Groq STT. The Carbon/Grok route, low reasoning setting and
+eight-message history cap are covered synthetically. No live Grok/CheapToken
+generation was performed for this model switch. A complete real Telegram media
+session and live agent retry/finalization session remain outstanding; do not
+claim they passed. GitHub pushes require valid authentication; deployment
+health must be checked separately.

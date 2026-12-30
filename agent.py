@@ -876,6 +876,15 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
 async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -> tuple[str, list[str]]:
     """Агентный цикл. Возвращает (финальный ответ, лог шагов для показа)."""
     set_context(asyncio.get_running_loop(), user_id)
+    from providers.qwen import (
+        CARBON_HISTORY_LIMIT,
+        _request_payload,
+        healthy_chain,
+        note_ratelimit,
+        prov_fail,
+        prov_ok,
+        prov_track,
+    )
     user_mem = ""
     try:
         user_mem = db.get_memory(user_id)
@@ -887,14 +896,13 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
         [{"role": "system", "content": system_full}]
         + [
             {"role": h["role"], "content": (h.get("content") or "")[:800]}
-            for h in (history[-12:] if history else [])
+            for h in (history[-CARBON_HISTORY_LIMIT:] if history else [])
         ]
         + [{"role": "user", "content": prompt}]
     )
     global _dr_calls
     _dr_calls = 0
     steps_log: list[str] = []
-    from providers.qwen import healthy_chain, note_ratelimit, prov_fail, prov_ok, prov_track
 
     chain = healthy_chain(tier)
     if not chain:
@@ -913,7 +921,7 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
             for attempt in range(3):  # 424/таймауты шлюза — ретраим
                 try:
                     r = await client.post(
-                        url, json={"model": model, "messages": messages, "tools": _tools_spec()},
+                        url, json=_request_payload(model, messages, tools=_tools_spec()),
                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                         timeout=75,
                     )
@@ -968,7 +976,7 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
                 messages.append({"role": "user", "content": i18n.t("agent.final_text_request")})
                 try:
                     r2 = await client.post(
-                        url, json={"model": model, "messages": messages[-24:]},
+                        url, json=_request_payload(model, messages[-24:]),
                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                     )
                     if r2.status_code == 200:
@@ -1035,7 +1043,7 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
     ]
     for attempt in range(2):
         try:
-            payload = {"model": model, "messages": digest_msgs}
+            payload = _request_payload(model, digest_msgs)
             async with httpx.AsyncClient(timeout=120) as client2:
                 r = await client2.post(
                     url, json=payload,

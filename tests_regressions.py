@@ -13,7 +13,7 @@ os.environ.update({
     "CHEAPTOKEN_API_KEY": "test-cheaptoken",
     "CHEAPTOKEN_BASE_URL": "https://cheaptoken.ru/v1",
     "CHEAPTOKEN_FLASH_MODEL": "deepseek-v4-pro",
-    "CHEAPTOKEN_CARBON_MODEL": "claude-sonnet-5-5",
+    "CHEAPTOKEN_CARBON_MODEL": "grok-4.7",
     "DASHSCOPE_API_KEY": "test-cheapdev",
     "TEXT_API_BASE": "https://cheapdev.ru/v1",
     "CHEAPDEV_MODEL": "qwen4-max",
@@ -140,7 +140,7 @@ def fixed_route_mapping():
     expected = {
         "flash": ("cheaptoken", "deepseek-v4-pro", "https://cheaptoken.ru/v1"),
         "neon": ("cheapdev", "qwen4-max", "https://cheapdev.ru/v1"),
-        "carbon": ("cheaptoken", "claude-sonnet-5-5", "https://cheaptoken.ru/v1"),
+        "carbon": ("cheaptoken", "grok-4.7", "https://cheaptoken.ru/v1"),
     }
     for tier, (label, model, base) in expected.items():
         chain = qwen.provider_chain(tier)
@@ -179,7 +179,7 @@ def fixed_routes_no_fallback():
     qwen._PROV_COOLDOWN.clear()
     try:
         for tier, model in (("flash", "deepseek-v4-pro"), ("neon", "qwen4-max"),
-                            ("carbon", "claude-sonnet-5-5")):
+                            ("carbon", "grok-4.7")):
             try:
                 asyncio.run(qwen.chat("test", tier=tier))
             except qwen.ProviderError:
@@ -190,8 +190,52 @@ def fixed_routes_no_fallback():
         qwen._post_chat = original_post
         qwen._PROV_COOLDOWN.clear()
     assert [model for _base, model in calls] == [
-        "deepseek-v4-pro", "qwen4-max", "claude-sonnet-5-5",
+        "deepseek-v4-pro", "qwen4-max", "grok-4.7",
     ], calls
+
+
+def carbon_grok_request_controls():
+    """Grok Carbon has bounded history and low reasoning; other tiers are unchanged."""
+    from unittest.mock import patch
+
+    history = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": str(i)}
+        for i in range(12)
+    ]
+    payloads = []
+
+    async def fake_post(base, key, payload, timeout=240, retries=1):
+        payloads.append(payload)
+        return {"choices": [{"message": {"content": "OK"}}]}
+
+    async def fake_stream(base, key, payload, timeout=240):
+        payloads.append(payload)
+        yield "OK"
+
+    old_cooldown = qwen._PROV_COOLDOWN.copy()
+    with (
+        patch.object(qwen, "_post_chat", fake_post),
+        patch.object(qwen, "_post_chat_stream", fake_stream),
+    ):
+        qwen._PROV_COOLDOWN.clear()
+        try:
+            assert asyncio.run(qwen.chat("current", tier="carbon", history=history)) == "OK"
+            assert asyncio.run(qwen.chat_stream("current", tier="carbon", history=history)) == "OK"
+            assert asyncio.run(qwen.chat("current", tier="flash", history=history)) == "OK"
+        finally:
+            qwen._PROV_COOLDOWN.clear()
+            qwen._PROV_COOLDOWN.update(old_cooldown)
+
+    assert len(payloads) == 3, payloads
+    for payload in payloads[:2]:
+        assert payload["model"] == "grok-4.7", payload
+        assert payload["reasoning_effort"] == "low", payload
+        assert len(payload["messages"]) == 10, payload["messages"]
+        assert [m["content"] for m in payload["messages"][1:-1]] == [str(i) for i in range(4, 12)]
+    flash = payloads[2]
+    assert flash["model"] == "deepseek-v4-pro", flash
+    assert "reasoning_effort" not in flash, flash
+    assert len(flash["messages"]) == 14, flash["messages"]
 
 
 def fixed_route_admin_key_overrides():
@@ -279,7 +323,7 @@ def admin_addkey_fixed_keys():
         msg = Msg("/addkey sk-ct-new-key")
         await handlers.adm_addkey(msg)
         assert settings["cheaptoken_api_key"] == "sk-ct-new-key"
-        assert [call[1] for call in calls] == ["deepseek-v4-pro", "claude-sonnet-5-5"]
+        assert [call[1] for call in calls] == ["deepseek-v4-pro", "grok-4.7"]
 
         async def fail_test(base, model, key, language):
             raise RuntimeError("bad new-neon-key")
@@ -304,7 +348,7 @@ def admin_addkey_fixed_keys():
 def media_executor_has_no_image_payload():
     """Flash/Neon executor receives text only; Carbon alone reads the image."""
     routes = {
-        "carbon": ("https://carbon.invalid", "carbon-key", "claude-sonnet-5-5", "cheaptoken"),
+        "carbon": ("https://carbon.invalid", "carbon-key", "grok-4.7", "cheaptoken"),
         "flash": ("https://flash.invalid", "flash-key", "deepseek-v4-pro", "cheaptoken"),
     }
     originals = (
@@ -1036,7 +1080,7 @@ def image_prompt_director_carbon():
         q._PROV_COOLDOWN.clear()
         q._PROV_COOLDOWN.update(old_cooldown)
     assert result == "PROMPT"
-    assert calls == [("https://cheaptoken.ru/v1", "claude-sonnet-5-5")], calls
+    assert calls == [("https://cheaptoken.ru/v1", "grok-4.7")], calls
 
 
 def new_clears_pending_and_question_guard():
@@ -1835,7 +1879,7 @@ def agent_fixed_route_finalization():
     old_healthy = qwen.healthy_chain
     old_memory = agent_mod.db.get_memory
     old_cooldown = qwen._PROV_COOLDOWN.copy()
-    carbon = ("https://cheaptoken.ru/v1", "test-carbon", "claude-sonnet-5-5", "cheaptoken")
+    carbon = ("https://cheaptoken.ru/v1", "test-carbon", "grok-4.7", "cheaptoken")
     flash = ("https://cheaptoken.ru/v1", "test-flash", "deepseek-v4-pro", "cheaptoken")
     calls = []
 
@@ -1869,7 +1913,8 @@ def agent_fixed_route_finalization():
     qwen.healthy_chain = lambda tier: [carbon, flash]
     agent_mod.db.get_memory = lambda uid: ""
     try:
-        result, steps = asyncio.run(agent_mod._run_agent("test", [], "carbon", UID))
+        history = [{"role": "user", "content": str(i)} for i in range(12)]
+        result, steps = asyncio.run(agent_mod._run_agent("test", history, "carbon", UID))
     finally:
         agent_mod.httpx.AsyncClient = old_client
         qwen.healthy_chain = old_healthy
@@ -1880,8 +1925,11 @@ def agent_fixed_route_finalization():
     assert result == "FINAL", result
     assert len(calls) == 2, calls
     assert all(url == "https://cheaptoken.ru/v1/chat/completions" for url, _ in calls)
-    assert all(payload["model"] == "claude-sonnet-5-5" for _, payload in calls)
+    assert all(payload["model"] == "grok-4.7" for _, payload in calls)
+    assert all(payload.get("reasoning_effort") == "low" for _, payload in calls)
     assert "tools" in calls[0][1] and "tools" not in calls[1][1]
+    assert len(calls[0][1]["messages"]) == 10, calls[0][1]["messages"]
+    assert [m["content"] for m in calls[0][1]["messages"][1:-1]] == [str(i) for i in range(4, 12)]
 
 
 # ------------------------------------------------------------- audit 17.12
@@ -2061,7 +2109,7 @@ def agent_retry_uses_same_fixed_route():
     import agent as agent_mod
     from unittest.mock import patch
 
-    carbon = ("https://carbon.invalid/v1", "carbon-key", "claude-sonnet-5-5", "cheaptoken")
+    carbon = ("https://carbon.invalid/v1", "carbon-key", "grok-4.7", "cheaptoken")
     calls = []
 
     class Response:
@@ -2109,7 +2157,8 @@ def agent_retry_uses_same_fixed_route():
     assert result == "RETRY OK", result
     assert len(calls) == 2, calls
     assert all(url == "https://carbon.invalid/v1/chat/completions" for url, _ in calls)
-    assert all(payload["model"] == "claude-sonnet-5-5" for _, payload in calls)
+    assert all(payload["model"] == "grok-4.7" for _, payload in calls)
+    assert all(payload.get("reasoning_effort") == "low" for _, payload in calls)
 
 
 def agent_malformed_response_forced_final():
@@ -2117,7 +2166,7 @@ def agent_malformed_response_forced_final():
     import agent as agent_mod
     from unittest.mock import patch
 
-    carbon = ("https://carbon.invalid/v1", "carbon-key", "claude-sonnet-5-5", "cheaptoken")
+    carbon = ("https://carbon.invalid/v1", "carbon-key", "grok-4.7", "cheaptoken")
     calls = []
 
     class Response:
@@ -2165,7 +2214,8 @@ def agent_malformed_response_forced_final():
     assert result == "FORCED OK", result
     assert len(calls) == 2, calls
     assert "tools" in calls[0][1] and "tools" not in calls[1][1]
-    assert all(payload["model"] == "claude-sonnet-5-5" for _, payload in calls)
+    assert all(payload["model"] == "grok-4.7" for _, payload in calls)
+    assert all(payload.get("reasoning_effort") == "low" for _, payload in calls)
 
 
 def provider_transport_errors_are_wrapped():
@@ -2242,6 +2292,7 @@ ALL = [
     ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
     ("пул: фиксированные маршруты neon/carbon/flash", fixed_route_mapping),
     ("пул: сбой не вызывает fallback", fixed_routes_no_fallback),
+    ("Carbon: Grok low reasoning + bounded history", carbon_grok_request_controls),
     ("admin: ключи работают без env readiness", fixed_route_admin_key_overrides),
     ("admin: /addkey fixed routes + redaction", admin_addkey_fixed_keys),
     ("agent: mode always uses Carbon", agent_mode_forces_carbon),
