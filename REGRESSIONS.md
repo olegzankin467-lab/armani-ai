@@ -156,8 +156,14 @@ eight-message history cap are covered synthetically. The earlier one-off
 fixed-route compatibility check was run with `low`, with retries disabled: text
 returned `CARBON_GROK_TEXT_OK` (232 reported total tokens), and a generated
 photo returned `PHOTO OK 42` (569 reported total tokens). Those results do not
-verify live `xhigh` behavior. This was not a real Telegram own-agent E2E;
-streaming, video and audio remain unverified. A complete real Telegram media
-session and live agent retry/finalization session remain outstanding; do not
+verify live `xhigh` behavior.
+
+The dedicated Terra agent route is CheapToken / `gpt-6.1-terra`. After the
+CheapDev env key returned HTTP 403, a controlled live smoke test using the env
+CheapToken key sent exactly one request. The test transport blocked any second
+network request. The result was HTTP 200, answer `OK`, with 1044 reported total
+tokens. This verifies the agent entry point and a basic response on Terra, not
+a full tool-calling or real Telegram E2E. Real Telegram media, streaming, video,
+audio, and live multi-step agent retry/finalization remain unverified; do not
 claim they passed. GitHub pushes require valid authentication; deployment
 health must be checked separately.
