@@ -17,9 +17,10 @@ a push as successful without it.
 | Neon | cheapdev | `qwen4-max` | `https://cheapdev.ru/v1` |
 | Carbon | CheapToken | `grok-4.7` | `https://cheaptoken.ru/v1` |
 
-- Carbon uses `grok-4.7` with `reasoning_effort="low"` and at most eight
+- Carbon uses `grok-4.7` with `reasoning_effort="xhigh"` and at most eight
   previous messages in text, streaming, vision, image-direction and agent
-  requests. Flash/Neon routes and history behavior are unchanged.
+  requests. `xhigh` increases reasoning depth and may increase token usage.
+  Flash/Neon routes and history behavior are unchanged.
 - `provider_chain(tier)` returns exactly one configured route or an empty list.
   A missing key/model/base never selects another provider or model.
 - `healthy_chain` may retry the **same** fixed route after a cooldown. It must
@@ -142,12 +143,13 @@ a push as successful without it.
 The hermetic regression suite contains 84 tests and is the deployment gate.
 Earlier live probes confirmed canonical CheapDev text/vision, CheapToken text,
 Carbon media reader, Flash/Neon/Carbon media executors, synthetic media
-preprocessing and Groq STT. The Carbon/Grok route, low reasoning setting and
-eight-message history cap are covered synthetically. A one-off fixed-route
-compatibility check sent exactly two requests with retries disabled: text
+preprocessing and Groq STT. The Carbon/Grok route, xhigh reasoning setting and
+eight-message history cap are covered synthetically. The earlier one-off
+fixed-route compatibility check was run with `low`, with retries disabled: text
 returned `CARBON_GROK_TEXT_OK` (232 reported total tokens), and a generated
-photo returned `PHOTO OK 42` (569 reported total tokens). This was not a real
-Telegram own-agent E2E; streaming, video and audio remain unverified. A complete
-real Telegram media session and live agent retry/finalization session remain
-outstanding; do not claim they passed. GitHub pushes require valid
-authentication; deployment health must be checked separately.
+photo returned `PHOTO OK 42` (569 reported total tokens). Those results do not
+verify live `xhigh` behavior. This was not a real Telegram own-agent E2E;
+streaming, video and audio remain unverified. A complete real Telegram media
+session and live agent retry/finalization session remain outstanding; do not
+claim they passed. GitHub pushes require valid authentication; deployment
+health must be checked separately.

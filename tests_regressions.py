@@ -195,7 +195,7 @@ def fixed_routes_no_fallback():
 
 
 def carbon_grok_request_controls():
-    """Grok Carbon has bounded history and low reasoning; other tiers are unchanged."""
+    """Grok Carbon has bounded history and xhigh reasoning; other tiers are unchanged."""
     from unittest.mock import patch
 
     history = [
@@ -229,7 +229,7 @@ def carbon_grok_request_controls():
     assert len(payloads) == 3, payloads
     for payload in payloads[:2]:
         assert payload["model"] == "grok-4.7", payload
-        assert payload["reasoning_effort"] == "low", payload
+        assert payload["reasoning_effort"] == "xhigh", payload
         assert len(payload["messages"]) == 10, payload["messages"]
         assert [m["content"] for m in payload["messages"][1:-1]] == [str(i) for i in range(4, 12)]
     flash = payloads[2]
@@ -1926,7 +1926,7 @@ def agent_fixed_route_finalization():
     assert len(calls) == 2, calls
     assert all(url == "https://cheaptoken.ru/v1/chat/completions" for url, _ in calls)
     assert all(payload["model"] == "grok-4.7" for _, payload in calls)
-    assert all(payload.get("reasoning_effort") == "low" for _, payload in calls)
+    assert all(payload.get("reasoning_effort") == "xhigh" for _, payload in calls)
     assert "tools" in calls[0][1] and "tools" not in calls[1][1]
     assert len(calls[0][1]["messages"]) == 10, calls[0][1]["messages"]
     assert [m["content"] for m in calls[0][1]["messages"][1:-1]] == [str(i) for i in range(4, 12)]
@@ -2158,7 +2158,7 @@ def agent_retry_uses_same_fixed_route():
     assert len(calls) == 2, calls
     assert all(url == "https://carbon.invalid/v1/chat/completions" for url, _ in calls)
     assert all(payload["model"] == "grok-4.7" for _, payload in calls)
-    assert all(payload.get("reasoning_effort") == "low" for _, payload in calls)
+    assert all(payload.get("reasoning_effort") == "xhigh" for _, payload in calls)
 
 
 def agent_malformed_response_forced_final():
@@ -2215,7 +2215,7 @@ def agent_malformed_response_forced_final():
     assert len(calls) == 2, calls
     assert "tools" in calls[0][1] and "tools" not in calls[1][1]
     assert all(payload["model"] == "grok-4.7" for _, payload in calls)
-    assert all(payload.get("reasoning_effort") == "low" for _, payload in calls)
+    assert all(payload.get("reasoning_effort") == "xhigh" for _, payload in calls)
 
 
 def provider_transport_errors_are_wrapped():
@@ -2292,7 +2292,7 @@ ALL = [
     ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
     ("пул: фиксированные маршруты neon/carbon/flash", fixed_route_mapping),
     ("пул: сбой не вызывает fallback", fixed_routes_no_fallback),
-    ("Carbon: Grok low reasoning + bounded history", carbon_grok_request_controls),
+    ("Carbon: Grok xhigh reasoning + bounded history", carbon_grok_request_controls),
     ("admin: ключи работают без env readiness", fixed_route_admin_key_overrides),
     ("admin: /addkey fixed routes + redaction", admin_addkey_fixed_keys),
     ("agent: mode always uses Carbon", agent_mode_forces_carbon),

@@ -426,7 +426,7 @@ def _save_extra_providers(items: list[dict]) -> None:
 
 
 CARBON_HISTORY_LIMIT = 8
-GROK_REASONING_EFFORT = "low"
+GROK_REASONING_EFFORT = "xhigh"
 
 
 def _bounded_history(tier: str, history: list[dict] | None) -> list[dict] | None:
