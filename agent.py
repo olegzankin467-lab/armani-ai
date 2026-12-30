@@ -791,10 +791,12 @@ SYSTEM = (
 def _system_prompt() -> str:
     language = i18n.current_language()
     if language == "en":
-        return SYSTEM_EN
-    if language == "zh":
-        return SYSTEM_ZH
-    return SYSTEM
+        base = SYSTEM_EN
+    elif language == "zh":
+        base = SYSTEM_ZH
+    else:
+        base = SYSTEM
+    return base + "\n\n" + i18n.t("agent.answer_format", language)
 
 
 def _tools_spec() -> list[dict]:
@@ -940,7 +942,15 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
                     db.record_usage(used)
             except Exception:
                 pass
-            msg = data["choices"][0]["message"]
+            try:
+                msg = data["choices"][0]["message"]
+                if not isinstance(msg, dict):
+                    raise TypeError("message is not an object")
+            except (KeyError, IndexError, TypeError) as e:
+                log.warning("agent malformed response: %s", type(e).__name__)
+                prov_fail(prov_label)
+                prov_track(prov_label, model, ok=False, err=i18n.t("agent.no_response"))
+                break
             tool_calls = msg.get("tool_calls")
 
             if not tool_calls:
@@ -956,14 +966,17 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
                     return content, steps_log
                 # модель вернула пустоту — дожимаем финальным запросом
                 messages.append({"role": "user", "content": i18n.t("agent.final_text_request")})
-                r2 = await client.post(
-                    url, json={"model": model, "messages": messages[-24:]},
-                    headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                )
-                if r2.status_code == 200:
-                    c2 = (r2.json()["choices"][0]["message"].get("content") or "").strip()
-                    if c2:
-                        return c2, steps_log
+                try:
+                    r2 = await client.post(
+                        url, json={"model": model, "messages": messages[-24:]},
+                        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                    )
+                    if r2.status_code == 200:
+                        c2 = (r2.json()["choices"][0]["message"].get("content") or "").strip()
+                        if c2:
+                            return c2, steps_log
+                except Exception as e:
+                    log.warning("agent empty-answer finalization failed: %s", type(e).__name__)
                 return i18n.t("agent.final_failed"), steps_log
 
             messages.append(msg)

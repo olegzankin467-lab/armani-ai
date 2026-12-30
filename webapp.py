@@ -235,7 +235,8 @@ body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Ro
 #answer strong{color:#fff}
 #answer em{color:#c9c9d4}
 #answer code{background:#23232b;border:1px solid #30303a;border-radius:6px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:#b8a6ff;word-break:break-word}
-#answer .frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}#answer .frac .fn{border-bottom:1.5px solid #c9c9d4;padding:0 5px}#answer .frac .fd{padding:0 5px}\n#answer .tblwrap{overflow-x:auto;margin:0 0 12px;border-radius:10px;border:1px solid #26262c}
+#answer .frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}#answer .frac .fn{border-bottom:1.5px solid #c9c9d4;padding:0 5px}#answer .frac .fd{padding:0 5px}
+#answer .tblwrap{overflow-x:auto;margin:0 0 12px;border-radius:10px;border:1px solid #26262c}
 #answer table{width:100%;border-collapse:collapse;font-size:13.5px}
 #answer th{background:#1f1f26;color:#cfcfda;text-align:left;padding:7px 10px;border:1px solid #2c2c34;font-weight:600;white-space:nowrap}
 #answer td{padding:6px 10px;border:1px solid #26262c;color:#d8d8e0}
@@ -250,7 +251,7 @@ body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Ro
 .codebar button{background:#2b2540;color:#d5c9ff;border:1px solid #494060;border-radius:12px;min-height:40px;padding:7px 14px;font-size:13px;font-weight:700;cursor:pointer}
 .codebar button:active{background:#3a3a42}
 pre{padding:13px;overflow-x:auto;font:12.5px/1.5 ui-monospace,Menlo,Consolas,monospace;color:#dcdce4}
-.big{position:fixed;left:14px;right:14px;bottom:calc(12px + env(safe-area-inset-bottom));background:#c7b9ff;color:#17131f;border:0;border-radius:18px;min-height:54px;padding:14px 18px;font-size:16px;font-weight:750;cursor:pointer}
+.big{display:block;width:100%;margin-top:16px;background:#c7b9ff;color:#17131f;border:0;border-radius:14px;min-height:52px;padding:14px 18px;font-size:16px;font-weight:750;cursor:pointer}
 .big:active{background:#b5a4f5}
 .done{background:#1d1d22!important;color:#9d9da6!important}
 </style></head><body>
@@ -490,12 +491,15 @@ async def chat_page(request: web.Request) -> web.Response:
 
 # ---------------------------------------------------------------- панель чатов
 
+CHATS_TOKEN_TTL = 7200  # seconds; both token caches share this expiry policy
 _CHATS_TOKENS: dict[str, tuple[int, float]] = {}  # token -> (uid, created_ts)
 
 
 def chats_token_create(uid: int) -> str:
     now = time.time()
-    for t in [t for t, (_, ts) in _CHATS_TOKENS.items() if now - ts > 7200]:
+    for t in [
+        t for t, (_, ts) in _CHATS_TOKENS.items() if now - ts > CHATS_TOKEN_TTL
+    ]:
         _CHATS_TOKENS.pop(t, None)
     token = secrets.token_urlsafe(18)
     _CHATS_TOKENS[token] = (uid, now)
@@ -504,7 +508,8 @@ def chats_token_create(uid: int) -> str:
 
 def chats_token_uid(token: str) -> int | None:
     ent = _CHATS_TOKENS.get(token)
-    if not ent or time.time() - ent[1] > 7200:
+    if not ent or time.time() - ent[1] > CHATS_TOKEN_TTL:
+        _CHATS_TOKENS.pop(token, None)
         return None
     return ent[0]
 
@@ -554,21 +559,30 @@ _UID_TOKENS: dict[int, tuple[str, float]] = {}
 
 
 def _uid_token(uid: int) -> str:
-    """Стабильный токен панели на 12ч: один юзер — одна ссылка (шапка бота)."""
+    """Reuse one panel link per user, but never beyond the panel-token TTL."""
     now = time.time()
     ent = _UID_TOKENS.get(uid)
-    if ent and now - ent[1] < 43200:
+    if (
+        ent
+        and now - ent[1] < CHATS_TOKEN_TTL
+        and chats_token_uid(ent[0]) == uid
+    ):
         return ent[0]
     token = chats_token_create(uid)
     _UID_TOKENS[uid] = (token, now)
     if len(_UID_TOKENS) > 2000:
-        for k in [k for k, (_, ts) in _UID_TOKENS.items() if now - ts > 43200]:
+        for k in [
+            k for k, (_, ts) in _UID_TOKENS.items() if now - ts > CHATS_TOKEN_TTL
+        ]:
             _UID_TOKENS.pop(k, None)
     return token
 
 
+INITDATA_TTL = 300  # seconds; the launcher exchanges initData immediately
+
+
 def _initdata_uid_raw(raw: str | None) -> int | None:
-    """UID из Telegram initData (подписывается ботом — подделать нельзя)."""
+    """Validate Telegram's signature and reject replayed/old initData."""
     if not raw:
         return None
     try:
@@ -577,10 +591,14 @@ def _initdata_uid_raw(raw: str | None) -> int | None:
 
         pairs = dict(parse_qsl(raw))
         h = pairs.pop("hash", "")
+        auth_date = int(pairs.get("auth_date", "0"))
+        now = time.time()
+        if not auth_date or now - auth_date > INITDATA_TTL or auth_date - now > 60:
+            return None
         check = chr(10).join(f"{k}={v}" for k, v in sorted(pairs.items()))
         secret = hmac.new(b"WebAppData", config.BOT_TOKEN.encode(), hashlib.sha256).digest()
-        ok = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest() == h
-        if not ok:
+        expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, h):
             return None
         user = _json.loads(pairs.get("user", "{}"))
         return int(user.get("id")) or None
@@ -778,17 +796,24 @@ async def chats_messages(request: web.Request) -> web.Response:
     if not chat or chat["user_id"] != uid:
         return web.json_response({"error": _tr("mini.not_found")}, status=404)
     blocks = []
-    for m in db.chat_messages(chat_id, limit=60):
+    messages = db.chat_messages(chat_id, limit=60)
+    for m in messages:
         who = _tr("chat.user") if m["role"] == "user" else "ARMANI AI"
         cls = "msg user" if m["role"] == "user" else "msg"
-        inner = photos.render_history_labels(_answer_html(m['content']))
+        if m["role"] == "user":
+            inner = html.escape(m["content"])
+        else:
+            inner = _answer_html(m["content"])
+        inner = photos.render_photos(inner, f"/chats/{request.match_info['token']}")
+        inner = photos.render_history_labels(inner)
         blocks.append(
             f"<div class='{cls}'><div class='who'>{who}</div>"
             f"<div class='txt'>{inner}</div>"
             f"<div class='time'>{html.escape(m['time'])}</div></div>"
         )
     body = "".join(blocks) or f"<div class='msg'><div class='txt'>{_tr('chat.empty')}</div></div>"
-    return web.json_response({"html": body, "title": chat["title"]})
+    last_id = max((m.get("id") or 0 for m in messages), default=0)
+    return web.json_response({"html": body, "title": chat["title"], "last_id": last_id})
 
 
 async def chats_switch(request: web.Request) -> web.Response:
@@ -1005,6 +1030,8 @@ async function openChat(el){
   if(!r.ok){toast(tr('chat.load_error'));return}
   const d=await r.json();
   document.getElementById('body').innerHTML=d.html;
+  lastId=Math.max(0,+d.last_id||0);
+  document.getElementById('body').scrollTop=document.getElementById('body').scrollHeight;
   document.getElementById('switchrow').style.display='block';
   paintSwitch();
 }
@@ -1122,33 +1149,22 @@ SHARE_PAGE = """<!doctype html><html lang="__LANG__"><head><meta charset="utf-8"
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:#0b0b10;color:#f2f2f7;font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif}
-#aurora{position:fixed;inset:0;z-index:-2;background:linear-gradient(120deg,#12121a,#1a1030 25%,#0d1b2e 50%,#1a1030 75%,#12121a);background-size:300% 300%;animation:aur 22s ease-in-out infinite}
-@keyframes aur{0%{background-position:0% 50%}50%{background-position:100% 50%}100%{background-position:0% 50%}}
-#aurora::before{content:'';position:absolute;inset:-40%;background:
-  radial-gradient(42% 34% at 22% 28%,rgba(124,77,255,.22),transparent 62%),
-  radial-gradient(38% 30% at 76% 22%,rgba(0,176,255,.18),transparent 60%),
-  radial-gradient(40% 32% at 62% 76%,rgba(255,64,129,.15),transparent 58%),
-  radial-gradient(36% 30% at 18% 72%,rgba(0,230,118,.12),transparent 56%);
-  animation:aur2 17s ease-in-out infinite alternate}
-@keyframes aur2{0%{transform:translate(0,0) rotate(0deg)}100%{transform:translate(3%,-2%) rotate(6deg)}}
-@media (prefers-reduced-motion:reduce){#aurora,#aurora::before{animation:none}}
-#hdr{padding:16px 16px 10px;font-size:17px;font-weight:800;position:sticky;top:0;background:rgba(18,18,24,.45);backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%);border-bottom:1px solid rgba(255,255,255,.08)}
-#bd{padding:12px;padding-bottom:40px}
-.msg{background:rgba(24,24,32,.55);backdrop-filter:blur(18px) saturate(150%);-webkit-backdrop-filter:blur(18px) saturate(150%);border:1px solid rgba(255,255,255,.12);border-radius:18px;padding:12px 14px;margin-bottom:10px;box-shadow:0 4px 18px rgba(0,0,0,.25)}
-.msg.user{background:rgba(124,77,255,.20);border-color:rgba(168,140,255,.30)}
-.who{font-size:10px;letter-spacing:.14em;color:rgba(255,255,255,.5);text-transform:uppercase;margin-bottom:6px}
-.txt{white-space:pre-wrap;word-wrap:break-word}
+body{background:#0b0d12;color:#f1f3f8;font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif}
+#hdr{padding:16px 16px 12px;font-size:17px;font-weight:800;position:sticky;top:0;background:#0b0d12;border-bottom:1px solid #2a2f3a}
+#bd{max-width:760px;margin:0 auto;padding:16px 14px 40px}
+.msg{background:#151820;border:1px solid #2a2f3a;border-radius:14px;padding:14px;margin-bottom:12px;box-shadow:none}
+.msg.user{background:#242033;border-color:#494060}
+.who{font-size:10px;letter-spacing:.12em;color:#9aa3b2;text-transform:uppercase;margin-bottom:6px}
+.txt{white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere}
 .txt p{margin:0 0 10px}
-.photo{width:100%;max-width:420px;border-radius:16px;display:block;margin:6px 0}
-.time{font-size:10px;color:rgba(255,255,255,.4);margin-top:6px;text-align:right}
-code{background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.14);border-radius:8px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:#cdbfff}
-pre{background:rgba(16,16,22,.6);border:1px solid rgba(255,255,255,.12);border-radius:14px;padding:10px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0}
+.photo{width:100%;max-width:420px;border-radius:14px;display:block;margin:6px 0}
+.time{font-size:10px;color:#9aa3b2;margin-top:7px;text-align:right}
+code{background:#20242e;border:1px solid #2a2f3a;border-radius:8px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:#d5c9ff}
+pre{background:#10131a;border:1px solid #2a2f3a;border-radius:14px;padding:12px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0}
 .frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}
-.frac .fn{border-bottom:1.5px solid rgba(255,255,255,.8);padding:0 5px}
+.frac .fn{border-bottom:1.5px solid #f1f3f8;padding:0 5px}
 .frac .fd{padding:0 5px}
 </style></head><body>
-<div id="aurora"></div>
 <div id="hdr">🗂 __TITLE__</div>
 <div id="bd">__BODY__</div>
 </body></html>"""

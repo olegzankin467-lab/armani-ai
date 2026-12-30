@@ -445,41 +445,130 @@ def _fmt_block(lang: str, code: str) -> str:
     return f"<pre><code{attr}>{html.escape(code.rstrip())}</code></pre>"
 
 
-def _split_plain(text: str) -> list[str]:
-    """Обычный текст: markdown -> HTML, режем по строкам, если не влезает."""
-    esc = _md_to_html(text)
-    if len(esc) <= HTML_LIMIT:
-        return [esc] if esc.strip() else []
+_HTML_TOKEN_RE = re.compile(
+    r"<[^>]+>|&(?:#[0-9]+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);|[^<&]+|&"
+)
+_HTML_TAG_NAME_RE = re.compile(r"^</?\s*([A-Za-z][A-Za-z0-9]*)")
+_HTML_VOID_TAGS = {"br", "hr", "img", "input", "meta", "link"}
+
+
+def _html_close_tags(stack: list[tuple[str, str]]) -> str:
+    return "".join(f"</{name}>" for name, _opening in reversed(stack))
+
+
+def _html_open_tags(stack: list[tuple[str, str]]) -> str:
+    return "".join(opening for _name, opening in stack)
+
+
+def _split_html_fragment(rendered: str, limit: int = HTML_LIMIT) -> list[str]:
+    """Split rendered HTML without breaking tags or HTML entities.
+
+    At a boundary all open tags are closed and reopened in the next message.
+    This keeps both long prose and long code blocks valid Telegram messages.
+    """
+    if not rendered:
+        return []
+    tokens = _HTML_TOKEN_RE.findall(rendered)
+    if "".join(tokens) != rendered:
+        return [html.escape(rendered)]
+
     out: list[str] = []
-    buf = ""
-    for ln in esc.split("\n"):
-        if buf and len(buf) + len(ln) + 1 > HTML_LIMIT:
-            out.append(buf)
-            buf = ln
-        else:
-            buf = f"{buf}\n{ln}" if buf else ln
-    if buf.strip():
-        out.append(buf)
+    chunk = ""
+    stack: list[tuple[str, str]] = []
+
+    def prefix() -> str:
+        return _html_open_tags(stack)
+
+    def flush() -> None:
+        nonlocal chunk
+        has_content = chunk != prefix()
+        chunk += _html_close_tags(stack)
+        if has_content:
+            out.append(chunk)
+        chunk = prefix()
+
+    for original in tokens:
+        token = original
+        while token:
+            is_tag = token.startswith("<") and token.endswith(">")
+            is_entity = token.startswith("&") and token.endswith(";")
+            if is_tag:
+                match = _HTML_TAG_NAME_RE.match(token)
+                name = match.group(1).lower() if match else ""
+                closing = token.startswith("</")
+                void = name in _HTML_VOID_TAGS
+                if closing and stack:
+                    new_stack = stack[:-1] if stack[-1][0] == name else stack
+                elif not closing and not void:
+                    new_stack = stack + [(name, token)]
+                else:
+                    new_stack = stack
+                needed = len(chunk) + len(token) + len(_html_close_tags(new_stack))
+                if needed <= limit:
+                    chunk += token
+                    stack = new_stack
+                    token = ""
+                    continue
+                if chunk != prefix():
+                    flush()
+                    continue
+                # Defensive guard for an unexpectedly huge custom tag.
+                chunk += token
+                stack = new_stack
+                flush()
+                token = ""
+                continue
+
+            available = limit - len(chunk) - len(_html_close_tags(stack))
+            if available <= 0:
+                flush()
+                continue
+            if len(token) <= available or is_entity:
+                if len(chunk) + len(token) + len(_html_close_tags(stack)) <= limit:
+                    chunk += token
+                    token = ""
+                    continue
+                if chunk != prefix():
+                    flush()
+                    continue
+                chunk += token
+                flush()
+                token = ""
+                continue
+
+            if chunk != prefix():
+                flush()
+                continue
+            cut = available
+            boundary = max(token.rfind("\n", 0, available + 1), token.rfind(" ", 0, available + 1))
+            if boundary >= 0:
+                cut = boundary + 1
+            if cut <= 0:
+                cut = available
+            chunk += token[:cut]
+            token = token[cut:]
+            flush()
+
+    flush()
     return out
 
 
+def _split_plain(text: str) -> list[str]:
+    """Markdown -> valid HTML, including hard splits for one very long line."""
+    rendered = _md_to_html(text)
+    if not rendered.strip():
+        return []
+    if len(rendered) <= HTML_LIMIT:
+        return [rendered]
+    return _split_html_fragment(rendered)
+
+
 def _split_block(lang: str, code: str) -> list[str]:
-    """Код-блок: если не влезает — режем по строкам, каждый кусок со своими тегами."""
+    """Keep every code chunk inside the limit with balanced pre/code tags."""
     whole = _fmt_block(lang, code)
     if len(whole) <= HTML_LIMIT:
         return [whole]
-    chunks: list[str] = []
-    buf = ""
-    for ln in code.rstrip().split("\n"):
-        cand = f"{buf}\n{ln}" if buf else ln
-        if buf and len(html.escape(cand)) > HTML_LIMIT - 40:
-            chunks.append(buf)
-            buf = ln
-        else:
-            buf = cand
-    if buf:
-        chunks.append(buf)
-    return [_fmt_block(lang, c) for c in chunks]
+    return _split_html_fragment(whole)
 
 
 def split_llm_answer(text: str, max_parts: int = 12) -> list[str]:
@@ -503,7 +592,12 @@ def split_llm_answer(text: str, max_parts: int = 12) -> list[str]:
 
     if len(merged) > max_parts:
         merged = merged[:max_parts]
-        merged[-1] += "\n\n" + _tr("answer.truncated")
+        note = "\n\n" + html.escape(_tr("answer.truncated"))
+        # Reserve room for the notice instead of appending it after a full
+        # message.  The first fragment is already tag-balanced.
+        room = max(1, HTML_LIMIT - len(note))
+        shortened = _split_html_fragment(merged[-1], limit=room)
+        merged[-1] = (shortened[0] if shortened else "") + note
     return merged or [_tr("answer.empty_plain")]
 
 
@@ -959,26 +1053,6 @@ async def cb_follow_new(cb: CallbackQuery, state: FSMContext):
         pass
 
 
-@router.callback_query(F.data == "chatstab")
-async def cb_chatstab(cb: CallbackQuery):
-    """🗂 Панель чатов — мини-ап с настоящими вкладками-модулями."""
-    language = _language_for(cb.from_user.id)
-    if not config.WEBAPP_READY:
-        await cb.answer(_tr("chat_panel.disabled", language), show_alert=True)
-        return
-    import webapp as _wa
-
-    token = _wa.chats_token_create(cb.from_user.id)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=_tr("chat_panel.open", language), url=f"{config.PUBLIC_URL}/chats/{token}"),
-    ]])
-    await cb.message.answer(
-        _tr("chat_panel.title", language) + "\n" + _tr("chat_panel.help", language),
-        reply_markup=kb,
-    )
-    await cb.answer()
-
-
 # ------------------------------------------------------- модель (Flash/Neon/Carbon)
 
 def _tier_status_label(tier: str) -> str:
@@ -1336,9 +1410,11 @@ _HARD_TASK_RE = re.compile(
 
 
 def _escalate_tier(prompt: str, tier: str) -> str:
-    """Сложная задача (регекс или >700 символов) с flash/neon автоматически
-    поднимается до carbon: фиксированный CheapToken Claude Sonnet 5.5.
-    Выбранный carbon не трогаем, простые запросы не удорожаем."""
+    """Select Carbon before a hard task; never use a fallback chain.
+
+    This is the existing deliberate tier-selection behavior, not a provider
+    failover. Once selected, Carbon has exactly one fixed CheapToken route.
+    """
     if tier in ("flash", "neon") and (_HARD_TASK_RE.search(prompt) or len(prompt) > 700):
         return "carbon"
     return tier
@@ -1365,7 +1441,7 @@ def _stream_preview(acc: str) -> str:
 async def _run_text_task(message: Message, status: Message, prompt: str, mode: str, memory: str, tier: str, label: str, uid: int | None = None):
     """Полный текстовый цикл: запрос -> СТРИМ (живой набор по мере генерации)
     -> история -> доставка. Срыв стрима (в т.ч. на середине) → надёжный
-    непотоковый путь каскада. Сложные задачи авто-эскалируются на carbon."""
+    non-stream retry on the same fixed route. Hard tasks may select fixed Carbon."""
     uid = uid or message.from_user.id
     tier = _escalate_tier(prompt, tier)
     last_edit = 0.0
@@ -1722,7 +1798,7 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
 
 async def _photo_auto_retry(message: Message, status: Message, image_bytes: bytes,
                             q: str, row, tier: str) -> None:
-    """Одна фоновая попытка анализа фото через ~42с после исчерпания каскада."""
+    """One background photo-analysis retry after the fixed vision route fails."""
     from providers.qwen import ProviderError, analyze_photo
 
     await asyncio.sleep(42)
@@ -1777,7 +1853,7 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None,
             await _send_html(message, p)
         await _follow_up(message)
     except ProviderError as e:
-        logging.warning("Vision-каскад исчерпан: %s", e)
+        logging.warning("Fixed vision route unavailable: %s", e)
         # Одна повторная попытка того же media pipeline (Carbon reader → executor).
         # Скрытый fallback на другой провайдер не добавляется.
         await status.edit_text(_tr("photo.busy_retry", language))
@@ -1897,7 +1973,7 @@ async def on_voice(message: Message, state: FSMContext, bot: Bot, media=None):
     except ProviderNotConfigured:
         await status.edit_text(_tr("voice.unavailable", language))
     except ProviderError as e:
-        logging.warning("STT каскад исчерпан: %s", e)
+        logging.warning("STT routes unavailable: %s", e)
         await status.edit_text(_tr("voice.failed", language))
     except Exception as e:
         logging.warning("Сбой обработки голосового: %s", e)

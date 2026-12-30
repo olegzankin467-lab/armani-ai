@@ -383,6 +383,16 @@ _TRANSLATIONS.update({
         "no sources found (honest result)",
         "未找到来源（诚实的结果）",
     ),
+    "agent.answer_format": (
+        "ФИНАЛЬНЫЙ ФОРМАТ АГЕНТА (обязательно): всегда начинай с «1. Выполнено», затем «2. Результат». "
+        "Раздел «3. Источники» добавляй только при наличии реальных источников. "
+        "Не показывай внутренние ошибки, не выдумывай выполненные действия и не повторяй один результат несколькими блоками.",
+        "AGENT FINAL FORMAT (required): always start with '1. Completed', then '2. Result'. "
+        "Add '3. Sources' only when real sources exist. Do not expose internal errors, invent actions, "
+        "or repeat one result in several blocks.",
+        "智能体最终格式（必须）：始终先写“1. 已完成”，再写“2. 结果”。只有存在真实来源时才添加“3. 来源”。"
+        "不要显示内部错误、不要编造已执行操作，也不要用多个块重复同一个结果。",
+    ),
     "agent.final_failed": (
         "Не смог сформировать итог — попробуй переформулировать задачу или разбить её.",
         "I couldn’t produce a final result — try rephrasing or splitting the task.",
@@ -424,20 +434,6 @@ _TRANSLATIONS.update({
         "📜 Экспорт чата «{name}» — открой в браузере и поделись",
         "📜 Chat export “{name}” — open it in a browser and share",
         "📜 聊天“{name}”已导出——请在浏览器中打开并分享",
-    ),
-    "chat_panel.disabled": ("Мини-ап выключен", "The mini-app is disabled", "小程序已禁用"),
-    "chat_panel.open": ("🗂 Открыть панель чатов", "🗂 Open chat panel", "🗂 打开聊天面板"),
-    "chat_panel.title": ("🗂 <b>Панель чатов</b>", "🗂 <b>Chat panel</b>", "🗂 <b>聊天面板</b>"),
-    "chat_panel.help": (
-        "▸ вкладки сверху — тап → ты в том чате, видны только его сообщения\n"
-        "▸ «Сделать текущим» — переключает контекст бота на выбранный чат\n"
-        "▸ переименование/удаление — как раньше, в 📜 Истории",
-        "▸ Tabs at the top — tap one to see only that chat’s messages\n"
-        "▸ “Make current” switches the bot’s context to the selected chat\n"
-        "▸ Renaming/deletion works as before in 📜 History",
-        "▸ 顶部标签——点按后仅显示该聊天的消息\n"
-        "▸ “设为当前聊天”会切换机器人的聊天上下文\n"
-        "▸ 重命名/删除仍在 📜 历史记录中",
     ),
     "common.key_missing": ("не задан", "not set", "未设置"),
     "common.disabled": ("выключен", "disabled", "已禁用"),
@@ -1225,6 +1221,23 @@ _TRANSLATIONS.update({
     "provider.fragment": ("Фрагмент", "Fragment", "片段"),
     "provider.page_no_text": ("(страница не отдала текст)", "(the page did not provide text)", "（页面未提供文本）"),
     "provider.wikipedia_suffix": ("— Википедия", "— Wikipedia", "— 维基百科"),
+    "provider.answer_format": (
+        "ФОРМАТ ОТВЕТА (обязательно): отвечай коротко и строго по этапам. "
+        "Для задачи с несколькими шагами используй ровно «1. Задача», «2. Решение», «3. Результат»; "
+        "не добавляй другие заголовки, декоративные разделители и повторы. "
+        "Списки оформляй через «•», без вложенной хаотичной разметки. "
+        "Для кода: краткое «1. Решение», блок кода, затем «2. Проверка» только если проверка реально выполнена. "
+        "Для приветствия или одного факта достаточно одного короткого абзаца. Не выдумывай результаты.",
+        "ANSWER FORMAT (required): answer concisely and in strict stages. "
+        "For a multi-step task use exactly '1. Task', '2. Solution', '3. Result'; "
+        "do not add other headings, decorative separators, or repeated summaries. "
+        "Use '•' for lists without chaotic nesting. For code: a brief '1. Solution', "
+        "a code block, then '2. Verification' only when verification was actually run. "
+        "A greeting or one fact needs only one short paragraph. Never invent results.",
+        "回答格式（必须）：简洁、严格地按阶段回答。多步骤任务只能使用“1. 任务”、“2. 解决方案”、“3. 结果”，"
+        "不要添加其他标题、装饰分隔线或重复总结。列表使用“•”，避免混乱嵌套。代码回答：简短“1. 解决方案”、代码块，"
+        "只有实际执行验证后才写“2. 验证”。问候或单一事实只需一个简短段落。绝不编造结果。",
+    ),
     "provider.media_reader_prompt": (
         "Верни только объективное описание изображения или кадров видео: люди, объекты, обстановка, изменения, видимый текст и важные детали. Передавай текст дословно, ничего не выдумывай. Это промежуточный OCR/description, не финальный ответ на вопрос. Количество изображений: {count}. Контекст вопроса пользователя: {question}. Аудио: {transcript}",
         "Return only an objective description of the image or video frames: people, objects, setting, changes, visible text and important details. Transcribe text verbatim and do not invent anything. This is an intermediate OCR/description, not a final answer to the question. Image count: {count}. User question context: {question}. Audio: {transcript}",

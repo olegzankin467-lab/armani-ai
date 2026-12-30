@@ -1,169 +1,145 @@
-# REGRESSIONS.md — уроки, которые нельзя забывать
+# REGRESSIONS.md — binding regression contract
 
-Каждый починенный баг фиксируется здесь и тестом в `tests_regressions.py`.
-**Перед КАЖДЫМ деплоем: `python3 tests_regressions.py` (или `bash deploy.sh`) — при красном тесте деплой запрещён.**
+Аудит проведён 17.12.2026. Этот файл описывает текущее поведение, а не сборник
+старых инструкций. Исторические инциденты сохранены только как индекс; при
+противоречии с решением о фиксированных маршрутах приоритет имеет контракт ниже.
 
-## Рендер в чате Telegram
+**Deployment gate:** `python3 tests_regressions.py` must pass before every
+`railway up`. A red test, a compilation error or a secret in a tracked diff
+blocks deployment. Push to GitHub only with valid authentication; never report
+a push as successful without it.
 
-1. **Дроби — только инлайн-юникод**: `½`, `¾`, `¹²⁄₅`, буквенные `(a × h)⁄2`. Блоки `<pre>` запрещены — Telegram рисует их как «код» с иконкой `</>` и разваливает ответ (баг 22.12). В мини-апе наоборот: `span.frac` — этажерка с горизонтальной чертой.
-2. **Голые LaTeX-команды конвертятся вне формул**: `\sin` → sin, `\gamma` → γ, `\left/\right` → ничего. Модели часто забывают `$…$`.
-3. **Код неприкосновенен**: ```-блоки и `инлайн` прячутся (chr(2)-стэш) ДО math-конвейера в обоих путях (handlers + webapp) — внутри кода `\n` и `\frac` легитимны.
-4. Числитель над чертой, знаменатель снизу — не «(360−64)/2» (требование юзера).
-5. Стихи: никогда не сочинять несуществующих строк; « / » в стихах запрещены.
+## 1. Fixed routes and provider failures
 
-## Интенты (маршрутизация запросов)
+| Tier | Provider | Model | Base URL |
+|---|---|---|---|
+| Flash | CheapToken | `deepseek-v4-pro` | `https://cheaptoken.ru/v1` |
+| Neon | cheapdev | `qwen4-max` | `https://cheapdev.ru/v1` |
+| Carbon | CheapToken | `claude-sonnet-5-5` | `https://cheaptoken.ru/v1` |
 
-6. **Поиск**: «посмотри|глянь|проверь|узнай … (вб|озон|авито|магазин|сайт|инет)», «на вб», «можно заказать», «где купить» — это запрос в сеть. Баг 23.12: «посмотри» не был в триггерах → модель честно отказала без интернета. Русские словоформы: `озон\w*` (не `\bозон\b`).
-7. **Картинки**: «нарисуй кота» — интент, «как нарисовать кота» — НЕ интент (lookbehind). Глагол и существительное могут быть на РАЗНЫХ строках (зазор `[^.]{0,60}` с переносами); «лого|ава|аватар|иконк» тоже интент-слова. Баг-карусель 24.12: «Сделай лого…\nСо своим логотипом…» не матчился (запрет \n), модель по фейковому правилу 8 говорила «отправь ещё раз, я переключился» — зациклилось. Правило 8 промпта теперь ЧЕСТНОЕ: модель не умеет переключать режимы и не должна это утверждать.
-8. **Личность бота в картинках**: запросы «лого/ава для тебя/себя/бота/армани» (`_SELF_REF_RE`) → (а) режиссёр обязан ставить слово ARMANI/ARMANI AI буква в букву, НЕ выдумывать бренды (баг NEXIS 24.12: FLUX сам придумал «NEXIS»); (б) подтягивать текущую аватарку бота (`_bot_avatar_bytes` → getUserProfilePhotos(bot.id)) как `ref_image` в CF FLUX.2 + REFERENCE-заметка в режиссёр.
-10. Новые message-хендлеры ставить ДО `Wait.prompt`, иначе FSM их глотает.
+- `provider_chain(tier)` returns exactly one configured route or an empty list.
+  A missing key/model/base never selects another provider or model.
+- `healthy_chain` may retry the **same** fixed route after a cooldown. It must
+  never turn a failure into a hidden provider/model failover.
+- Empty output, malformed output, blind vision output and transport failures
+  are errors, not successful answers. Do not restore the old cascades from
+  lessons 10–12, 15, 25 or 27.
+- Existing hard-task escalation is a deliberate **pre-request tier selection**,
+  not an error fallback. Once Carbon is selected, only its fixed route is used.
+  Do not change this into a provider cascade.
+- Admin `/addkey` tests the exact fixed model before saving. `/addapi` entries
+  are archive/display data only; `/apis` never exposes keys. `/setmodel` does
+  not change provider or model mapping.
 
-## Время ответа и провайдеры
+## 2. Media architecture and limits
 
-10. **Vision: 60с × 1 попытка, дедлайн каскада 95с** — иначе вечное «финализирую» (баг 22.12). **Ответ-отписка «не вижу фото / доступен только идентификатор / text-based model» = ПРОВАЛ провайдера → фейовер** (`_vision_blind`): бесплатный резерв без vision отвечает отпиской, а не ошибкой (баг 24.12: отписка ушла юзеру как «анализ»). Пустой ответ тоже провал. Отписка юзеру — только честное «не получилось рассмотреть фото».
-11. **Каскад непрерывный и честный (финальное решение 24.12)**: neon = groq-qwen → gemini-flash → cheapdev qwen3.8-max; carbon = cheapdev qwen4-max → groq gpt-oss-120b → gemini-pro; flash = gemini → groq-qwen → cheapdev-qwen; /addapi всегда первыми. **ПУСТОЙ или кривой ответ (нет choices/content) = провал запроса → следующий провайдер БЕЗ 90с-кулдауна** (разовый сбой модели ≠ авария провайдера) — именно эта дыра давала «первые модели не переключились». 429/5xx/таймаут → failover с кулдауном 90с; ретраи бессмысленны. Vision: только gemini+cheapdev умеют, слепые отписки → фейовер (урок 10).
-12. Скорость НЕ критерий выбора модели: мощность + правильность + длительные лимиты. Режиссёр промптов = платный qwen3.8-max.
+- Flash/Neon media: **Carbon vision reader → selected-tier text executor**.
+  The executor receives the reader description as text, never an `image_url`.
+- Carbon vision answers directly. Carbon OCR transcription is followed by a
+  Carbon text solver for “solve this” tasks; it is not a provider fallback.
+- Reader and executor have separate system prompts. Reusing the full chat
+  prompt caused refusals and must not be restored.
+- Video: at most 50 MB and 300 seconds; up to four chronological JPEG frames;
+  optional mono 16 kHz WAV audio. `imageio-ffmpeg` is the supported ffmpeg
+  source; system `ffmpeg`/`ffprobe` are not required.
+- Audio transcription is a separate Groq STT path. Do not retry the known
+  CheapDev `/audio/transcriptions` 404 or the rejected DeepSeek image payloads.
+- Photo storage remains on disk. Bad, foreign or expired photo routes return
+  404; data URIs are not used for persistent history photos.
 
-## Мини-ап (панель чатов)
+## 3. Telegram and mini-app answer contract
 
-13. **iOS-зум**: поля ввода ≥16px + `maximum-scale=1,user-scalable=no` — иначе iOS приближает страницу и «съедается половина интерфейса» (баг 23.12).
-14. **Лейаут**: flex-колонка + `visualViewport` fit + `viewportStableHeight`; никаких `position:fixed` для sendrow. Клавиатура сжимает колонку, а не ломает её.
-15. **Живая синхронизация**: poll 3с по `after=lastId`; send возвращает `ids` — без них дубли. Только при `visibilityState==="visible"`.
-16. **Фото — на диск** (`photos.py`, `/data/photos`), в истории маркер `[фото:pid]`/`[картинка:pid]`, рендер `<img class='photo'>` 100%/420px. data-URI запрещён (терялся при перезагрузке). Эндпоинт `/photo/{pid}` принимает токен панели ИЛИ share-токен; битые/чужие pid → 404.
-17. **Метка «🗂 Чат» в ленту**: при отправке из панели в чат, отличный от текущего у бота, — первой строкой имя чата (перед вопросом и перед ответом). Повторные отправки в тот же чат — без метки.
-18. Share-страница `/chat/{token}` — отдельный шаблон SHARE_PAGE; сырые плейсхолдеры `__BODY__` в ответе = баг.
-19. Кнопки панели — крупные плоские touch-цели с SVG-иконками и тёмной темой; старая стеклянная стилистика, английские подписи, aurora и magnetic dodge-эффект отклонены редизайном. `prefers-reduced-motion` уважать.
-20. Юзер отверг: вкладки reply-клавиатурой в чате, старый экран истории с рядами ✏️🗑📤, рекапы/сниппеты в ленте — **не возвращать**. Менеджмент чатов — только в мини-апе.
+- Telegram math uses inline Unicode fractions; web math may use stacked
+  `span.frac`. Code and inline code are protected before the math pipeline.
+- Markdown links become real links in Telegram. Raw Markdown, decorative
+  separators and chaotic nested lists are not part of the answer contract.
+- Every Telegram part must remain at or below `HTML_LIMIT` (3900, below the
+  4096 API limit). Long unbroken prose, long code lines and HTML entities must
+  be split without breaking tags/entities. A truncation notice must fit in the
+  final part instead of overflowing it.
+- Short answers use one paragraph. Multi-step answers use the localized order
+  **Task → Solution → Result**. Code answers show a solution block and a
+  verification stage only when verification was actually run. Agent answers
+  start with **Completed → Result**; **Sources** is present only for real
+  sources. The same format rule is injected for RU/EN/ZH chat, media executor
+  and agent prompts.
+- The panel and share page use flat dark surfaces, clear sections, consistent
+  spacing and large touch targets. Aurora, glass blur, magnetic dodge and
+  chaotic decorative animation are forbidden.
+- Panel inputs remain at least 16 px; `visualViewport`/`viewportStableHeight`
+  and flex layout are required. The send row is not fixed. The answer-page copy
+  button is in normal flow, not an overlay.
+- Polling uses `lastId`, runs only while visible, and resets the cursor when a
+  chat is opened. User messages are plain escaped text in every render path;
+  only assistant messages receive Markdown rendering.
+- Panel tokens and the per-user token cache share one TTL. Expired tokens are
+  removed and a fresh token is issued. Telegram `initData` requires both a valid
+  HMAC and a fresh `auth_date` (five minutes for the immediate launcher exchange).
 
-## Инфраструктура
+## 4. Memory, access and administration
 
-21. Деплой только `railway up` (не `redeploy --yes` — опасен). После деплоя: grep логов на «Run polling».
-22. heredoc/replace-цепочки: `BS=chr(92)` для бэкслешей; после цепочек replace проверять дифф; `__pycache__` чистить перед тестами («исходник свежий — поведение старое»).
-23. Тесты через TestServer требуют `await server.start_server()`; match_info мокать через настоящий HTTP-запрос.
-24. Токены панели: `chats_token_create` TTL 2ч, кэш `_uid_token` 12ч — мисматч известен (при открытии из шапки через >2ч возможен «expired»; чинить: пересоздавать токен по `chats_token_uid`).
-25. `cb_chatstab` в handlers.py — мёртвый код после удаления вкладок (почистить при случае).
+- Memory is editable only in the authenticated mini-app. Automatic memory keeps
+  only explicit facts about the user, and a newly saved fact is available in the
+  current answer, not one turn later.
+- Private access, profile capture and admin `/users` behavior remain covered by
+  regressions. Admin command descriptions stay Russian; normal users retain
+  their selected RU/EN/ZH menu.
+- Never commit `.env`, credentials, key screenshots or secret values. Exposed
+  credentials require review and rotation if active; do not print them during
+  diagnostics.
 
-## Урок 12 (25.12): vision-каскад — делёж таймаута + второй проход + сжатие
-Инцидент 14:38 (скрин IMG_2510): railway 11:39:54 UTC — cheapdev vision ReadTimeout + gemini 429 ОДНОВРЕМЕННО → «Vision-каскад исчерпан» → честная ошибка юзеру. Разбор пула нашёл три дефекта:
-1. **Таймаут не делился**: каждому маршруту давалось до 75с из дедлайна 150с → два зависания съедали бюджет, хвост цепочки не получал попытки. Фикс: `tmo = max(15, min(60, left / routes_left))` — бюджет 190с делится между маршрутами, зависание одного не оставляет остальных без попытки.
-2. **Один проход**: одновременное падение всех маршрутов (429 поминутных квот + висяк) = мгновенная сдача. Фикс: после неудачного прохода пауза 20с и ВТОРОЙ ПРОХОД по всей цепочке (min_left = deadline/4) — поминутные квоты успевают обновиться. Работает и для «Картинки»/редактирования фото, не только анализа.
-3. **MIME-враньё**: сжатие могло вернуть PNG, а в запрос подставлялся `data:image/jpeg` — часть провайдеров на этом спотыкается. Фикс: MIME по сигнатуре байтов (PNG-магия).
-Дополнительно: `_shrink_for_vision` — единая точка в `_vision_pool` (≤1280px, JPEG q82; уже сжатое JPEG не перекодируется) + сжатие до отправки в handlers; vision-цепочка не зависит от тира (gemini-flash-lite первым как самая живучая + tier-gemini + cheapdev-модель тира, дедуп по base+model); handlers: авто-ретрай анализа фото через 42с с живым статусом «Вторая попытка…» (run_with_eta, total 120с) вместо мёртвого «отправь ещё раз».
-Тесты 24-25: два полных прохода при общем падении; сжатие ≤1280px/идемпотентность/битые байты.
+## 5. Historical incident index (not old routing instructions)
 
-## Урок 13 (25.12): LaTeX в голом тексте + настоящий стриминг
-**Скрин IMG_2513**: юзеру ушёл ответ с «text{NH}_4text{NO}_3», «100\%», «^{28}⁄_{80}». Причины: (1) разворот \text{...} был только внутри $...$ (_math_inner), а в голом тексте \text → слово «text», скобки оставались, и _4 после «}» не ловилась lookbehind-ом; (2) ^{...}/_{...} требовали соседа слева, а модели пишут «: ^{28}⁄_{80}» после пробела и «⁄_{80}» после дробной черты; (3) \% вообще не обрабатывался. Фиксы sanitizer.py: _unwrap_text_cmds (баланс скобок, вложения вида \ce{Cu^{2+}}), ^{}/_{} без lookbehind, escaped-пунктуация \% \& \_ \$ в конце. Строки со скрина — тест 26 навсегда.
-**Стриминг**: «постепенное появление» было фейковым (8 правок по 0.3с ПОСЛЕ полного ответа) и только для ответов 120–1500 символов — длинные выскакивали разом. Сделан настоящий стрим: _post_chat_stream (SSE, stream=True; провайдер без stream отдаёт JSON одной дельтой) + chat_stream с тем же каскадом (упал ДО контента → следующий; обрыв СЕРЕДИНЫ → ProviderError, перегенерация целиком, т.к. частичный текст уже показан). handlers._run_text_task: on_chunk с троттлингом 1.6с, превью = тот же санитайзер (_stream_preview, 3800 симв + ▌); срыв стрима → непотоковый chat() как резерв. Фейковый набор в _deliver_llm удалён. Живо проверено: gemini-flash-lite и cheapdev отдают дельты (тесты 27–28).
+| Lesson | Current invariant / disposition |
+|---|---|
+| 1–5 | Inline Unicode fractions, bare-LaTeX conversion, code protection and no invented poetry remain regression-tested. |
+| 6–9 | Search/image intents, multiline image requests, self-identity prompts and handler ordering remain covered. |
+| 10–12 | Old multi-provider vision cascades are superseded. Current code detects blind/empty vision answers, shares timeout budget, retries only the fixed route and detects MIME by signature. |
+| 13 | Real streaming and mid-stream failure handling remain covered; no fake typing animation. |
+| 14 | “Solve photo” is Carbon OCR transcription followed by Carbon text solving, preserving every option. |
+| 15 | Hard-task escalation may select Carbon before the request, but old paid-provider cascades and free failover are deleted. |
+| 16 | Arrow, nested-brace fraction and stream-preview sanitizer cases remain covered. |
+| 17–19 | Photo edit routing, verbatim text in img2img prompts and iterative edit context remain covered. |
+| 20 | Markdown links and deterministic direct-search URL rules remain covered; never invent product URLs. |
+| 21 | Background removal/upscaling tools and their intent gates remain covered. |
+| 22 | Current date and recency rules prevent confident hallucination about new versions; no maximum-version claims. |
+| 23 | Album buffering, ordered multi-photo composition and selected-photo references remain covered. |
+| 24 | `/new` clears pending photo context; questions are not consumed as edit instructions; OS recency escalation uses fixed Carbon. |
+| 25 | The old Flash/Neon/Carbon cascades are explicitly superseded by lesson 33 and the table above. |
+| 26 | Wide model buttons and the manual Carbon password flow remain; do not restore old model multipliers or cascades. |
+| 27 | Removed `qwen3.8-*` IDs stay out of active requests; old provider/model lists are historical only. |
+| 28 | Memory UI and automatic-memory restrictions remain as described above. |
+| 29 | Flat panel redesign remains; the share page now follows the same no-aurora/no-glass rule. |
+| 30 | Admin user listing, profile storage and access controls remain covered. |
+| 31 | Russian fallback, per-user localization and case-insensitive commands remain covered. |
+| 32 | Auto-memory is available to the current turn through a row reread. |
+| 33 | Fixed routes, Carbon media reader/executor, Carbon agent and tool-free finalization are the binding architecture. |
 
-## Урок 14 (25.12): «реши-фото» — зрение транскрибирует, решает текстовый каскад
-Баг (разбор ответа на листок «Азот и его соединения»): лёгкая vision-модель (gemini-flash-lite) решала задания САМА одним проходом — в №2 потерян вариант «3) углерод» из списка (ответ «213» вместо «2134»), в №4 выдумана формула N₂O вместо N₂O₃. Vision-модели слабы в длинных рассуждениях, а просить их одновременно OCR мелкого текста И решать химию — гарантия ошибок.
-Фикс: analyze_photo стал ДВУХСТУПЕНЧАТЫМ для «реши»-подписей (_SOLVE_INTENT_RE: реши/задани/вычисли/расставь/№/вариант…): ступень 1 — vision дословно переписывает текст (_OCR_TRANSCRIBE_INSTR: «каждый вариант из каждого списка обязателен, не выдумывай, [?] для нечитаемого»); ступень 2 — ПОЛНЫЙ текстовый каскад chat(mode="text") решает по транскрипту (_solve_prompt: «используй ВСЕ пункты, явные ошибки распознавания молча исправь, юзер указал номера — решай только их»). Обычные фото («что это?») остаются прямым vision-путём. Живой прогон на том же №2: все 4 элемента на месте, ответ «2, 1, 3, 4» ✓. Тесты 29-30: интент-регекс + порядок ступеней/полнота транскрипта в промпте солвера.
+## 6. New audit fixes and their regressions
 
-## Урок 15 (25.12): платные мощные модели на сложных задачах (решение юзера)
-Юзер: «на сложных задачах, где проседают бесплатные, поставь платные квена и мощные — лучше заплачу, чем страдать от плохого результата». Отменяет правило «бесплатные всегда впереди» для СЛОЖНЫХ задач; для простых остаётся.
-Реализация: handlers._HARD_TASK_RE (реши/задач/уравнени/вычисли/докажи/эссе/курсов/алгоритм/програ/отлад, «напиши код/программу/стих», python/sql/html…) + _escalate_tier: сложный промпт (или >700 симв.) с flash/neon → carbon (платный cheapdev qwen4-max первым → groq gpt-oss-120b → gemini-pro). Точки входа: _run_text_task (в т.ч. стрим-путь), _run_agent_task (агентные задачи сложные по определению), analyze_photo-солвер (ступень 2 — всегда carbon). Простые запросы не удорожаем, явный carbon не понижаем. Если у платного ключа кончится баланс (402/401) — prov_fail кулдаун 90с и каскад продолжит бесплатными: деградация мягкая. Тест 31: эскалация и её границы.
+- `panel_token_lifecycle` — one TTL, expiry and cached-token renewal.
+- `initdata_signature_and_expiry` — HMAC plus `auth_date` replay protection.
+- `dead_panel_callback_removed` — `chatstab` and its translations are gone.
+- `answer_split_limits` — long prose/code/entities and truncation stay bounded.
+- `panel_messages_plain_and_cursor` — plain user text and per-chat poll cursor.
+- `share_page_ok` — share rendering has no aurora/glass UI or raw placeholders.
+- `media_executor_has_no_image_payload` — Flash/Neon executor gets text only.
+- `chat_empty_answer_is_error`, `vision_blind_is_error`,
+  `vision_two_pass` — no hidden fallback; retry only the same fixed route.
+- `answer_format_contract_all_languages` — one disciplined format contract in
+  RU/EN/ZH for chat, media executor and agent.
+- `agent_retry_uses_same_fixed_route` and
+  `agent_malformed_response_forced_final` — agent retry/finalization stays on
+  Carbon and finalization has no tools.
+- `provider_transport_errors_are_wrapped` — invalid JSON and stream network
+  failures become honest `ProviderError` instances.
 
-## Урок 16 (25.12): стрелки реакций, {,}-дроби, чистый стрим, опечатки листка (IMG_2505)
-Второй разбор chemistry-ответа (транскрипт ✓, порядок №2 ✓, N₂O₃ ✓ — двухступенчатый конвейер сработал), но:
-1. **Стрелка уравнения исчезла** («Cu + 4 HNO₃     Cu(NO₃)₂»): \longrightarrow/\uparrow внутри $..$ — _cmd мапит НЕИЗВЕСТНЫЕ команды в пробел, а преждевременное `re.sub(\\left|\\right)` превращало \rightarrow в «arrow». Фикс: стрелки в _MATH_WORDS (longrightarrow→→, uparrow→↑, rightleftharpoons→⇌ и др.), строку \left|\right удалили (left/right уже в карте → «»), _unwrap_text_cmds и замену {,} подняли ДО sqrt/frac.
-2. **«1200,35» вместо (120)/(0,35)**: \frac{120}{0{,}35} — вложенные {} ломали регекс frac. Фикс: `replace("{,}", ",")` до frac (обоих путях).
-3. **«)_2» после скобки не конвертился** — lookbehind подписи расширен на «)».
-4. **Стрим-превью показывал сырой markdown («**») и недописанную формулу («\[ 200…»)**: _stream_preview теперь убирает \*{1,2} и ОБРЕЗАЕТ текст до последнего незакрытого \[ / $$ (формула показывается, когда дописана).
-5. **№1 отказ («в списке нет вариантов о железе»)**: опечатка листка («о железе» вместо «об азоте») увела модель. В _solve_prompt добавлено правило: варианты однозначно указывают на другую тему → молча решай по очевидному смыслу, не отказывайся.
-6. max_parts 8→12: длинные листки не должны терять хвост («ответ сокращён» на 8-й части).
-Тесты 32-33. Инструментальный урок: правка через heredoc без cd легла мимо репо и «успешный ✓» был про другой файл — перед тестами проверять grep-ом, что правка в целевом файле.
+## 7. Verification status
 
-## Урок 17 (25.12): режим Картинка терял фото — маршрутизация Wait.prompt (скрин юзера: «Пришли промпт текстом»)
-Кейс юзера: в режиме 🖼 Картинка отправил ФОТО С ПОДПИСЬЮ «сделай сочнее…» → бот ответил «Пришли промпт текстом» вместо перерисовки. Причина: cb_mode ставит стейт Wait.prompt → сообщение ловит on_prompt, а там была обработка только `photo and mode != "image"` → анализ; `photo and mode == "image"` проваливался в `prompt = message.text` → пусто → «Пришли промпт текстом».
-Второй мёртвый маршрут: фото БЕЗ подписи ставило state art_photo_ready=True, но НИ ОДИН хендлер его не читал — следующий текст уходил в обычный чат вместо перерисовки (фото-байты к тому же терялись). Третий: catch-all on_photo после очистки стейта (state.clear() после генерации) терял режим → перерисовка не срабатывала.
-Фиксы: (1) on_prompt: `if message.photo: mode=="image" → _handle_photo_edit else анализ`; (2) хранилище _ART_PHOTO (uid → байты ≤1280px + TTL 10 мин, чистка при записи), on_prompt потребляет art_photo_ready + текст → _handle_photo_edit(photo_bytes=…, instr=…); _handle_photo_edit рефактор под опциональные photo_bytes/instr; (3) db.get_mode() + fallback в on_photo (режим живёт в БД, не только в FSM). Смоук конвейера картинок: режиссёр → Flux OK. Тест 34: все три маршрута + TTL.
-
-## Урок 18 (25.12): перерисовка теряла надпись фото («FLUX» вместо «de hoh»)
-Кейс: Фото→Арт «сделай сочнее» → бот вернул ту же композицию, но с текстом «FLUX» вместо надписи юзера «de hoh». Логи: CF-воркер ответил 200, метка FLUX.2 — img2img работал, но режиссёр-промпт не требовал сохранять надпись дословно → FLUX.2 переизобрёл буквы (модели охотно пишут своё имя). Резерв Pollinations ехал вообще без референса (t2i) — та же болезнь в случае падения CF.
-Фиксы: (1) transform_prompt: CRITICAL-правило — любой текст/надписи/цифры с фото цитировать ДОСЛОВНО в кавычках и требовать неизменного воспроизведения (same wording/position/style), никогда не изобретать текст; (2) резерв Pollinations получил img2img: create_image(prompt, ref_image, ref_url) — ref_url = публичная ссылка на сохранённое фото (photos.save_photo + PUBLIC_URL/chat/{share_token}/photo/{pid}) → параметр &image=; без URL — честный лог «t2i (без референса)»; (3) db.get_current_chat_token. Живая проверка: режиссёр сам переносит текст («text XQ-77» в промпте). Тест 35: правило дословного текста, img2img-URL в резерве, отсутствие image= в t2i-пути.
-
-## Урок 19 (25.12): перерисовка разрывала цикл — «И фотореализма добавь» уходило в текстовый чат (IMG_2531)
-Кейс юзера: «сделай сочнее…» → перерисовка ✓ (надпись de hoh сохранена — фикс урока 18 работает), следом «И фотореализма добавь» → «🖼 выбери режим Картинка в меню и отправь запрос ещё раз». Причина: _handle_photo_edit после успеха делал state.clear() → юзер вылетал из Wait.prompt, следующая текстовая инструкция ловилась catch-all-хендлером текстового чата (режим в FSM потерян) → «выбери режим Картинка». Памяти не хватало ещё и на сам референс: следующая итерация не знала, ЧТО править.
-Фикс (итеративный цикл «Картинка» — одобренный принцип «Картинка помнит контекст»): _ART_LAST (uid → байты последнего результата, TTL 30 мин) — после успешной правки результат запоминается, стейт остаётся Wait.prompt+mode=image; текст в режиме image при живом _ART_LAST = новая итерация правки (_handle_photo_edit(photo_bytes=результат, instr=текст)), без него — обычный t2i. Контекст закрывается: смена режима в меню (cb_mode≠image), /new, follow:new, cb_chatnew (5 точек pop). Итерации перезаписывают результат — «сочнее» → «фотореализм» → каждая поверх предыдущей. Тест 36: запоминание/потребление/TTL/перезапись/5 точек очистки.
-
-## Урок 20 (25.12): md-ссылки утекали в чат сырыми + правило 9 прямых ссылок (IMG_2534)
-Кейс юзера: просил прямые ссылки на озон — получил ОДНУ ссылку с латинской абракадаброй в метке («[Znamenyashchik](https://…»), притом markdown-ссылка утекла в чат сырым текстом (кликабельной не было). Причины: (1) _md_to_html конвертил жирный/курсив/код, но НЕ [label](url) — мини-ап имел _LINK_RE, чат нет; (2) в системном промпте не было правила про прямые ссылки.
-Фиксы: (1) handlers._md_to_html: markdown-ссылки → стэш-токен <a href="…" (escape URL с quote=True и метки отдельно, до общего html.escape); (2) правило 9 в _system: при просьбе ссылок/«где купить» на КАЖДУЮ позицию отдельная ссылка (минимум Ozon), метка = русское название товара, только детерминированные поисковые схемы (ozon.ru/search/?text=, wildberries.ru/search?query=, aliexpress.com/w/wholesale/<slug>.html, avito.ru/all?q=), НИКОГДА не выдумывать URL конкретных товаров/артикулов, не давать одну ссылку «на всё». Живой прогон: 3 позиции → 3 ozon-ссылки, все <a>, 0 сырых. Тест 37.
-Инструментально: heredoc-правка с \\n в шаблоне снова молча не совпала (assert в том же скрипте ловится только если вывод читать внимательно) — позиционные вставки по уникальному якорю надёжнее.
-
-## Урок 21 (26.12): бесплатные инструменты изображений — «убрать фон» + «улучшить качество»
-Юзер принёс список десктопных утилит (Topaz $199, Gigapixel $99, Aiarty $85/год, AI BG Eraser…) и попросил встроить бесплатное и нужное. Решение: функции, не программы. Встроено в бота без внешних API и GPU (imagetools.py, Pillow):
-• remove_bg — вырезание фона: BFS-рост региона от границы с локальным допуском 26 + глобальная привязка к среднему цвету границы 95 (шум не протекает внутрь объекта), крышка заполнения 5–97% иначе честный None («фон слишком пёстрый»), feather альфы MinFilter+GaussianBlur. Результат — PNG-ДОКУМЕНТ (фото в TG убивает альфу).
-• enhance_image — апскейл ×2 LANCZOS + Sharpen 1.7 + Contrast 1.06 (кадры >2048px не растягиваем).
-Интеграция: интент-гейт _try_photo_tool в ОБЕИХ точках входа фото (on_prompt Wait.prompt + catch-all on_photo), до перерисовки/анализа; «улучш…» в режиме Картинка не перехватывается (там AI-перерисовка мощнее), «убр(а/е)… фон» работает всегда — регекс: стем «убр\w*» (в «убрать» нет «е» после «уб»!). Результат → _ART_LAST → кнопки [✨ Улучшить][🧹 Убрать фон] (callback imgtool:*) строят цепочки инструментов поверх результата; asyncio.to_thread — UI не блокируется.
-Не встраивать: платные Topaz/Aiarty/ON1 (подписки), ComfyUI/InvokeAI (GPU), Patchy (интерактивный редактор). Нейросетевой апскейл CF (upscale=generate/BiRefNet) — следующий этап при наличии доступа к CF-воркеру. Тесты 38-39.
-
-## Урок 22 (26.12): дезинформация про актуальное — бот отрицал существование iOS 27.3.1 (IMG_2539)
-Кейс: юзер «iOS 27.3.1» → бот: «официально не существует, максимум iOS 18, возможно вирус — полный сброс». Реальность: iOS 27.3.1 вышла 21.12.2026 (проверено web_search). Причина: модель не знала текущую дату и отрицала всё, чего нет в её устаревших знаниях — уверенная дезинформация из знания-кутьоффа.
-Фикс: (1) в _system добавлена СТРОКА ДАТЫ («Сегодня 26 декабря 2026 года», _today_ru) в начало каждого системного промпта; (2) правило 10 «АКТУАЛЬНОСТЬ (критично)»: ЗАПРЕЩЕНО писать «не существует/не вышла/максимальная версия X/вирус/джейлбрейк» про то, чего нет в знаниях — могло выйти ПОСЛЕ тренировки; версия в настройках выше известной = реальная новая (нумерации растут: iOS 18→26→27); свежие факты → «не уверен в актуальности» + 🤖 Агент. (3) _system стал устойчив к неизвестным режимам (был KeyError на image/agent — ловилось тестом).
-Живой прогон: flash и carbon на вопрос про iOS 27.3.1 — «Да, это нормально», ноль отрицаний. Инструментально: `+ dict.get(x) or "..."` без скобок = precedence-ловушка (or обнимает всю конкатенацию; None роняет строку до or). Тест 40.
-
-## Урок 23 (26.12): альбомы (несколько фото) обрабатывались по одному — «Фото получено» + генерация с половиной набора
-Кейс юзера: альбом «портрет + шаблон с Роналду ("ТВОЁ ФОТО")» + подпись «Вставь 1 фото в картинку с роналду». Telegram шлёт альбом КАК ОТДЕЛЬНЫЕ сообщения (media_group_id общий, подпись только на одном) → первое фото ушло в «Фото получено. Напиши…» (pending), второе — в перерисовку с одним референсом. Составной результат — везение FLUX.2 img2img, не логика.
-Фикс (мультифото-конвейер): (1) буфер _ALBUMS по media_group_id + debounce 1.4с (_album_add/_album_flush в ОБЕИХ точках входа, до инструментов); без подписи: image-режим → pending списком «Фото получены (N шт)», text-режим → мульти-анализ; с подписью: инструменты к выбранному фото / композиция / мульти-анализ. (2) _vision/_vision_pool принимают images: list (до 4 фото в одном сообщении; fake-совместимость: без images вызов как раньше). (3) transform_prompt(photos: list): 2+ фото → инструкция КОМПОЗИЦИИ («PHOTO 1…N, каждый человек с ПРАВИЛЬНОГО фото, если номер указан — PHOTO 1 = первое»). (4) _pick_insert_photo: «вставь 2 фото» → индекс 1; референс CF/reserve = выбранное фото. (5) analyze_photo(images=…) — «Отвечай по ВСЕМ фото (нумеруй)».
-Живой прогон: режиссёр дал «Take the person from PHOTO 1… into the scene from PHOTO 2». Тесты 41-42 + синхронизация 4 старых строковых ассертов. Инструментально: heredoc с багом отступа = НИ одна правка не применилась (parse до exec) — «COMPILE_OK» после упавшего скрипта значит «файл не тронут», проверять выводом ✓, не COMPILE_OK.
-
-## Урок 24 (27.12): /new не чистил ожидающее фото — вопрос съедался как инструкция правки (скрины 27.12)
-Кейс 1: /new → режим Текст → «а вообще на айфон 14 про мне стоит качать не айос 26 а айос 27» → бот нарисовал FLUX-картинку «Роналду с айфоном iOS 27». Причина: ожидающее фото (art_photo_ready + _ART_PHOTO, TTL 10 мин) пережило /new — cmd_new/cb_follow_new не делали state.clear() (update_data(mode) МЕРДЖИТ ключи, art_photo_ready оставался) → on_prompt потребил вопрос как инструкцию правки → режиссёр превратил вопрос в img2img-промпт.
-Кейс 2 (второй скрин): тот же вопрос в Тексте получил «iOS 26/27 не существует, iPhone 14 Pro максимум iOS 18» — правило 10 (урок 22) НЕ удержало бесплатную flash-модель (qwen3.8-27b имеет жёсткие устаревшие приоры; там же ложный «список совместимости до iOS 18»).
-Фиксы: (1) cmd_new/cb_follow_new: state.clear() + _ART_PHOTO.pop; cb_chatnew: pop; cb_mode(≠image): pop + art_photo_ready=None. (2) ГАРД вопроса: pending потребляется только если НЕТ «?» ИЛИ есть глагол правки (_EDIT_CMD_RE: встав/замени/перерис/сдела/убери/улучш…); вопрос → текстовый ответ, фото ждёт дальше. (3) ГАРД в режиме Картинки: «?» без глаголов правки и без image-интента → текстовый ответ через _run_text_task (не рисуем, не правим). (4) Эскалация: версии ОС (ios/айос/андроид/windows…[^.\n]{0,40}?\d), «последняя версия», «стоит ли качать/обновлять» → carbon (qwen4-max; живой прогон: честное «не уверен в актуальности + Агент», ноль отрицаний). (5) Правило 10: НИКОГДА не называть «максимальную поддерживаемую версию устройства» — списки совместимости меняются с каждым релизом.
-Инструментально: src.find("async def cb_mode") ловит cb_models (префикс!) — якорь с "(" . Тест 43.
-
-## Урок 25 (27.12): ФИНАЛЬНАЯ конфигурация каскадов — реверс правила «бесплатные вперёд»
-Капля: flash (gemini-flash-lite) выдумал строфу Пушкина «Я вас любил» («В ночах, где чаянья не слышно… в луне» — несуществующий текст) вопреки правилу 5, и ранее — дезинформация про iOS 27 (уроки 22/24). Решение юзера ОКОНЧАТЕЛЬНОЕ и отменяет «бесплатные вперёд» (в т.ч. возврат от qwen-only 24.12):
-• flash: pool=["gemini"] — только gemini-flash-lite-latest, без резервов;
-• neon: pool=["cheapdev"] — сразу ПЛАТНАЯ qwen3.8-flash, каскада нет;
-• carbon: pool=["cheapdev@qwen3.8-max", "cheapdev@qwen4-max"] — каскад двух ПЛАТНЫХ.
-Реализация: config.TIERS переписаны; provider_chain научился «label@model» (та же платформа — разные модели, dedupe по сырому «raw», кулдаун по label — обе carbon-ноги делят дешевский кулдаун, но цикл chat() идёт по предвычисленной цепочке, так что вторая нога пробуется всегда); pool_status показывает фактический пул тира. Эскалация дополнена: «дай текст / текст стиха|песни / стихотворени / цитаты из / дословно» → carbon — классика воспроизводится платной qwen3.8-max (точность дословной репродукции несравнимо выше дешёвых).
-Тесты: pool_full_cascade, chat_empty_answer_failover (carbon: пустой → qwen4-max OK), chat_stream_cascade обновлены. Инструментально: атомарность патчей = падение третьего assert откатывает ВСЕ правки скрипта (config записался, qwen.py нет) — после скрипта проверять результат по выводу «✓ … записан», не по «✓ …» в середине.
-
-## Урок 26: меню моделей, пароль Carbon и форма кнопок Telegram
-Пользовательский выбор: Flash оставлен как `Flash ⚡ — ×1`; у Neon `menu_mult=""` убирает `×2`; Carbon получает `🔒` и не показывает коэффициент. В статусе выбора также используются `menu_mult`, поэтому `×2` не возвращается в заголовке. Админский `/tiers` продолжает показывать исходные коэффициенты из `TIERS`.
-Доступ: `cb_setmodel` для Carbon не вызывает `db.set_model`, а переводит пользователя в `CarbonPassword.code`. `on_carbon_password` проверяет `CARBON_PASSWORD` через `secrets.compare_digest`; неверный код оставляет состояние ввода, правильный очищает FSM, открывает Carbon и пытается удалить сообщение с паролем; любая ошибка удаления игнорируется, чтобы не ломать вход. Пустой `CARBON_PASSWORD` = Carbon закрыт. Пароль хранится как secret env, не в Git.
-Граница гейта: это пароль именно для ручного выбора Carbon в меню. Автоматическая эскалация сложных задач и внутренние carbon-вызовы providers не меняются — их ограничение требует отдельного решения, чтобы не сломать прежнюю ценовую логику.
-Telegram Bot API не умеет задавать border-radius/овальную форму inline-кнопок: форму рисует клиент. Поэтому главному меню и follow-up приданы широкие одноколоночные стандартные кнопки, а эмодзи упрощены (💬 Текст, 🎨 Картинка, ⚙️ Модель, 🗂 История, ➕ Новый чат, ☰ Меню). Не обещать реальную овальную форму в обычном ТГ.
-Тесты: `model_menu_labels_and_shape`, `carbon_password_flow`; всего 45 регресс-тестов.
-
-## Урок 27 (28.12): cheapdev удалил старые ID моделей — Neon падал с 404 (IMG_2565)
-Симптом: после проверки номера в списке бот дважды отвечал «Все нейросети сейчас перегружены». Логи показали не quota/баланс, а `HTTP 404 model_not_found`: Neon запрашивал `qwen3.8-flash`, первая нода Carbon — `qwen3.8-max`. `GET /models` у cheapdev вернул только `qwen4-max`; прямые probes обычного и stream-запроса к `qwen4-max` вернули 200.
-Фикс: `config.CHEAPDEV_MODEL=qwen4-max`; все `TIERS[*]["qwen"]` и built-in cheapdev-маршруты используют его. У Carbon удалена мёртвая первая нода `qwen3.8-max`, поэтому запрос не начинается с 404. Vision-fallback и промпт-режиссёр через `provider_chain("neon")` тоже получают актуальный ID. `TEXT_MODEL` и `.env.example` синхронизированы; старые имена остаются только в `TIER_BY_LEGACY` для старых записей БД, не для запросов.
-Тесты: `pool_full_cascade` запрещает старые ID во всех активных маршрутах; `chat_empty_answer_failover` теперь подменяет цепочку fake-нодами, поскольку в реальном пуле осталась одна модель. Живой нейтральный probe: `chat()` и `chat_stream()` для Neon и Carbon вернули «ок».
-
-## Урок 28: память перенесена из Telegram только в мини-ап
-Пользовательский запрос: раздел «Память» не должен управляться в Telegram; просмотр, редактирование и очистка — только внутри мини-апа. Удалены `/memory`, `/forget`, кнопка главного меню, FSM `Memory`, callback-обработчики `meminfo`, `memory`, `memory_edit`, `memory_clear` и прямая команда «запомни». Админский `/user` больше не показывает содержимое памяти.
-Хранилище `users.memory` и передача памяти в `providers` сохранены: это контекст для чатов, а не Telegram UI. В мини-апе добавлены authenticated `GET/POST /chats/{token}/memory`; токен проверяется так же, как у остальных panel routes, лимит — 2000 символов.
-Автопамять больше не читает последние сообщения диалога и не вызывает модель. `memory.py` извлекает только дословные явные утверждения самого пользователя о себе (жительство/поездки, учёба, работа, увлечения и похожие сведения); вопросы, просьбы, планы, role-префиксы `БОТ:`/`ЮЗЕР:` и факты о других людях отклоняются. Источник — только текст/подпись пользователя в Telegram или `/chats/{token}/send`; ответы бота и история не участвуют.
-Тесты: `telegram_memory_removed`, `explicit_self_fact_extraction`, `memory_api_edit_and_auth`.
-
-## Урок 29: мини-ап — плоский тёмный redesign без потери чатов
-Панель переведена на тёмную тему в стиле Gemini: плоские поверхности, крупные кнопки (44–58 px), SVG-иконки, отдельные вкладки «Чаты» и «Память», редактирование памяти в textarea. Убраны aurora/dodge и стеклянные капсулы; внешние стили/шрифты не нужны.
-Сохранены flex-column + `visualViewport`/`viewportStableHeight`, поля ввода ≥16 px, polling по `lastId`, отправка, переключение текущего чата, создание/переименование/удаление/поделиться, фото и share-страница. Старые ассерты про `New/Edit/Delete/Share`, aurora и dodge intentionally обновлены под новый запрос; не возвращать их.
-Тесты: `page_zoom_fix`, `page_features`, `miniapp_redesign`, `miniapp_chat_send_preserved`, `share_page_ok`; всего 50 регресс-тестов.
-
-## Урок 30: admin-команда `/users` для управления доступом
-По запросу владельца добавлена `/users [номер_страницы]`: только для `ADMIN_IDS`, по 10 пользователей на страницу. В шапке — общее количество и количество с открытым доступом; в списке — ID, `@username`, имя/фамилия из Telegram-профиля и статус (`доступ открыт`, `доступ закрыт`, `админ`). Подпись подсказывает `/deny ID` и `/allow ID`; страницы переключаются командой `/users N`.
-В `users` добавлены миграции `username`, `first_name`, `last_name`. `_capture_profile` вызывается из `AccessGate` для сообщений/коллбэков и сохраняет только изменившиеся публичные поля, не создавая чат. Для пользователей открываемой страницы `/users` обновляет профиль через `bot.getChat` (не более 10 запросов на страницу, только private chat); ошибки/блокировки не ломают список и сохраняют прежние данные. Если Telegram не отдал данные, показывается «не указано» — ник и ID не выдумываются. HTML-имена экранируются.
-Тесты: `profile_storage_and_users_query`, `profile_capture_middleware`, `admin_users_command`; всего 53 регресс-теста.
-
-## Урок 31: английское меню команд и `/Language` в fallback
-
-Симптом: после локализации меню команд стало английским, хотя прежний интерфейс был русским; `/Language` с большой буквы получал «Не понял…». Причины: `bot.py` устанавливал глобальный fallback `en` и подставлял `en` для `language=NULL`; aiogram по умолчанию использует `ignore_case=False` для команд. Fix: глобальный и legacy fallback — `ru`; для обычных пользователей явно выбранный EN/ZH сохраняется, а для `ADMIN_IDS` команды всегда остаются русскими и включают административные команды. Все command-фильтры и `_is_language_update` зарегистрированы case-insensitive. Добавлены тесты startup registration, admin language override и `/Language`/`/Start`.
-
-## Урок 32: автопамять в Telegram и текущий ответ
-
-Кнопка «Память» в Telegram-меню удалена; редактирование памяти остаётся только во вкладке мини-приложения с authenticated GET/POST. Автопамять сохраняет только явные факты о себе из сообщения пользователя. Исправлен важный нюанс: `on_prompt` читал `row["memory"]` до `_auto_profile`, поэтому новый факт попадал в модель лишь со следующего сообщения. Теперь при добавлении факта строка пользователя перечитывается, и текущий ответ уже получает обновлённую память. Тест `telegram_auto_memory_current_turn` проверяет сохранение и передачу факта в текущем ходу.
-
-## Урок 33: финальные фиксированные маршруты Flash/Neon/Carbon
-
-Пользователь утвердил exclusive mapping без скрытого fallback: Flash → CheapToken `deepseek-v4-pro` (`https://cheaptoken.ru/v1`), Neon → cheapdev `qwen4-max` (`https://cheapdev.ru/v1`, канонический endpoint), Carbon → CheapToken `claude-sonnet-5-5`. Carbon описан как универсальный супер-агент для текста, рассуждений, анализа, инструментов и кода, а не только для программирования.
-
-`provider_chain()` возвращает ровно один текстовый маршрут или пустой список при отсутствии ключа; `/addapi` не может незаметно поставить другой провайдер первым. `/apis` показывает модели и провайдеров, но не ключи. `/addapi` и `/setmodel` работают только с неактивным архивом. `/addkey ключ [neon|cheaptoken]` проверяет существующий ключ на точных fixed models и сохраняет его только после успеха; CheapToken ключ общий для Flash и Carbon. Провайдеры и модели командой не меняются.
-
-Vision использует явный media pipeline: Carbon reader обрабатывает `image_url` до четырёх изображений/кадров; для Flash/Neon его описание передаётся выбранному fixed tier executor, а Carbon vision отвечает напрямую. Reader и executor имеют отдельные системные промпты, поэтому общие правила чата не заставляют reader отказываться описывать изображение. Отказ reader типа «не могу поделиться системными инструкциями» распознаётся как неудача vision. DeepSeek text/stream не получает изображения, поскольку живой API-тест показал HTTP 422 «модель не принимает картинки». Это не скрытый fallback, а отдельный reader → executor pipeline.
-
-Carbon agent mode всегда использует Carbon, даже для короткого запроса; после сбоя gateway не выбирается другой модель/провайдер, а финализация выполняется без tools. Исправлен `calculate`: evaluator раскрывает `ast.Expression`, поэтому live tool probe `6*7` вернул `42` и ответ `AGENT TOOL 42`. Регрессии `pool_full_cascade`, `fixed_routes_no_fallback`, `fixed_route_admin_key_overrides`, `admin_addkey_fixed_keys`, `agent_mode_forces_carbon`, `agent_fixed_route_finalization`, `image_prompt_director_carbon`, `media_pipeline`, `media_reader_routing`: всего 72 теста, все зелёные. Живые проверки: canonical CheapDev text и PNG vision — `ARMANI ENDPOINT 42` / `ARMANI TEST 42`; Carbon reader → Flash, Neon и Carbon photo — все `TASK 42`; Carbon reader → Flash, Neon и Carbon video — все `VIDEO 42` (4 кадра + WAV); Carbon agent — `AGENT CARBON 42`; image-prompt director через Carbon вернул detailed English prompt; Groq STT — точная фраза `Hello, this is a test.` CheapToken text/stream и direct Claude vision также проверены ранее (`CT 42`). Видео ограничено 50 МБ и 5 минутами. Полная живая Telegram-сессия с реальным пользователем не проводилась; handler/media integration покрыта регрессиями и прямыми provider probes.
+The hermetic regression suite is the deployment gate. Earlier live probes
+confirmed canonical CheapDev text/vision, CheapToken text, Carbon media reader,
+Flash/Neon/Carbon media executors, synthetic media preprocessing and Groq STT.
+Synthetic agent calculator, retry and forced-finalization checks are now in the
+suite. A complete real Telegram media session and live agent retry/finalization
+session are still outstanding; do not claim they passed. GitHub push remains
+blocked until valid authentication is available.

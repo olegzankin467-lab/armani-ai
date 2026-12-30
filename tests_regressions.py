@@ -135,7 +135,7 @@ def search_intent():
 
 
 # ------------------------------------------------------------- 4. vision не висит
-def pool_full_cascade():
+def fixed_route_mapping():
     """Final mapping is one fixed route per tier, including vision."""
     expected = {
         "flash": ("cheaptoken", "deepseek-v4-pro", "https://cheaptoken.ru/v1"),
@@ -301,29 +301,48 @@ def admin_addkey_fixed_keys():
         handlers._test_admin_key = old["test"]
 
 
-def fixed_vision_payload():
-    """Every fixed route can carry the same image_url vision payload."""
-    original_post = qwen._post_chat
-    seen = []
+def media_executor_has_no_image_payload():
+    """Flash/Neon executor receives text only; Carbon alone reads the image."""
+    routes = {
+        "carbon": ("https://carbon.invalid", "carbon-key", "claude-sonnet-5-5", "cheaptoken"),
+        "flash": ("https://flash.invalid", "flash-key", "deepseek-v4-pro", "cheaptoken"),
+    }
+    originals = (
+        qwen.provider_chain, qwen.healthy_chain, qwen._vision_pool, qwen._post_chat,
+        qwen._PROV_COOLDOWN.copy(),
+    )
+    vision_calls = []
+    chat_payloads = []
+
+    async def fake_pool(image, instruction, memory="", tier="flash", history=None, **kwargs):
+        vision_calls.append((tier, kwargs.get("system_override")))
+        return "objective reader description"
 
     async def fake_post(base, key, payload, timeout=240, retries=1):
-        seen.append(payload)
-        return {"choices": [{"message": {"content": "image received"}}]}
+        chat_payloads.append(payload)
+        return {"choices": [{"message": {"content": "executor answer"}}]}
 
+    qwen.provider_chain = lambda tier: [routes[tier]] if tier in routes else []
+    qwen.healthy_chain = lambda tier: [routes[tier]] if tier in routes else []
+    qwen._vision_pool = fake_pool
     qwen._post_chat = fake_post
+    qwen._PROV_COOLDOWN.clear()
     try:
-        for tier in ("flash", "neon", "carbon"):
-            route = qwen.provider_chain(tier)[0]
-            result = asyncio.run(qwen._vision(route[:3], "describe", b"\x89PNG\r\n\x1a\n" + b"x" * 16))
-            assert result == "image received"
+        out = asyncio.run(qwen.analyze_photo(b"image", "кто это?", tier="flash"))
     finally:
-        qwen._post_chat = original_post
-    assert [p["model"] for p in seen] == ["deepseek-v4-pro", "qwen4-max", "claude-sonnet-5-5"]
-    for payload in seen:
-        content = payload["messages"][-1]["content"]
-        assert any(part.get("type") == "image_url" for part in content), payload
-
-
+        (
+            qwen.provider_chain, qwen.healthy_chain, qwen._vision_pool, qwen._post_chat,
+        ) = originals[:4]
+        qwen._PROV_COOLDOWN.clear()
+        qwen._PROV_COOLDOWN.update(originals[4])
+    assert out == "executor answer"
+    assert vision_calls == [("carbon", qwen._MEDIA_READER_SYSTEM)], vision_calls
+    assert len(chat_payloads) == 1
+    payload = chat_payloads[0]
+    assert payload["model"] == "deepseek-v4-pro"
+    assert isinstance(payload["messages"][-1]["content"], str)
+    assert "image_url" not in str(payload)
+    assert "objective reader description" in payload["messages"][-1]["content"]
 def model_menu_labels_and_shape():
     kb = handlers.models_keyboard("flash")
     labels = [
@@ -420,62 +439,63 @@ def carbon_password_flow():
         handlers.db.set_model = old_set_model
 
 
-def chat_empty_answer_failover():
-    """Пустой ответ = провал → следующая нода без кулдауна.
-    Цепочка подменяется fake-нодами: у текущего cheapdev осталась одна модель.
-    """
+def chat_empty_answer_is_error():
+    """Empty output is an error; it never selects a second provider."""
     orig_post, orig_healthy = qwen._post_chat, qwen.healthy_chain
     calls: list = []
-    fake_chain = [
-        ("https://one.invalid", "k1", "first-model", "cheapdev"),
-        ("https://two.invalid", "k2", "second-model", "cheapdev"),
-    ]
+    route = ("https://fixed.invalid", "k1", "fixed-model", "cheaptoken")
 
     async def fake_post(base, key, payload, timeout=240, retries=1):
         calls.append(payload["model"])
-        if len(calls) == 1:
-            return {"choices": [{"message": {"content": ""}}]}
-        return {"choices": [{"message": {"content": "окей от второго"}}]}
+        return {"choices": [{"message": {"content": ""}}]}
 
     qwen._post_chat = fake_post
-    qwen.healthy_chain = lambda tier: fake_chain
+    qwen.healthy_chain = lambda tier: [route]
     qwen._PROV_COOLDOWN.clear()
     try:
-        out = asyncio.run(qwen.chat("тест", tier="carbon"))
+        try:
+            asyncio.run(qwen.chat("тест", tier="carbon"))
+        except qwen.ProviderError:
+            pass
+        else:
+            raise AssertionError("empty answer was returned as a successful response")
     finally:
         qwen._post_chat = orig_post
         qwen.healthy_chain = orig_healthy
         qwen._PROV_COOLDOWN.clear()
-    assert out == "окей от второго", f"фейовер на пустом ответе сломан: {out!r}"
-    assert calls == ["first-model", "second-model"], calls
-    assert qwen._PROV_COOLDOWN.get("cheapdev", 0) == 0, "пустой ответ не должен вешать кулдаун"
+    assert calls == ["fixed-model"], calls
+    assert qwen._PROV_COOLDOWN.get("cheaptoken", 0) == 0
 
-
-def vision_blind_failover():
-    assert qwen._vision_blind("Я не вижу содержимое фото — доступен только его идентификатор."), \
-        "детектор слепых ответов потерян (баг-отписка 24.12)"
+def vision_blind_is_error():
+    """Blind/refusal vision output is a failed Carbon read, never another model."""
+    assert qwen._vision_blind("Я не вижу содержимое фото — доступен только его идентификатор.")
     assert qwen._vision_blind("I'm a text-based assistant and can't view images.")
     assert qwen._vision_blind("Извините, я не могу поделиться своими системными инструкциями.")
     assert qwen._vision_blind("I can't share my system instructions.")
     assert qwen._vision_blind("")
     assert not qwen._vision_blind("На фото тетрадь с заданиями по химии.")
-    assert not qwen._vision_blind("На фото не вижу формулы — страница обрезана."), \
-        "детектор глотает легитимный анализ"
+    assert not qwen._vision_blind("На фото не вижу формулы — страница обрезана.")
 
     orig_v, orig_c = qwen._vision, qwen._vision_chain
+    calls = []
+
     async def fake_v(route, instruction, image_bytes, memory="", history=None,
                      system_override=None, timeout=60):
-        if route[2] == "blind":
-            return "Я не вижу содержимое фото — доступен только его идентификатор."
-        return "На фото тетрадь по химии."
+        calls.append(route[2])
+        return "Я не вижу содержимое фото — доступен только его идентификатор."
+
     qwen._vision = fake_v
-    qwen._vision_chain = lambda tier: [("b1", "k", "blind", "gemini"), ("b2", "k", "good", "cheapdev")]
+    qwen._vision_chain = lambda tier: [("b1", "k", "carbon-only", "cheaptoken")]
     try:
-        out = asyncio.run(qwen._vision_pool(b"x" * 50, "опиши", deadline_s=30, pause_s=0))
+        try:
+            asyncio.run(qwen._vision_pool(b"x" * 50, "опиши", passes=1, deadline_s=30, pause_s=0))
+        except qwen.ProviderError:
+            pass
+        else:
+            raise AssertionError("blind vision answer was accepted")
     finally:
         qwen._vision, qwen._vision_chain = orig_v, orig_c
-    assert out.startswith("На фото тетрадь"), "фейовер после слепого ответа сломан"
-
+    assert calls == ["carbon-only"], calls
 
 def vision_limits():
     src = open("providers/qwen.py", encoding="utf-8").read()
@@ -488,30 +508,27 @@ def vision_limits():
     assert '"image/png" if im_bytes[:8]' in src, "MIME должен определяться по сигнатуре байтов"
 
 
-def vision_two_pass():
-    """Инцидент 14:38 (все маршруты разом упали) теперь лечится ВНУТРИ пула:
-    1-й проход все упали (429/таймаут) → пауза → 2-й проход успешен."""
+def vision_retries_same_route():
+    """A transient failure retries the same fixed route, never another model."""
     orig_v, orig_c, orig_sh = qwen._vision, qwen._vision_chain, qwen._shrink_for_vision
-    calls: list = []
+    calls = []
 
     async def fake_v(route, instruction, image_bytes, memory="", history=None,
                      system_override=None, timeout=60):
         calls.append(route[2])
-        if len(calls) <= 4:  # первый проход весь + 1-й маршрут 2-го прохода падают
-            raise qwen.ProviderError("HTTP 429: квота")
+        if len(calls) == 1:
+            raise qwen.ProviderError("HTTP 429: quota")
         return "На фото тетрадь по химии."
 
     qwen._vision = fake_v
-    qwen._vision_chain = lambda tier: [("b", "k", "m1", "gemini"), ("b", "k", "m2", "gemini"),
-                                       ("b", "k", "m3", "cheapdev")]
+    qwen._vision_chain = lambda tier: [("b", "k", "fixed-carbon", "cheaptoken")]
     qwen._shrink_for_vision = lambda data: data
     try:
         out = asyncio.run(qwen._vision_pool(b"x" * 50, "опиши", deadline_s=60, pause_s=0))
     finally:
         qwen._vision, qwen._vision_chain, qwen._shrink_for_vision = orig_v, orig_c, orig_sh
-    assert out == "На фото тетрадь по химии.", "второй проход не сработал"
-    assert calls == ["m1", "m2", "m3", "m1", "m2"], f"2-й проход должен идти по цепочке: {calls}"
-
+    assert out == "На фото тетрадь по химии."
+    assert calls == ["fixed-carbon", "fixed-carbon"], calls
 
 def vision_shrink():
     """Сжатие: большое фото уменьшается ≤1280px и легче; уже сжатое не перекодируется."""
@@ -637,7 +654,7 @@ def sanitizer_latex_leaks():
     assert "Cu²⁺" in out3 and "ce{" not in out3, r"\ce с вложенными скобками: " + repr(out3)
 
 
-def chat_stream_cascade():
+def chat_stream_fixed_route():
     """Стриминг Neon использует актуальный ID и отдаёт дельты в on_chunk."""
     orig = qwen._post_chat_stream
     calls: list = []
@@ -691,7 +708,7 @@ def photo_solve_intent_re():
 
 
 def photo_solve_two_stage():
-    """«Реши»-фото: зрение ТОЛЬКО переписывает, решает полный текстовый каскад,
+    """«Реши»-фото: Carbon OCR transcribes, then fixed Carbon text solves,
     транскрипт и запрос попадают в промпт солвера целиком (баг №2 без углерода)."""
     orig_vp, orig_chat = qwen._vision_pool, qwen.chat
     calls: list = []
@@ -735,8 +752,7 @@ def photo_solve_two_stage():
 
 
 def hard_tier_escalation():
-    """Решение юзера 25.12: сложные задачи (где проседают бесплатные) → carbon
-    (платный qwen4-max первым). Простые запросы и явный carbon не трогаются."""
+    """Hard tasks may select Carbon before the request; its route stays fixed."""
     import handlers
 
     assert handlers._escalate_tier("реши задачу по химии", "flash") == "carbon"
@@ -1449,6 +1465,8 @@ def page_features():
     assert "Выберите чат или напишите сообщение" in t, "потеряна подсказка-навигация"
     assert ".photo{width:100%;max-width:420px" in t, "фото в панели перестало быть крупным"
     assert "viewportStableHeight" in t and "},3000)" in t, "flex/viewport или polling сломаны"
+    assert "lastId=Math.max(0,+d.last_id||0)" in t, "cursor не обновляется при смене чата"
+    assert ".big{position:fixed" not in webapp.PAGE, "copy button снова перекрывает ответ"
 
 
 def share_page_ok():
@@ -1468,14 +1486,18 @@ def share_page_ok():
         server = TestServer(app)
         await server.start_server()
         client = TestClient(server)
-        t = await (await client.get(f"/chat/{share}")).text()
-        r = await client.get(f"/chat/{share}/photo/{pid}")
-        await server.close()
-        return t, r.status
+        try:
+            t = await (await client.get(f"/chat/{share}")).text()
+            r = await client.get(f"/chat/{share}/photo/{pid}")
+            return t, r.status
+        finally:
+            await client.close()
+            await server.close()
 
     t, st = asyncio.run(go())
     assert "__BODY__" not in t and "__TOKEN__" not in t, "share-страница снова с сырыми плейсхолдерами"
     assert f"/chat/{share}/photo/{pid}" in t, "фото пропало из share-страницы"
+    assert "aurora" not in t and "backdrop-filter" not in t, "share вернул отклонённый glass UI"
     assert st == 200, f"фото-эндпоинт share сломан: {st}"
 
 
@@ -1862,6 +1884,317 @@ def agent_fixed_route_finalization():
     assert "tools" in calls[0][1] and "tools" not in calls[1][1]
 
 
+# ------------------------------------------------------------- audit 17.12
+
+
+def panel_token_lifecycle():
+    """Both panel-token caches expire together and refresh a stale cached link."""
+    from unittest.mock import patch
+
+    old_chats = webapp._CHATS_TOKENS.copy()
+    old_uid = webapp._UID_TOKENS.copy()
+    now = [1_000_000.0]
+    webapp._CHATS_TOKENS.clear()
+    webapp._UID_TOKENS.clear()
+    try:
+        with patch.object(webapp.time, "time", side_effect=lambda: now[0]):
+            token = webapp._uid_token(UID)
+            assert webapp.chats_token_uid(token) == UID
+            assert webapp._uid_token(UID) == token
+            now[0] += webapp.CHATS_TOKEN_TTL - 1
+            assert webapp._uid_token(UID) == token
+            now[0] += 2
+            replacement = webapp._uid_token(UID)
+            assert replacement != token
+            assert webapp.chats_token_uid(token) is None
+            assert webapp.chats_token_uid(replacement) == UID
+    finally:
+        webapp._CHATS_TOKENS.clear()
+        webapp._CHATS_TOKENS.update(old_chats)
+        webapp._UID_TOKENS.clear()
+        webapp._UID_TOKENS.update(old_uid)
+
+
+def initdata_signature_and_expiry():
+    """Telegram initData requires a valid signature and a fresh auth_date."""
+    import hashlib
+    import hmac
+    import json
+    from unittest.mock import patch
+    from urllib.parse import urlencode
+
+    now = 1_000_000
+
+    def signed(auth_date, uid=UID):
+        pairs = {
+            "auth_date": str(auth_date),
+            "user": json.dumps({"id": uid}, separators=(",", ":")),
+        }
+        check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret = hmac.new(b"WebAppData", b"test-bot-token", hashlib.sha256).digest()
+        pairs["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        return urlencode(pairs)
+
+    with (
+        patch.object(webapp.config, "BOT_TOKEN", "test-bot-token"),
+        patch.object(webapp.time, "time", return_value=now),
+    ):
+        assert webapp._initdata_uid_raw(signed(now - 10)) == UID
+        assert webapp._initdata_uid_raw(signed(now - webapp.INITDATA_TTL - 1)) is None
+        assert webapp._initdata_uid_raw(signed(now + 61)) is None
+        assert webapp._initdata_uid_raw(signed(now) + "x") is None
+
+
+def answer_split_limits():
+    """Long prose, code, entities and truncation notices stay below Telegram's limit."""
+    plain = "word & <tag> " * 1800
+    parts = handlers.split_llm_answer(plain, max_parts=12)
+    assert len(parts) > 1
+    assert all(len(part) <= handlers.HTML_LIMIT for part in parts), [len(p) for p in parts]
+    entity = r"&(?:#[0-9]+|#x[0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]+);"
+    assert all(not re.search(r"&(?!" + entity[1:] + ")", part) for part in parts)
+
+    code = "```python\n" + ("value = '<&>'\n" * 900) + "```"
+    code_parts = handlers.split_llm_answer(code, max_parts=12)
+    assert len(code_parts) > 1
+    assert all(len(part) <= handlers.HTML_LIMIT for part in code_parts)
+    assert all(part.count("<pre>") == part.count("</pre>") for part in code_parts)
+    assert all(part.count("<code") == part.count("</code>") for part in code_parts)
+
+    truncated = handlers.split_llm_answer("z" * 50000, max_parts=2)
+    assert len(truncated) == 2
+    assert all(len(part) <= handlers.HTML_LIMIT for part in truncated)
+    assert "ответ сокращён" in truncated[-1]
+
+
+def dead_panel_callback_removed():
+    source = open("handlers.py", encoding="utf-8").read()
+    assert "cb_chatstab" not in source
+    assert 'F.data == "chatstab"' not in source
+    import i18n
+    i18n.validate_catalog()
+    assert not any(key.startswith("chat_panel.") for key in i18n.TRANSLATIONS["ru"])
+
+
+def panel_messages_plain_and_cursor():
+    """Switching chats resets the poll cursor and never markdown-renders user text."""
+    from unittest.mock import patch
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def scenario():
+        token = webapp.chats_token_create(UID)
+        row = {"id": 1, "user_id": UID, "title": "test"}
+        messages = [{
+            "id": 42, "role": "user", "content": "**plain** <text>",
+            "time": "12:00",
+        }]
+        with (
+            patch.object(webapp.db, "get_chat", return_value=row),
+            patch.object(webapp.db, "chat_messages", return_value=messages),
+            patch.object(webapp.db, "get_user_language", return_value="ru"),
+        ):
+            app = webapp.build_app()
+            server = TestServer(app)
+            await server.start_server()
+            client = TestClient(server)
+            try:
+                response = await client.get(f"/chats/{token}/messages?chat_id=1")
+                data = await response.json()
+                assert response.status == 200
+                assert data["last_id"] == 42
+                assert "**plain** &lt;text&gt;" in data["html"], data["html"]
+                assert "<b>plain</b>" not in data["html"]
+            finally:
+                await client.close()
+                await server.close()
+                webapp._CHATS_TOKENS.pop(token, None)
+
+    asyncio.run(scenario())
+
+
+def answer_format_contract_all_languages():
+    """Chat, media executor and agent prompts share the disciplined format rule."""
+    import agent as agent_mod
+    import i18n
+
+    for language in ("ru", "en", "zh"):
+        with i18n.use_language(language):
+            assert i18n.t("provider.answer_format", language) in qwen._system("text", "")
+            assert i18n.t("provider.answer_format", language) in qwen._media_executor_system()
+            assert i18n.t("agent.answer_format", language) in agent_mod._system_prompt()
+
+
+def agent_retry_uses_same_fixed_route():
+    """A transient agent gateway failure retries Carbon, never Flash/Neon."""
+    import agent as agent_mod
+    from unittest.mock import patch
+
+    carbon = ("https://carbon.invalid/v1", "carbon-key", "claude-sonnet-5-5", "cheaptoken")
+    calls = []
+
+    class Response:
+        def __init__(self, status, payload=None):
+            self.status_code = status
+            self._payload = payload or {}
+            self.text = "synthetic"
+            self.headers = {}
+
+        def json(self):
+            return self._payload
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json, headers, **kwargs):
+            calls.append((url, json))
+            if len(calls) == 1:
+                return Response(503)
+            return Response(200, {"choices": [{"message": {"content": "RETRY OK"}}]})
+
+    async def no_sleep(_seconds):
+        return None
+
+    old_cooldown = qwen._PROV_COOLDOWN.copy()
+    with (
+        patch.object(agent_mod.httpx, "AsyncClient", Client),
+        patch.object(agent_mod.asyncio, "sleep", new=no_sleep),
+        patch.object(agent_mod.db, "get_memory", return_value=""),
+        patch.object(qwen, "healthy_chain", return_value=[carbon]),
+    ):
+        qwen._PROV_COOLDOWN.clear()
+        try:
+            result, _steps = asyncio.run(agent_mod._run_agent("test", [], "carbon", UID))
+        finally:
+            qwen._PROV_COOLDOWN.clear()
+            qwen._PROV_COOLDOWN.update(old_cooldown)
+    assert result == "RETRY OK", result
+    assert len(calls) == 2, calls
+    assert all(url == "https://carbon.invalid/v1/chat/completions" for url, _ in calls)
+    assert all(payload["model"] == "claude-sonnet-5-5" for _, payload in calls)
+
+
+def agent_malformed_response_forced_final():
+    """Malformed tool response reaches tool-free finalization on the same route."""
+    import agent as agent_mod
+    from unittest.mock import patch
+
+    carbon = ("https://carbon.invalid/v1", "carbon-key", "claude-sonnet-5-5", "cheaptoken")
+    calls = []
+
+    class Response:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+            self.text = "synthetic"
+            self.headers = {}
+
+        def json(self):
+            return self._payload
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json, headers, **kwargs):
+            calls.append((url, json))
+            if "tools" in json:
+                return Response({"choices": []})
+            return Response({"choices": [{"message": {"content": "FORCED OK"}}]})
+
+    async def no_sleep(_seconds):
+        return None
+
+    old_cooldown = qwen._PROV_COOLDOWN.copy()
+    with (
+        patch.object(agent_mod.httpx, "AsyncClient", Client),
+        patch.object(agent_mod.asyncio, "sleep", new=no_sleep),
+        patch.object(agent_mod.db, "get_memory", return_value=""),
+        patch.object(qwen, "healthy_chain", return_value=[carbon]),
+    ):
+        qwen._PROV_COOLDOWN.clear()
+        try:
+            result, _steps = asyncio.run(agent_mod._run_agent("test", [], "carbon", UID))
+        finally:
+            qwen._PROV_COOLDOWN.clear()
+            qwen._PROV_COOLDOWN.update(old_cooldown)
+    assert result == "FORCED OK", result
+    assert len(calls) == 2, calls
+    assert "tools" in calls[0][1] and "tools" not in calls[1][1]
+    assert all(payload["model"] == "claude-sonnet-5-5" for _, payload in calls)
+
+
+def provider_transport_errors_are_wrapped():
+    """Invalid JSON and stream network failures become ProviderError."""
+    import httpx
+    from unittest.mock import patch
+
+    class BadResponse:
+        status_code = 200
+        headers = {}
+        text = "not json"
+
+        def json(self):
+            raise ValueError("bad json")
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return BadResponse()
+
+    with patch.object(qwen.httpx, "AsyncClient", Client):
+        try:
+            asyncio.run(qwen._post_chat("https://fixed.invalid", "key", {}))
+        except qwen.ProviderError:
+            pass
+        else:
+            raise AssertionError("invalid JSON escaped as a non-provider exception")
+
+    route = ("https://fixed.invalid", "key", "fixed-model", "cheaptoken")
+
+    async def broken_stream(*args, **kwargs):
+        if False:
+            yield ""
+        raise httpx.HTTPError("synthetic network failure")
+
+    old_cooldown = qwen._PROV_COOLDOWN.copy()
+    with (
+        patch.object(qwen, "_post_chat_stream", broken_stream),
+        patch.object(qwen, "healthy_chain", return_value=[route]),
+    ):
+        qwen._PROV_COOLDOWN.clear()
+        try:
+            try:
+                asyncio.run(qwen.chat_stream("test", tier="neon"))
+            except qwen.ProviderError:
+                pass
+            else:
+                raise AssertionError("stream network error was not wrapped")
+        finally:
+            qwen._PROV_COOLDOWN.clear()
+            qwen._PROV_COOLDOWN.update(old_cooldown)
+
+
 # ------------------------------------------------------------- run
 ALL = [
     ("дроби-ТГ: инлайн без «</>» и LaTeX", frac_tg_symbolic),
@@ -1875,13 +2208,13 @@ ALL = [
     ("интент картинок: многострочное лого/ава", image_intent_multiline),
     ("промпт: правило 8 честное, без «переключился»", prompt_rule8_honest),
     ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
-    ("пул: фиксированные маршруты neon/carbon/flash", pool_full_cascade),
+    ("пул: фиксированные маршруты neon/carbon/flash", fixed_route_mapping),
     ("пул: сбой не вызывает fallback", fixed_routes_no_fallback),
     ("admin: ключи работают без env readiness", fixed_route_admin_key_overrides),
     ("admin: /addkey fixed routes + redaction", admin_addkey_fixed_keys),
     ("agent: mode always uses Carbon", agent_mode_forces_carbon),
     ("agent: no fallback + tool-free finalization", agent_fixed_route_finalization),
-    ("vision: каждый fixed route получает image_url", fixed_vision_payload),
+    ("media: executor получает текст без image_url", media_executor_has_no_image_payload),
     ("меню: Flash/Neon/Carbon + широкие кнопки", model_menu_labels_and_shape),
     ("TG: память удалена, управление только в мини-апе", telegram_memory_removed),
     ("профили: username/имя/ID и постраничный запрос", profile_storage_and_users_query),
@@ -1892,20 +2225,20 @@ ALL = [
     ("мини-ап: authenticated редактирование/очистка памяти", memory_api_edit_and_auth),
     ("мини-ап: /send сохраняет чат, IDs и автопамять", miniapp_chat_send_preserved),
     ("Carbon: пароль + неверный/верный код", carbon_password_flow),
-    ("пустой ответ модели → фейовер без кулдауна", chat_empty_answer_failover),
+    ("пустой ответ модели → ошибка без фейовера", chat_empty_answer_is_error),
     ("интент поиска («посмотри на вб»)", search_intent),
     ("vision: делёж таймаута + 2 прохода + MIME", vision_limits),
-    ("vision: слепая отписка → фейовер", vision_blind_failover),
-    ("vision: 2 прохода при общем падении", vision_two_pass),
+    ("vision: слепая отписка → ошибка без фейовера", vision_blind_is_error),
+    ("vision: 2 прохода при общем падении", vision_retries_same_route),
     ("vision: сжатие фото ≤1280px", vision_shrink),
     ("media: видео → кадры + audio + fixed vision", media_pipeline),
     ("media: Carbon reader → selected tier executor", media_reader_routing),
     ("санитайзер: \\text, \\%, ^{n}⁄_{m} (скрин IMG_2513)", sanitizer_latex_leaks),
-    ("стрим: каскад + живой on_chunk", chat_stream_cascade),
+    ("стрим: fixed route + живой on_chunk", chat_stream_fixed_route),
     ("стрим: обрыв середины → ProviderError", chat_stream_midstream_fail),
     ("фото: интент «реши» → 2 ступени", photo_solve_intent_re),
-    ("фото: транскрипт → каскад-солвер", photo_solve_two_stage),
-    ("эскалация: сложные → carbon (платный)", hard_tier_escalation),
+    ("фото: транскрипт → fixed Carbon solver", photo_solve_two_stage),
+    ("эскалация: сложные → fixed Carbon", hard_tier_escalation),
     ("санитайзер: стрелки/⇌/{,}/)_2 (IMG_2505)", sanitizer_chem_arrows),
     ("стрим-превью: без ** и недописанных формул", stream_preview_clean),
     ("картинка: фото с подписью/ожидание инструкции", photo_edit_routing),
@@ -1936,6 +2269,15 @@ ALL = [
     ("язык: инструкции модели и internal pipeline", provider_language_instructions),
     ("мини-ап: локализованный рендер RU/EN/ZH", miniapp_language_rendering),
     ("мини-ап: маршрут выбора языка", miniapp_language_routes),
+    ("панель: единый TTL и обновление токена", panel_token_lifecycle),
+    ("панель: подпись и срок initData", initdata_signature_and_expiry),
+    ("ответы: лимит длинных HTML и обрезки", answer_split_limits),
+    ("панель: мёртвый callback удалён", dead_panel_callback_removed),
+    ("панель: plain user text и cursor при переключении", panel_messages_plain_and_cursor),
+    ("формат: единый контракт во всех языках", answer_format_contract_all_languages),
+    ("агент: retry остаётся на Carbon", agent_retry_uses_same_fixed_route),
+    ("агент: malformed response -> tool-free final", agent_malformed_response_forced_final),
+    ("провайдер: JSON и stream errors обёрнуты", provider_transport_errors_are_wrapped),
 ]
 
 

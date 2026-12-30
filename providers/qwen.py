@@ -29,7 +29,7 @@ class ProviderError(Exception):
 
 
 async def _post_chat(base: str, key: str, payload: dict, timeout: int = 240, retries: int = 1) -> dict:
-    """POST /chat/completions с автоповтором при временных сбоях (503/429/502/504)."""
+    """POST /chat/completions with bounded retries on the same fixed route."""
     url = f"{base}/chat/completions"
     last = ""
     for attempt in range(retries + 1):
@@ -37,7 +37,7 @@ async def _post_chat(base: str, key: str, payload: dict, timeout: int = 240, ret
             async with httpx.AsyncClient(timeout=timeout) as client:
                 r = await client.post(url, json=payload, headers=_headers(key))
         except httpx.TimeoutException as e:
-            # зависший запрос — быстрый повтор (если есть), дальше каскад уведёт к резерву
+            # A timeout may retry the same route; never switch providers.
             last = i18n.t("provider.timeout", error=type(e).__name__)
             if attempt < retries:
                 await asyncio.sleep(3)
@@ -51,7 +51,12 @@ async def _post_chat(base: str, key: str, payload: dict, timeout: int = 240, ret
             raise ProviderError(last)
         note_ratelimit(dict(r.headers))
         if r.status_code == 200:  # noqa: E301
-            data = r.json()
+            try:
+                data = r.json()
+            except (ValueError, TypeError) as e:
+                raise ProviderError(i18n.t("provider.bad_response", error="invalid JSON")) from e
+            if not isinstance(data, dict):
+                raise ProviderError(i18n.t("provider.bad_response", error="invalid response"))
             try:
                 # списываем токены по факту из ответа API (или оценка для RU-текста)
                 used = (data.get("usage") or {}).get("total_tokens") or 0
@@ -66,8 +71,8 @@ async def _post_chat(base: str, key: str, payload: dict, timeout: int = 240, ret
             return data
         last = f"HTTP {r.status_code}: {r.text[:250]}"
         if r.status_code == 429:
-            # квота окна исчерпана — ретраи бессмысленны (сброс через минуты),
-            # каскад мгновенно уводит запрос к следующему провайдеру
+            # Quota exhaustion is not retried immediately. The fixed-route caller
+            # must report the failure instead of selecting another model.
             raise ProviderError(last)
         if r.status_code in (500, 502, 503, 504) and attempt < retries:
             await asyncio.sleep(3)
@@ -271,6 +276,7 @@ def _localized_system(mode: str, memory: str, language: str) -> str:
     base += "\n\n" + language_rule
     if memory:
         base += f"\n\n{memory_label}{memory}"
+    base += "\n\n" + i18n.t("provider.answer_format", language)
     return base
 
 
@@ -362,6 +368,7 @@ def _system(mode: str, memory: str, language: str | None = None) -> str:
     )
     if memory:
         base += f"\n\nПостоянные инструкции пользователя (учитывай всегда): {memory}"
+    base += "\n\n" + i18n.t("provider.answer_format", "ru")
     return base
 
 
@@ -691,7 +698,7 @@ async def chat(
     tier: str = "flash",
     system_override: str | None = None,
 ) -> str:
-    """Диалог с учётом памяти (инструкций), истории и выбранного уровня модели.
+    """Dialog with memory/history on the selected fixed tier route.
     system_override — свой системный промпт (без юзерских правил 1-8) для
     внутренних конвейеров (промпт-режиссёр, vision-директор)."""
     chain = healthy_chain(tier)
@@ -713,10 +720,10 @@ async def chat(
             except (KeyError, IndexError, TypeError) as e:
                 raise ProviderError(i18n.t("provider.bad_response", error=str(data)[:120])) from e
             if not (out or "").strip():
-                # пустой ответ = провал ЭТОГО запроса → следующий провайдер
-                # (без 90с-кулдауна: часто разовый сбой модели, не всего провайдера)
+                # Empty output is a failed request. With one fixed route there is no
+                # hidden next provider; report the error honestly.
                 prov_track(label, model, ok=False, err=i18n.t("provider.empty_marker"))
-                logging.warning("провайдер %s (tier=%s) вернул ПУСТОЙ ответ — %s", label, tier, _failure_action(chain))
+                logging.warning("provider %s (tier=%s) returned EMPTY — %s", label, tier, _failure_action(chain))
                 last_err = ProviderError(i18n.t("provider.empty_response"))
                 continue
             prov_ok(label)
@@ -740,10 +747,8 @@ async def chat_stream(
     system_override: str | None = None,
     on_chunk=None,
 ) -> str:
-    """Как chat(), но ответ появляется ПО МЕРЕ ГЕНЕРАЦИИ: on_chunk(текст_пока)
-    вызывается на каждой дельте. Каскад тот же: провайдер не начал отдавать
-    контент → следующий; оборвался СЕРЕДИНЫ стрима → ProviderError (частичный
-    текст уже показан — вызов обязан перегенерировать ответ целиком)."""
+    """Stream on the same fixed route. A mid-stream failure raises ProviderError
+    because partial text may already have been shown."""
     chain = healthy_chain(tier)
     if not chain:
         raise ProviderNotConfigured()
@@ -766,7 +771,7 @@ async def chat_stream(
                         pass
             out = "".join(acc)
             if not out.strip():
-                # пустой стрим = провал ЭТОГО запроса → следующий провайдер без кулдауна
+                # Empty stream is a failed request; never select another provider.
                 prov_track(label, model, ok=False, err=i18n.t("provider.empty_marker"))
                 logging.warning("провайдер %s (tier=%s) вернул ПУСТОЙ стрим — %s", label, tier, _failure_action(chain))
                 last_err = ProviderError(i18n.t("provider.empty_response"))
@@ -774,7 +779,9 @@ async def chat_stream(
             prov_ok(label)
             prov_track(label, model, ok=True)
             return out
-        except (ProviderError, ProviderNotConfigured) as e:
+        except (ProviderError, ProviderNotConfigured, httpx.HTTPError) as e:
+            if isinstance(e, httpx.HTTPError):
+                e = ProviderError(i18n.t("provider.network", error=type(e).__name__))
             last_err = e
             prov_fail(label)
             prov_track(label, model, ok=False, err=str(e))
@@ -819,8 +826,8 @@ async def _vision(
     data = await _post_chat(base, key, payload, timeout=timeout, retries=0)
     try:
         return data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError) as e:
-        raise ProviderError(i18n.t("provider.unexpected_response", error=str(data))) from e
+    except (KeyError, IndexError, TypeError) as e:
+        raise ProviderError(i18n.t("provider.unexpected_response", error=str(data)[:160])) from e
 
 
 # Ответ-отписка: провайдер принял запрос, но изображение не обработал.
@@ -883,11 +890,9 @@ async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
                        system_override: str | None = None, *,
                        passes: int = 2, deadline_s: int = 190, pause_s: int = 20,
                        images: list[bytes] | None = None) -> str:
-    """Vision через пул. Устойчивость (инцидент 14:38: все маршруты разом упали):
-    1) таймаут ДЕЛИТСЯ между маршрутами — зависание одного не оставляет хвост без попытки;
-    2) после неудачного прохода пауза pause_s и ВТОРОЙ ПРОХОД того же фиксированного
-       маршрута — работает и для «Картинки», не только анализа; fallback не добавляется.
-    Слепые отписки и пустые ответы = провал маршрута (см. _vision_blind)."""
+    """Vision retry policy for one fixed route: bounded timeout, an optional pause
+    and a second attempt of that same route. Blind/empty answers are failures;
+    no provider or model fallback is introduced."""
     chain = _vision_chain(tier)
     if not chain:
         raise ProviderNotConfigured()
@@ -984,6 +989,7 @@ def _media_executor_system() -> str:
         "reader description in the user message and the dialogue context. "
         "Do not claim that you saw the original media yourself. Answer the user's "
         "request honestly; if the description is insufficient, say so. " + rule
+        + "\n\n" + i18n.t("provider.answer_format", language)
     )
 
 
@@ -1025,7 +1031,7 @@ async def analyze_photo(
 ) -> str:
     """Analyze photos through an explicit Carbon-reader media pipeline.
 
-    OCR tasks are transcribed by Carbon and solved by Carbon. For Flash/Neon,
+    OCR tasks are transcribed by Carbon and solved by the fixed Carbon text route. For Flash/Neon,
     Carbon describes the image and the selected fixed tier answers from that
     description. Carbon itself answers vision requests directly.
     """
