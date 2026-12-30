@@ -423,6 +423,59 @@ def vision_shrink():
         "битые байты должны проходить насквозь"
 
 
+def media_pipeline():
+    """Video preprocessing and fixed-tier analysis remain available together."""
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import imageio_ffmpeg
+    import media
+
+    source = open("handlers.py", encoding="utf-8").read()
+    assert "F.video | F.animation | F.video_note" in source
+    assert "_handle_video_message(message, bot, media=doc)" in source
+    assert media._frame_times(2.0) == sorted(media._frame_times(2.0))
+    assert len(media._frame_times(2.0)) <= media.MAX_FRAMES
+    assert handlers._document_media_kind(SimpleNamespace(mime_type="video/mp4", file_name="a.mp4")) == "video"
+    assert handlers._document_media_kind(SimpleNamespace(mime_type="audio/mpeg", file_name="a.mp3")) == "audio"
+    assert handlers._document_media_kind(SimpleNamespace(mime_type="text/plain", file_name="a.txt")) is None
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "sample.mp4"
+        result = subprocess.run([
+            imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000",
+            "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(path),
+        ], capture_output=True)
+        assert result.returncode == 0, result.stderr.decode()[-300:]
+        frames, audio = media.preprocess_video(path.read_bytes())
+        assert 1 <= len(frames) <= 4
+        assert all(frame[:2] == b"\xff\xd8" for frame in frames)
+        assert audio and audio[:4] == b"RIFF"
+
+    original = qwen._vision_pool
+    calls = []
+
+    async def fake_pool(image, instruction, memory="", tier="flash", history=None,
+                        system_override=None, **kwargs):
+        calls.append((tier, instruction, kwargs.get("images")))
+        return "video analysis"
+
+    qwen._vision_pool = fake_pool
+    try:
+        out = asyncio.run(qwen.analyze_video(
+            [b"frame"], "describe", tier="neon", audio_transcript="hello",
+        ))
+    finally:
+        qwen._vision_pool = original
+    assert out == "video analysis"
+    assert calls[0][0] == "neon" and "hello" in calls[0][1]
+    assert calls[0][2] == [b"frame"]
+
+
 def sanitizer_latex_leaks():
     r"""Баг 25.12 (скрин IMG_2513): chemistry-ответ у юзеру ушёл с «text{NH}_4text{NO}_3»,
     «100\%» и «^{28}⁄_{80}»."""
@@ -1587,6 +1640,7 @@ ALL = [
     ("vision: слепая отписка → фейовер", vision_blind_failover),
     ("vision: 2 прохода при общем падении", vision_two_pass),
     ("vision: сжатие фото ≤1280px", vision_shrink),
+    ("media: видео → кадры + audio + fixed vision", media_pipeline),
     ("санитайзер: \\text, \\%, ^{n}⁄_{m} (скрин IMG_2513)", sanitizer_latex_leaks),
     ("стрим: каскад + живой on_chunk", chat_stream_cascade),
     ("стрим: обрыв середины → ProviderError", chat_stream_midstream_fail),

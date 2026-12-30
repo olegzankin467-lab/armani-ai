@@ -290,6 +290,25 @@ _TRANSLATIONS.update({
     "voice.unavailable": ("🎙 Распознавание речи недоступно — напиши запрос текстом.", "🎙 Speech recognition is unavailable — write your request as text.", "🎙 语音识别不可用——请以文字发送请求。"),
     "voice.failed": ("🎙 Не получилось разобрать речь. Попробуй ещё раз или напиши текстом.", "🎙 Could not recognize speech. Try again or write as text.", "🎙 无法识别语音。请重试或以文字发送。"),
     "voice.error": ("🎙 Что-то пошло не так с голосовым. Напиши запрос текстом — отвечу как обычно.", "🎙 Something went wrong with the voice message. Write as text and I’ll answer as usual.", "🎙 语音消息出现问题。请以文字发送——我会照常回复。"),
+    "video.processing": ("🎬 Разбираю видео: кадры и аудио…", "🎬 Processing video frames and audio…", "🎬 正在分析视频画面和音频……"),
+    "video.too_large": ("Видео больше 50 МБ или длиннее 5 минут. Пришли более короткий фрагмент.", "Video is over 50 MB or longer than 5 minutes. Send a shorter clip.", "视频超过 50 MB 或时长超过 5 分钟。请发送更短的片段。"),
+    "video.no_frames": ("Не удалось извлечь кадры из видео. Попробуй другой файл.", "Could not extract video frames. Try another file.", "无法提取视频画面。请尝试其他文件。"),
+    "video.default_question": ("Опиши видео: что происходит, какие люди, объекты, текст и события видны по кадрам.", "Describe the video: people, objects, visible text and events across the frames.", "描述视频：根据画面说明人物、物体、文字和事件。"),
+    "video.no_audio": ("Аудиодорожка не распознана; анализируй только кадры.", "Audio was not recognized; analyze the frames only.", "未识别到音频；仅分析画面。"),
+    "video.audio_unavailable": ("Аудио не распозналось; анализируй кадры и честно укажи это.", "Audio could not be transcribed; analyze the frames and say so honestly.", "音频无法识别；请分析画面并诚实说明。"),
+    "video.analysis_prompt": (
+        "Кадры видео идут по порядку (всего {count}). Проанализируй их как один видеоэпизод: "
+        "что происходит, люди и объекты, изменения, видимый текст. Запрос пользователя: {question}\n"
+        "Аудио транскрипт: {transcript}\n"
+        "Если кадры или аудио не дают ответа, честно скажи, чего не хватает.",
+        "The frames are in chronological order ({count} total). Analyze them as one video episode: "
+        "what happens, people and objects, changes, and visible text. User request: {question}\n"
+        "Audio transcript: {transcript}\n"
+        "If the frames or audio do not provide an answer, honestly say what is missing.",
+        "画面按时间顺序排列（共 {count} 张）。请将它们作为一个视频片段分析：发生什么、人物和物体、变化及可见文字。"
+        "用户请求：{question}\n音频文本：{transcript}\n如果画面或音频无法给出答案，请诚实说明缺少什么。",
+    ),
+    "video.error": ("🎬 Не получилось разобрать видео. Пришли файл ещё раз или напиши запрос текстом.", "🎬 Could not process the video. Send the file again or write your request as text.", "🎬 视频处理失败。请重新发送文件或以文字描述请求。"),
     "prompt.empty": ("Пришли промпт текстом.", "Send the prompt as text.", "请以文字发送提示。"),
     "search.bridge": ("🔍 Это запрос в интернет.\nУ обычного Текста доступа к сети нет — честно признаю, вместо выдумок.\nИнтернет умеет 🤖 Агент: поищет, откроет источники, даст ссылки.", "🔍 This is a request for the internet.\nText mode has no web access — I’d rather say so than invent.\n🤖 Agent can search, open sources and provide links.", "🔍 这是网络请求。\n“文本”模式无法访问网络——我宁愿诚实说明，也不编造。\n🤖 智能体可以搜索、打开来源并提供链接。"),
     "search.to_agent": ("🤖 Передать агенту", "🤖 Hand off to Agent", "🤖 移交给智能体"),

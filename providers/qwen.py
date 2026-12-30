@@ -973,7 +973,7 @@ async def analyze_photo(
                 system_override=_OCR_SYSTEM,
             )
         ).strip()
-        # решение по транскрипту — всегда мощная цепочка (платный qwen4-max первым):
+        # решение по транскрипту — всегда фиксированный Carbon (Claude Sonnet 5.5):
         # именно здесь бесплатные модели проседали (потеря вариантов, кривые формулы)
         return await chat(_solve_prompt(transcript, q), mode="text", memory=memory,
                           history=history, tier="carbon")
@@ -983,6 +983,38 @@ async def analyze_photo(
         q = i18n.t("provider.album_question", count=len(images), question=q)
         return await _vision_pool(images[0], q, memory, tier, history, images=images)
     return await _vision_pool(image_bytes, q, memory, tier, history)
+
+
+async def analyze_video(
+    frames: list[bytes],
+    question: str,
+    memory: str = "",
+    tier: str = "flash",
+    history: list[dict] | None = None,
+    audio_transcript: str = "",
+    audio_note: str = "",
+) -> str:
+    """Analyze a video through its fixed tier vision route.
+
+    Frames are ordered chronologically. Audio is a separate STT input; it never
+    causes a fallback to another text model or provider.
+    """
+    if not frames:
+        raise ProviderError(i18n.t("video.no_frames"))
+    import i18n
+
+    transcript = (audio_transcript or "").strip()[:12000]
+    if not transcript:
+        transcript = audio_note or i18n.t("video.no_audio")
+    prompt = i18n.t(
+        "video.analysis_prompt",
+        count=min(len(frames), 4),
+        question=(question or "").strip()[:1000],
+        transcript=transcript,
+    )
+    return await _vision_pool(
+        frames[0], prompt, memory, tier, history, images=frames[:4],
+    )
 
 
 async def transform_prompt(images: list[bytes], instruction: str, memory: str = "") -> str:

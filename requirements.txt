@@ -6,3 +6,4 @@ google-auth>=2
 requests>=2.31
 pypdf
 python-docx
+imageio-ffmpeg>=0.5

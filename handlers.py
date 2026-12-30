@@ -10,6 +10,7 @@ import logging
 
 log = logging.getLogger("armani")
 import html
+import io
 import re
 import secrets
 import time
@@ -41,12 +42,14 @@ import db
 import i18n
 import memory as memory_mod
 import photos
+import media as media_pipeline
 import db_helpers
 from providers import (
     ProviderError,
     effective_text_key,
     ProviderNotConfigured,
     analyze_photo,
+    analyze_video,
     chat,
     chat_stream,
     create_image,
@@ -159,7 +162,7 @@ class AccessGate(BaseMiddleware):
             message = getattr(event, "message", None)
             if message is not None and not any(
                 getattr(message, field, None)
-                for field in ("text", "caption", "photo", "document", "voice", "audio", "video", "sticker", "animation")
+                for field in ("text", "caption", "photo", "document", "voice", "audio", "video", "video_note", "sticker", "animation")
             ):
                 # Service/malformed updates have no user-facing content to gate.
                 return await handler(event, data)
@@ -1785,14 +1788,84 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None,
 
 # ------------------------------------------------------------------ генерация
 
+async def _handle_video_message(message: Message, bot: Bot, media=None):
+    """Process a Telegram video without changing the fixed text-tier routes."""
+    uid = message.from_user.id
+    language = _language_for(uid)
+    media = media or message.video or message.animation or message.video_note
+    if media is None:
+        return
+    if (media.file_size or 0) > media_pipeline.MAX_VIDEO_BYTES:
+        await message.answer(_tr("video.too_large", language))
+        return
+    status: Message = await message.answer(_tr("video.processing", language))
+    try:
+        tg_file = await bot.get_file(media.file_id)
+        buffer = io.BytesIO()
+        await bot.download_file(tg_file.file_path, buffer)
+        data = buffer.getvalue()
+        if len(data) > media_pipeline.MAX_VIDEO_BYTES:
+            raise media_pipeline.MediaError("video is too large")
+        frames, audio = await asyncio.to_thread(media_pipeline.preprocess_video, data)
+
+        transcript = ""
+        audio_note = ""
+        if audio:
+            try:
+                transcript = await transcribe_voice(audio, "audio/wav")
+            except Exception as exc:
+                log.warning("video audio transcription failed: %s", type(exc).__name__)
+                audio_note = _tr("video.audio_unavailable", language)
+
+        row = db.ensure_user(uid)
+        tier = norm_tier(row["model"])
+        question = (message.caption or "").strip() or _tr("video.default_question", language)
+        result = await run_with_eta(
+            status,
+            analyze_video(
+                frames, question, memory=row["memory"], tier=tier,
+                history=db.get_history(uid), audio_transcript=transcript,
+                audio_note=audio_note,
+            ),
+            total=120,
+            label=_tr("photo.analyzing", language),
+        )
+        markers = []
+        for frame in frames:
+            try:
+                markers.append(f"[фото:{photos.save_photo(uid, frame)}]")
+            except Exception as exc:
+                log.warning("could not save video frame: %s", type(exc).__name__)
+        db.add_history(uid, "user", (" ".join(markers) + " " + question).strip())
+        db.add_history(uid, "assistant", result)
+        await _deliver_llm(message, status, f"🎬 {question}", result, uid)
+        await _follow_up(message)
+    except media_pipeline.MediaError as exc:
+        key = "video.too_large" if ("large" in str(exc) or "long" in str(exc)) else "video.no_frames"
+        await status.edit_text(_tr(key, language))
+    except ProviderNotConfigured:
+        await status.edit_text(_tr("error.provider_unconfigured", language))
+    except ProviderError as exc:
+        log.warning("video analysis failed: %s", exc)
+        await status.edit_text(_tr("video.error", language))
+    except Exception as exc:
+        log.warning("video processing failed: %s", type(exc).__name__)
+        await status.edit_text(_tr("video.error", language))
+
+
+@router.message(F.video | F.animation | F.video_note)
+async def on_video(message: Message, bot: Bot):
+    await _handle_video_message(message, bot)
+
+
 @router.message(F.voice | F.audio)
-async def on_voice(message: Message, state: FSMContext, bot: Bot):
+async def on_voice(message: Message, state: FSMContext, bot: Bot, media=None):
     """Голосовые и аудио → whisper распознаёт → работает как обычный текстовый запрос."""
     row = db.ensure_user(message.from_user.id)
     language = _language_for(message.from_user.id)
     status: Message = await message.answer(_tr("voice.listening", language))
     try:
-        f = message.voice or message.audio
+        f = media or message.voice or message.audio
         tg_file = await bot.get_file(f.file_id)
         buf = await bot.download_file(tg_file.file_path)
         raw = buf.read()
@@ -1808,7 +1881,7 @@ async def on_voice(message: Message, state: FSMContext, bot: Bot):
             await status.edit_text(_tr("voice.not_understood", language))
             return
         await status.edit_text(_tr("voice.said", language, text=html.escape(txt[:180])))
-        msg2 = message.model_copy(update={"text": txt, "voice": None, "audio": None})
+        msg2 = message.model_copy(update={"text": txt, "voice": None, "audio": None, "document": None})
         await state.set_state(Wait.prompt)
         prev_mode = (await state.get_data()).get("mode") or (row["mode"] if "mode" in row.keys() else "text")
         if _IMAGE_INTENT_RE.search(txt):
@@ -2648,12 +2721,30 @@ def _extract_doc_text(name: str, payload: bytes) -> str | None:
     return None
 
 
+def _document_media_kind(doc) -> str | None:
+    """Route audio/video sent as documents to the media pipeline."""
+    mime = (getattr(doc, "mime_type", "") or "").lower()
+    name = (getattr(doc, "file_name", "") or "").lower()
+    if mime.startswith("video/") or name.endswith((".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg")):
+        return "video"
+    if mime.startswith("audio/") or name.endswith((".ogg", ".mp3", ".m4a", ".wav", ".flac", ".opus", ".aac", ".wma")):
+        return "audio"
+    return None
+
+
 @router.message(F.document)
 async def on_document(message: Message, bot: Bot, state: FSMContext):
     import tempfile
 
     language = _language_for(message.from_user.id)
     doc = message.document
+    media_kind = _document_media_kind(doc)
+    if media_kind == "video":
+        await _handle_video_message(message, bot, media=doc)
+        return
+    if media_kind == "audio":
+        await on_voice(message, state, bot, media=doc)
+        return
     name = doc.file_name or _tr("common.document", language)
     if doc.file_size and doc.file_size > 10_000_000:
         await message.answer(_tr("document.too_large", language))
