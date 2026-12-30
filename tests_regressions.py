@@ -2024,6 +2024,25 @@ def answer_format_contract_all_languages():
             assert i18n.t("agent.answer_format", language) in agent_mod._system_prompt()
 
 
+def answer_quality_contract_all_languages():
+    """Provider and agent prompts require clean, clear, non-repetitive answers."""
+    import i18n
+
+    required_terms = {
+        "ru": ("орфографию", "лишних знаков", "объясняй"),
+        "en": ("spelling", "stray characters", "explain"),
+        "zh": ("拼写", "多余符号", "解释"),
+    }
+    for language in ("ru", "en", "zh"):
+        combined = (
+            i18n.t("provider.answer_format", language)
+            + " "
+            + i18n.t("agent.answer_format", language)
+        )
+        for term in required_terms[language]:
+            assert term in combined, (language, term)
+
+
 def agent_retry_uses_same_fixed_route():
     """A transient agent gateway failure retries Carbon, never Flash/Neon."""
     import agent as agent_mod
@@ -2275,6 +2294,7 @@ ALL = [
     ("панель: мёртвый callback удалён", dead_panel_callback_removed),
     ("панель: plain user text и cursor при переключении", panel_messages_plain_and_cursor),
     ("формат: единый контракт во всех языках", answer_format_contract_all_languages),
+    ("качество: грамотный аккуратный ответ во всех языках", answer_quality_contract_all_languages),
     ("агент: retry остаётся на Carbon", agent_retry_uses_same_fixed_route),
     ("агент: malformed response -> tool-free final", agent_malformed_response_forced_final),
     ("провайдер: JSON и stream errors обёрнуты", provider_transport_errors_are_wrapped),

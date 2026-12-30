@@ -386,12 +386,18 @@ _TRANSLATIONS.update({
     "agent.answer_format": (
         "ФИНАЛЬНЫЙ ФОРМАТ АГЕНТА (обязательно): всегда начинай с «1. Выполнено», затем «2. Результат». "
         "Раздел «3. Источники» добавляй только при наличии реальных источников. "
-        "Не показывай внутренние ошибки, не выдумывай выполненные действия и не повторяй один результат несколькими блоками.",
+        "Не показывай внутренние ошибки, не выдумывай выполненные действия и не повторяй один результат несколькими блоками. "
+        "Итог должен быть грамотным и аккуратным: без ошибок написания, лишних знаков, обрывков и несуразицы. "
+        "Логично распределяй ответ по абзацам или пунктам и понятно объясняй результат без повторов.",
         "AGENT FINAL FORMAT (required): always start with '1. Completed', then '2. Result'. "
         "Add '3. Sources' only when real sources exist. Do not expose internal errors, invent actions, "
-        "or repeat one result in several blocks.",
+        "or repeat one result in several blocks. "
+        "The final answer must be well-written and tidy: no spelling mistakes, stray characters, fragments, or nonsense. "
+        "Organize it clearly into paragraphs or points and explain the result without repetition.",
         "智能体最终格式（必须）：始终先写“1. 已完成”，再写“2. 结果”。只有存在真实来源时才添加“3. 来源”。"
-        "不要显示内部错误、不要编造已执行操作，也不要用多个块重复同一个结果。",
+        "不要显示内部错误、不要编造已执行操作，也不要用多个块重复同一个结果。"
+        "最终回答必须文法正确、格式整洁：不得出现拼写错误、多余符号、残句或无意义内容。"
+        "按段落或要点清晰组织回答，清楚解释结果，避免重复。",
     ),
     "agent.final_failed": (
         "Не смог сформировать итог — попробуй переформулировать задачу или разбить её.",
@@ -1227,16 +1233,24 @@ _TRANSLATIONS.update({
         "не добавляй другие заголовки, декоративные разделители и повторы. "
         "Списки оформляй через «•», без вложенной хаотичной разметки. "
         "Для кода: краткое «1. Решение», блок кода, затем «2. Проверка» только если проверка реально выполнена. "
-        "Для приветствия или одного факта достаточно одного короткого абзаца. Не выдумывай результаты.",
+        "Для приветствия или одного факта достаточно одного короткого абзаца. Не выдумывай результаты. "
+        "Перед ответом проверь орфографию, пунктуацию и смысл. Не используй случайные символы, обрывки, "
+        "декоративный мусор, противоречия или бессмысленные фразы. Распределяй мысли по понятным абзацам "
+        "или пунктам и объясняй непонятные термины без повторов.",
         "ANSWER FORMAT (required): answer concisely and in strict stages. "
         "For a multi-step task use exactly '1. Task', '2. Solution', '3. Result'; "
         "do not add other headings, decorative separators, or repeated summaries. "
         "Use '•' for lists without chaotic nesting. For code: a brief '1. Solution', "
         "a code block, then '2. Verification' only when verification was actually run. "
-        "A greeting or one fact needs only one short paragraph. Never invent results.",
+        "A greeting or one fact needs only one short paragraph. Never invent results. "
+        "Before answering, check spelling, punctuation, and meaning. Never include stray characters, "
+        "truncated fragments, decorative clutter, contradictions, or nonsensical phrases. "
+        "Organize ideas into clear paragraphs or points and explain unfamiliar terms without repetition.",
         "回答格式（必须）：简洁、严格地按阶段回答。多步骤任务只能使用“1. 任务”、“2. 解决方案”、“3. 结果”，"
         "不要添加其他标题、装饰分隔线或重复总结。列表使用“•”，避免混乱嵌套。代码回答：简短“1. 解决方案”、代码块，"
-        "只有实际执行验证后才写“2. 验证”。问候或单一事实只需一个简短段落。绝不编造结果。",
+        "只有实际执行验证后才写“2. 验证”。问候或单一事实只需一个简短段落。绝不编造结果。"
+        "回答前请检查拼写、标点和语义。不得出现多余字符、残句、装饰性杂乱符号、矛盾或无意义内容。"
+        "按清晰的段落或要点组织思路，并解释生僻术语，避免重复。",
     ),
     "provider.media_reader_prompt": (
         "Верни только объективное описание изображения или кадров видео: люди, объекты, обстановка, изменения, видимый текст и важные детали. Передавай текст дословно, ничего не выдумывай. Это промежуточный OCR/description, не финальный ответ на вопрос. Количество изображений: {count}. Контекст вопроса пользователя: {question}. Аудио: {transcript}",
