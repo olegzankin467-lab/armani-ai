@@ -1334,8 +1334,8 @@ _HARD_TASK_RE = re.compile(
 
 def _escalate_tier(prompt: str, tier: str) -> str:
     """Сложная задача (регекс или >700 символов) с flash/neon автоматически
-    поднимается до carbon: платный qwen4-max первым, gpt-oss-120b и gemini-pro
-    подстраховкой. Выбранный carbon не трогаем, простые запросы не удорожаем."""
+    поднимается до carbon: фиксированный CheapToken Claude Sonnet 5.5.
+    Выбранный carbon не трогаем, простые запросы не удорожаем."""
     if tier in ("flash", "neon") and (_HARD_TASK_RE.search(prompt) or len(prompt) > 700):
         return "carbon"
     return tier
@@ -1774,8 +1774,8 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None,
         await _follow_up(message)
     except ProviderError as e:
         logging.warning("Vision-каскад исчерпан: %s", e)
-        # авто-ретрай через ~42с: квоты gemini обновляются поминутно, дешёвые
-        # модели успевают отдохнуть — чаще всего вторая попытка отвечает
+        # Одна повторная попытка того же фиксированного vision-маршрута.
+        # Другой провайдер или модель не подставляются.
         await status.edit_text(_tr("photo.busy_retry", language))
         asyncio.create_task(_photo_auto_retry(message, status, image_bytes, q, row, tier))
     except Exception as e:
@@ -2053,7 +2053,9 @@ async def adm_sys(message: Message):
     if not _admin(message):
         return
     language = _language_for(message.from_user.id)
-    engine = "Gemini" if config.GEMINI_READY else "Qwen (cheapdev.store)"
+    from providers.qwen import provider_chain
+
+    engine = "CheapToken + cheapdev (fixed)"
     key = effective_text_key()
     cf_state = _tr("common.key_missing" if not config.CF_READY else "common.unavailable", language)
     if config.CF_READY:
@@ -2064,10 +2066,12 @@ async def adm_sys(message: Message):
         except Exception as e:
             cf_state = _tr("common.unavailable", language) + f" ({type(e).__name__})"
     webapp_state = config.PUBLIC_URL if config.WEBAPP_READY else _tr("common.disabled", language)
-    tiers = " · ".join(
-        f"{t['label']} {t['emoji']}→{t['qwen'].replace('qwen', 'q')}"
-        for t in config.TIERS.values()
-    )
+    tier_rows = []
+    for tier_id, t in config.TIERS.items():
+        chain = provider_chain(tier_id)
+        model = chain[0][2] if chain else _tr("common.key_missing", language)
+        tier_rows.append(f"{t['label']} {t['emoji']}→{model}")
+    tiers = " · ".join(tier_rows)
     await message.answer(_tr(
         "admin.sys", language,
         engine=engine, key=_mask(key), image=cf_state, miniapp=webapp_state,
@@ -2133,15 +2137,17 @@ async def adm_apis(message: Message):
 
 @router.message(Command("addapi", ignore_case=True))
 async def adm_addapi(message: Message):
-    """Добавить провайдера в пул: /addapi <base> <ключ> <модель> [имя].
-    Модель ставится на все уровни; уточнить: /setmodel имя tier модель."""
+    """Проверить и сохранить провайдера в архиве.
+
+    Фиксированные маршруты tier не меняются; активный routing берётся только из config/env.
+    """
     if not _admin(message):
         return
     language = _language_for(message.from_user.id)
     import json as _json
     import httpx as _httpx
     from urllib.parse import urlparse as _urlparse
-    from providers.qwen import _db_extra_providers, _save_extra_providers, healthy_chain
+    from providers.qwen import _db_extra_providers, _save_extra_providers
 
     parts = (message.text or "").split()
     if len(parts) not in (4, 5):
@@ -2172,12 +2178,10 @@ async def adm_addapi(message: Message):
     extras.insert(0, {"label": label, "base": base, "key": key,
                       "models": {"flash": model, "neon": model, "carbon": model}})
     _save_extra_providers(extras)
-    tiers_now = {t: healthy_chain(t)[0][3] for t in ("flash", "neon", "carbon")}
     await status.edit_text(_tr(
         "admin.provider_added", language,
         label=html.escape(label), answer=html.escape(str(answer)[:40]),
         model=html.escape(model),
-        chain=", ".join(f"{t}→{l}" for t, l in tiers_now.items()),
     ))
 
 
@@ -2841,10 +2845,13 @@ async def adm_addkey(message: Message):
         return
     language = _language_for(message.from_user.id)
     parts = (message.text or "").split()
-    if len(parts) != 2 or not parts[1].startswith(("tpk_", "sk-", "AI")):
+    if len(parts) != 2 or len(parts[1]) < 8:
         await message.answer(_tr("admin.addkey_format", language))
         return
     new_key = parts[1]
+    if new_key.startswith("sk-ct-"):
+        await message.answer(_tr("admin.fixed_routes", language))
+        return
     status: Message = await message.answer(_tr("admin.checking_key", language))
     old = effective_text_key()
     try:
@@ -2853,7 +2860,7 @@ async def adm_addkey(message: Message):
         _db.admin_set_setting("text_api_key", new_key)
         result = await chat(
             _tr("admin.key_test_prompt", language),
-            mode="text", memory="", history=None, tier="flash",
+            mode="text", memory="", history=None, tier="neon",
         )
         await status.edit_text(_tr(
             "admin.key_replaced", language, answer=html.escape(result[:50])

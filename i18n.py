@@ -218,7 +218,11 @@ _TRANSLATIONS.update({
     "models.selected": ("Модель: {tier} {emoji}", "Model: {tier} {emoji}", "模型：{tier} {emoji}"),
     "tier.flash.desc": ("быстрый — для повседневных вопросов", "fast — for everyday questions", "快速——适用于日常问题"),
     "tier.neon.desc": ("умнее и креативнее — для сложных задач", "smarter and more creative — for complex tasks", "更智能且更有创意——适用于复杂任务"),
-    "tier.carbon.desc": ("максимальное качество и глубокие рассуждения", "maximum quality and deep reasoning", "最高质量与深度推理"),
+    "tier.carbon.desc": (
+        "универсальный супер-агент: текст, анализ, инструменты и код",
+        "universal super-agent: text, analysis, tools and coding",
+        "全能超级代理：文本、分析、工具与编程",
+    ),
     "history.title": ("📜 Чаты · текущий: <b>{title}</b>\nТапни чат — продолжить. ✏️ переименовать · 🗑 удалить · 📤 файл/ссылка", "📜 Chats · current: <b>{title}</b>\nTap a chat to continue. ✏️ rename · 🗑 delete · 📤 file/link", "📜 聊天 · 当前：<b>{title}</b>\n点按聊天以继续。✏️ 重命名 · 🗑 删除 · 📤 文件/链接"),
     "history.fallback": ("📜 История чатов:", "📜 Chat history:", "📜 聊天记录："),
     "history.created": ("Новый чат создан", "New chat created", "已创建新聊天"),
@@ -529,45 +533,62 @@ _TRANSLATIONS.update({
         "（在 Market 订单聊天中询问“剩余”）。",
     ),
     "admin.settokens_done": ("✓ Остаток зафиксирован: <b>{count}</b> токенов.", "✓ Balance saved: <b>{count}</b> tokens.", "✓ 已保存余额：<b>{count}</b> 令牌。"),
+    "admin.fixed_routes": (
+        "ℹ️ Flash, Neon и Carbon используют фиксированные маршруты без fallback. "
+        "Для смены провайдера или модели обнови переменные Railway "
+        "<code>CHEAPTOKEN_*</code> / <code>TEXT_API_BASE</code> и перезапусти бота. "
+        "Эта команда не меняет маршруты.",
+        "ℹ️ Flash, Neon and Carbon use fixed routes without fallback. "
+        "To change a provider or model, update the Railway variables "
+        "<code>CHEAPTOKEN_*</code> / <code>TEXT_API_BASE</code> and restart the bot. "
+        "This command does not change routes.",
+        "ℹ️ Flash、Neon 和 Carbon 使用固定路由，无备选。如需更换提供商或模型，请更新 Railway "
+        "变量 <code>CHEAPTOKEN_*</code> / <code>TEXT_API_BASE</code> 并重启机器人。此命令不会更改路由。",
+    ),
     "admin.addapi_format": (
-        "Формат: <code>/addapi base ключ модель [имя]</code>\n\nПримеры:\n"
-        "<code>/addapi https://generativelanguage.googleapis.com/v1beta/openai AIza… gemini-3.8-flash</code>\n"
-        "<code>/addapi https://api.x.ai/v1 xai-… grok-4-fast grok</code>\n\n"
-        "▸ Провайдер встаёт ПЕРВЫМ в пул на всех уровнях (Flash/Neon/Carbon)\n"
-        "▸ Модель на конкретный уровень: <code>/setmodel имя tier модель</code>\n"
-        "▸ Список пула: /apis · удалить: <code>/delapi имя</code>",
-        "Format: <code>/addapi base key model [name]</code>\n\nExamples:\n"
-        "<code>/addapi https://generativelanguage.googleapis.com/v1beta/openai AIza… gemini-3.8-flash</code>\n"
-        "<code>/addapi https://api.x.ai/v1 xai-… grok-4-fast grok</code>\n\n"
-        "▸ The provider becomes FIRST in every pool (Flash/Neon/Carbon)\n"
-        "▸ Set one tier: <code>/setmodel name tier model</code>\n"
-        "▸ Pool: /apis · delete: <code>/delapi name</code>",
-        "格式：<code>/addapi base 密钥 模型 [名称]</code>\n\n示例：\n"
-        "<code>/addapi https://generativelanguage.googleapis.com/v1beta/openai AIza… gemini-3.8-flash</code>\n"
-        "<code>/addapi https://api.x.ai/v1 xai-… grok-4-fast grok</code>\n\n"
-        "▸ 提供商将成为所有级别池中的第一个（Flash/Neon/Carbon）\n"
-        "▸ 设置单个级别：<code>/setmodel 名称 级别 模型</code>\n"
-        "▸ 池列表：/apis · 删除：<code>/delapi 名称</code>",
+        "Формат: <code>/addapi base ключ модель [имя]</code>\n"
+        "Проверяет провайдера и сохраняет его в архиве. Фиксированные маршруты "
+        "Flash/Neon/Carbon не меняются. Активные маршруты задаются в Railway env.\n"
+        "Архив: /apis · удалить: <code>/delapi имя</code>",
+        "Format: <code>/addapi base key model [name]</code>\n"
+        "Tests the provider and saves it in the archive. Fixed Flash/Neon/Carbon "
+        "routes are unchanged; active routes are set in Railway env.\n"
+        "Archive: /apis · delete: <code>/delapi name</code>",
+        "格式：<code>/addapi base 密钥 模型 [名称]</code>\n"
+        "测试提供商并保存到归档。固定 Flash/Neon/Carbon 路由不变，活动路由在 Railway 环境变量中配置。\n"
+        "归档：/apis · 删除：<code>/delapi 名称</code>",
     ),
     "admin.base_invalid": ("✕ base должен начинаться с http(s)://", "✕ base must start with http(s)://", "✕ base 必须以 http(s):// 开头"),
     "admin.checking_provider": ("⏳ Проверяю провайдера тестовым запросом…", "⏳ Testing the provider…", "⏳ 正在测试提供商……"),
     "admin.provider_error": ("✕ Провайдер не отвечает: {error}", "✕ Provider is not responding: {error}", "✕ 提供商无响应：{error}"),
     "admin.provider_added": (
-        "✓ Провайдер <b>{label}</b> добавлен и отвечает «{answer}»\n"
-        "▸ Модель <code>{model}</code> на всех уровнях (уточнить: /setmodel)\n"
-        "▸ Сейчас первый в цепочке: {chain}",
-        "✓ Provider <b>{label}</b> added and responding “{answer}”\n"
-        "▸ Model <code>{model}</code> on all tiers (refine: /setmodel)\n"
-        "▸ Current first in chain: {chain}",
-        "✓ 已添加并测试提供商 <b>{label}</b>，回复“{answer}”\n"
-        "▸ 所有级别均使用模型 <code>{model}</code>（可通过 /setmodel 调整）\n"
-        "▸ 当前链首：{chain}",
+        "✓ Провайдер <b>{label}</b> проверен и сохранён в архиве: «{answer}»\n"
+        "▸ Модель <code>{model}</code>\n"
+        "▸ Фиксированные маршруты Flash/Neon/Carbon не изменены.",
+        "✓ Provider <b>{label}</b> tested and archived: “{answer}”\n"
+        "▸ Model <code>{model}</code>\n"
+        "▸ Fixed Flash/Neon/Carbon routes are unchanged.",
+        "✓ 已测试并归档提供商 <b>{label}</b>：“{answer}”\n"
+        "▸ 模型 <code>{model}</code>\n"
+        "▸ 固定 Flash/Neon/Carbon 路由未更改。",
     ),
     "admin.provider_missing": ("✕ Провайдер «{label}» не найден. Список: /apis", "✕ Provider “{label}” not found. List: /apis", "✕ 未找到提供商“{label}”。列表：/apis"),
-    "admin.provider_deleted": ("✓ Провайдер «{label}» удалён из пула", "✓ Provider “{label}” removed from the pool", "✓ 已从池中删除提供商“{label}”"),
-    "admin.setmodel_format": ("Формат: <code>/setmodel имя tier модель</code> (tier: flash/neon/carbon)", "Format: <code>/setmodel name tier model</code> (tier: flash/neon/carbon)", "格式：<code>/setmodel 名称 级别 模型</code>（级别：flash/neon/carbon）"),
+    "admin.provider_deleted": (
+        "✓ Провайдер «{label}» удалён из архива; фиксированные маршруты не изменены.",
+        "✓ Provider “{label}” removed from the archive; fixed routes are unchanged.",
+        "✓ 已从归档中删除提供商“{label}”；固定路由未更改。",
+    ),
+    "admin.setmodel_format": (
+        "Формат архива: <code>/setmodel имя tier модель</code> (tier: flash/neon/carbon). Фиксированные маршруты не меняются.",
+        "Archive format: <code>/setmodel name tier model</code> (tier: flash/neon/carbon). Fixed routes are unchanged.",
+        "归档格式：<code>/setmodel 名称 级别 模型</code>（级别：flash/neon/carbon）。固定路由不变。",
+    ),
     "admin.tier_invalid": ("✕ tier должен быть flash, neon или carbon", "✕ tier must be flash, neon or carbon", "✕ 级别必须为 flash、neon 或 carbon"),
-    "admin.model_updated": ("✓ {label} · {tier} → <code>{model}</code>\nМодели уровня: {models}", "✓ {label} · {tier} → <code>{model}</code>\nTier models: {models}", "✓ {label} · {tier} → <code>{model}</code>\n级别模型：{models}"),
+    "admin.model_updated": (
+        "✓ Архив {label} · {tier} → <code>{model}</code>\nМодели архива: {models}\nФиксированные маршруты не изменены.",
+        "✓ Archived {label} · {tier} → <code>{model}</code>\nArchived models: {models}\nFixed routes are unchanged.",
+        "✓ 已归档 {label} · {tier} → <code>{model}</code>\n归档模型：{models}\n固定路由未更改。",
+    ),
     "admin.delapi_format": ("Формат: <code>/delapi имя</code> (список имён: /apis)", "Format: <code>/delapi name</code> (names: /apis)", "格式：<code>/delapi 名称</code>（名称列表：/apis）"),
     "admin.invite": (
         "🎟 <b>Одноразовая ссылка-приглашение</b>\n\n<code>https://t.me/ai_gemi_superbot?start={code}</code>\n\n"
@@ -585,13 +606,16 @@ _TRANSLATIONS.update({
     ),
     "admin.addkey_format": (
         "Формат: <code>/addkey новый_ключ</code>\n"
-        "Заменяет ключ текстовой нейросети (cheapdev/Gemini) на лету, без передеплоя. "
-        "Ключ проверяется тестовым запросом.",
+        "Заменяет только ключ Neon (cheapdev) без передеплоя. Ключ проверяется "
+        "тестовым запросом к qwen4-max; при ошибке старый ключ возвращается. "
+        "Ключ CheapToken задаётся в Railway <code>CHEAPTOKEN_API_KEY</code>.",
         "Format: <code>/addkey new_key</code>\n"
-        "Hot-swaps the text AI key (cheapdev/Gemini) without redeploying. "
-        "The key is checked with a test request.",
+        "Replaces only the Neon key (cheapdev) without redeploying. It is tested "
+        "against qwen4-max; the old key is restored on failure. Set the CheapToken "
+        "key in Railway <code>CHEAPTOKEN_API_KEY</code>.",
         "格式：<code>/addkey 新密钥</code>\n"
-        "无需重新部署即可热切换文本 AI 密钥（cheapdev/Gemini）。\n会通过测试请求验证密钥。",
+        "仅更换 Neon（cheapdev）密钥，无需重新部署。将通过 qwen4-max 测试；失败时恢复旧密钥。"
+        "CheapToken 密钥请设置 Railway <code>CHEAPTOKEN_API_KEY</code>。",
     ),
     "admin.checking_key": ("⏳ Проверяю ключ тестовым запросом…", "⏳ Testing the key…", "⏳ 正在测试密钥……"),
     "admin.key_replaced": ("✓ Ключ заменён и работает. Ответ модели: «{answer}»", "✓ Key replaced and working. Model answer: “{answer}”", "✓ 密钥已替换并正常工作。模型回复：“{answer}”"),
@@ -952,8 +976,13 @@ _TRANSLATIONS.update({
 
 
 _TRANSLATIONS.update({
-    "quota.pool_title": ("🔗 <b>Пул нейросетей</b> (автопереключение при сбоях)", "🔗 <b>AI provider pool</b> (automatic failover)", "🔗 <b>AI 提供商池</b>（故障时自动切换）"),
-    "quota.priority": ("Приоритет: сверху вниз → при сбое запрос уходит ниже автоматически.", "Priority: top to bottom — on failure, the request moves down automatically.", "优先级：从上到下——失败时请求将自动转到下一个。"),
+    "quota.pool_title": ("🔗 <b>Фиксированные маршруты</b> (без fallback)", "🔗 <b>Fixed AI routes</b> (no fallback)", "🔗 <b>固定 AI 路由</b>（无备选）"),
+    "quota.archive_title": ("Архив провайдеров (не используется)", "Archived providers (inactive)", "已归档的提供商（未使用）"),
+    "quota.priority": (
+        "Каждый уровень использует ровно один маршрут. При сбое бот сообщит об ошибке, не переключая модель или провайдера.",
+        "Each tier uses exactly one route. On failure the bot reports an error without switching model or provider.",
+        "每个级别只使用一个固定路由。失败时机器人会报告错误，不会切换模型或提供商。",
+    ),
     "quota.tiers_title": ("📊 <b>Лимиты по уровням</b>", "📊 <b>Limits by tier</b>", "📊 <b>各级别限额</b>"),
     "quota.current": ("— сейчас отвечает: <b>{active}</b>", "— currently answered by: <b>{active}</b>", "——当前由 <b>{active}</b> 回答"),
     "quota.pause": (" ⏳пауза", " ⏳ paused", " ⏳ 已暂停"),
@@ -1018,7 +1047,7 @@ _TRANSLATIONS.update({
     "command.stats": ("Статистика", "Statistics", "统计"),
     "command.users": ("Список пользователей", "User list", "用户列表"),
     "command.tokens": ("Остаток токенов", "Token balance", "令牌余额"),
-    "command.apis": ("Пул нейросетей", "AI provider pool", "AI 提供商池"),
+    "command.apis": ("Фиксированные маршруты", "Fixed AI routes", "固定 AI 路由"),
     "command.keys": ("Лимиты по ключам", "Limits by key", "各密钥限额"),
     "command.tiers": ("Лимиты по уровням", "Limits by tier", "各级别限额"),
     "command.sys": ("Системный статус", "System status", "系统状态"),

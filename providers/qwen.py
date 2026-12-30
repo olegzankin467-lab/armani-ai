@@ -411,42 +411,61 @@ def _save_extra_providers(items: list[dict]) -> None:
 
 
 def provider_chain(tier: str) -> list[tuple[str, str, str, str]]:
-    """Пул (base, key, model, label) для уровня: /addapi-провайдеры → Gemini → cheapdev.
-    Один API может обслуживать несколько уровней; у каждого уровня своё имя модели."""
-    t = config.TIERS.get(tier) or config.TIERS[config.DEFAULT_TIER]
-    out: list[tuple[str, str, str, str]] = []
-    seen: set[str] = set()
-    for p in _db_extra_providers():
-        base, key, label = (p.get("base") or "").rstrip("/"), p.get("key") or "", p.get("label") or ""
-        model = (p.get("models") or {}).get(tier)
-        if base and key and model and label and label not in seen:
-            out.append((base, key, model, label))
-            seen.add(label)
-    builtin: dict[str, tuple[str, str, str]] = {}
-    if config.GEMINI_READY:
-        builtin["gemini"] = (config.GEMINI_BASE, config.GEMINI_API_KEY, t["gemini"])
-    if config.GROQ_READY:
-        builtin["groq"] = (config.GROQ_BASE, config.GROQ_API_KEY, t["groq"])
-    if config.TEXT_READY:
-        builtin["cheapdev"] = (config.TEXT_API_BASE, effective_text_key(), t["qwen"])
-    for raw in t.get("pool") or ("gemini", "groq", "cheapdev"):
-        lbl, override = raw, None
-        if "@" in raw:  # «cheapdev@qwen4-max»: та же платформа, другая модель
-            lbl, override = raw.split("@", 1)
-        if lbl in builtin and raw not in seen:
-            entry = builtin[lbl]
-            if override:
-                entry = (entry[0], entry[1], override)
-            out.append(entry + (lbl,))
-            seen.add(raw)
-    return out
+    """Return exactly one configured route for a tier, never a fallback.
+
+    Flash  → CheapToken / deepseek-v4-pro
+    Neon   → cheapdev   / qwen4-max
+    Carbon → CheapToken / claude-sonnet-5-5
+
+    A missing key deliberately produces an empty chain: the bot reports that
+    the route is unavailable instead of silently spending another provider's
+    quota or using a different model.
+    """
+    if tier == "flash":
+        route = (
+            config.CHEAPTOKEN_BASE_URL,
+            config.CHEAPTOKEN_API_KEY,
+            config.CHEAPTOKEN_FLASH_MODEL,
+            "cheaptoken",
+        )
+        ready = config.CHEAPTOKEN_READY
+    elif tier == "neon":
+        route = (
+            config.TEXT_API_BASE,
+            effective_text_key(),
+            "qwen4-max",
+            "cheapdev",
+        )
+        ready = config.TEXT_READY and bool(route[1])
+    elif tier == "carbon":
+        route = (
+            config.CHEAPTOKEN_BASE_URL,
+            config.CHEAPTOKEN_API_KEY,
+            config.CHEAPTOKEN_CARBON_MODEL,
+            "cheaptoken",
+        )
+        ready = config.CHEAPTOKEN_READY
+    else:
+        return []
+    if not ready or not all(route[:3]):
+        return []
+    return [route]
 
 
 def healthy_chain(tier: str) -> list[tuple[str, str, str, str]]:
-    """Цепочка без провайдеров на кулдауне; если на паузе все — вернуть всю (последняя надежда)."""
+    """Return the fixed route, including the same route as a last hope after cooldown.
+
+    Fixed tiers contain one route, so this never selects a different provider.
+    """
+
     chain = provider_chain(tier)
     alive = [r for r in chain if _PROV_COOLDOWN.get(r[3], 0) <= time.monotonic()]
     return alive or chain
+
+
+def _failure_action(chain: list[tuple[str, str, str, str]]) -> str:
+    """Log honestly when a fixed route has no fallback."""
+    return "пробую следующий" if len(chain) > 1 else "фиксированный маршрут недоступен"
 
 
 def route_for(tier: str) -> tuple[str, str, str]:
@@ -458,7 +477,7 @@ def route_for(tier: str) -> tuple[str, str, str]:
 
 
 def prov_fail(label: str) -> None:
-    """Провайдер упал — пауза 90с, трафик уходит к следующему."""
+    """Отметить сбой провайдера; fixed tier не получает другой маршрут."""
     _PROV_COOLDOWN[label] = time.monotonic() + 90
 
 
@@ -467,30 +486,29 @@ def prov_ok(label: str) -> None:
 
 
 def pool_status() -> str:
-    """Человеко-читаемый статус пула для /apis."""
+    """Показать фиксированные маршруты для admin /apis без секретов."""
     import html as _html
     import i18n
 
     now = time.monotonic()
-    extras = _db_extra_providers()
     lines = [i18n.t("quota.pool_title") + "\n"]
-    extra_map = {p["label"]: p for p in extras}
     for tier_id, t in config.TIERS.items():
         rows = []
-        for raw in t.get("pool") or ():
-            lbl = raw.split("@", 1)[0]
+        for _base, _key, model, lbl in provider_chain(tier_id):
             cd = _PROV_COOLDOWN.get(lbl, 0)
             mark = "⏳" if cd > now else "✓"
-            if lbl in extra_map:
-                model = (extra_map[lbl].get("models") or {}).get(tier_id) or "—"
-            elif "@" in raw:
-                model = raw.split("@", 1)[1]
-            elif lbl in t:
-                model = t[lbl]
-            else:
-                model = "—"
             rows.append(f"  {mark} {_html.escape(lbl)} · <code>{_html.escape(str(model))}</code>")
+        if not rows:
+            rows.append("  — " + i18n.t("common.key_missing"))
         lines.append(f"\n<b>{t['emoji']} {t['label']}</b> ({t['mult']}):\n" + "\n".join(rows))
+    extras = _db_extra_providers()
+    if extras:
+        lines.append("\n<b>" + i18n.t("quota.archive_title") + "</b>")
+        for p in extras:
+            label = _html.escape(str(p.get("label") or "—"))
+            models = p.get("models") or {}
+            model_text = ", ".join(f"{k}: {v}" for k, v in models.items())
+            lines.append(f"  {label} · <code>{_html.escape(model_text)}</code>")
     lines.append("\n" + i18n.t("quota.priority"))
     return "\n".join(lines)
 
@@ -687,7 +705,7 @@ async def chat(
                 # пустой ответ = провал ЭТОГО запроса → следующий провайдер
                 # (без 90с-кулдауна: часто разовый сбой модели, не всего провайдера)
                 prov_track(label, model, ok=False, err=i18n.t("provider.empty_marker"))
-                logging.warning("провайдер %s (tier=%s) вернул ПУСТОЙ ответ — пробую следующий", label, tier)
+                logging.warning("провайдер %s (tier=%s) вернул ПУСТОЙ ответ — %s", label, tier, _failure_action(chain))
                 last_err = ProviderError(i18n.t("provider.empty_response"))
                 continue
             prov_ok(label)
@@ -697,7 +715,7 @@ async def chat(
             last_err = e
             prov_fail(label)
             prov_track(label, model, ok=False, err=str(e))
-            logging.warning("провайдер %s (tier=%s) упал: %s — пробую следующий", label, tier, e)
+            logging.warning("провайдер %s (tier=%s) упал: %s — %s", label, tier, e, _failure_action(chain))
             continue
     raise last_err or ProviderError(i18n.t("provider.all_unavailable"))
 
@@ -739,7 +757,7 @@ async def chat_stream(
             if not out.strip():
                 # пустой стрим = провал ЭТОГО запроса → следующий провайдер без кулдауна
                 prov_track(label, model, ok=False, err=i18n.t("provider.empty_marker"))
-                logging.warning("провайдер %s (tier=%s) вернул ПУСТОЙ стрим — пробую следующий", label, tier)
+                logging.warning("провайдер %s (tier=%s) вернул ПУСТОЙ стрим — %s", label, tier, _failure_action(chain))
                 last_err = ProviderError(i18n.t("provider.empty_response"))
                 continue
             prov_ok(label)
@@ -749,7 +767,7 @@ async def chat_stream(
             last_err = e
             prov_fail(label)
             prov_track(label, model, ok=False, err=str(e))
-            logging.warning("провайдер %s (tier=%s) упал в стриме: %s — пробую следующий", label, tier, e)
+            logging.warning("провайдер %s (tier=%s) упал в стриме: %s — %s", label, tier, e, _failure_action(chain))
             if acc:
                 # частичный текст уже ушёл юзеру — дорисовывать поверх нельзя, нужна чистая перегенерация
                 raise ProviderError(i18n.t("provider.stream_interrupted", error=str(e))) from e
@@ -794,8 +812,6 @@ async def _vision(
         raise ProviderError(i18n.t("provider.unexpected_response", error=str(data))) from e
 
 
-_VISION_LABELS = {"gemini", "cheapdev"}  # у groq нет vision-моделей
-
 # Ответ-отписка: провайдер принял запрос, но изображение не обработал.
 # Такой ответ = ПРОВАЛ провайдера, а не готовый анализ (баг 24.12: «доступен
 # только его идентификатор» ушёл юзеру как ответ).
@@ -818,28 +834,12 @@ def _vision_blind(text: str) -> bool:
 
 
 def _vision_chain(tier: str) -> list[tuple[str, str, str, str]]:
-    """Vision-цепочка НЕ зависит от тира: gemini-flash-lite (самая живучая free-квота)
-    всегда первым, затем tier-gemini (если другая), затем cheapdev с моделью тира.
-    /addapi-провайдеры админа — как в обычном пуле, первыми. groq исключён (нет vision)."""
-    full = provider_chain(tier)
-    extras = [r for r in full if r[3] not in ("gemini", "groq", "cheapdev")]
-    t = config.TIERS.get(tier) or config.TIERS[config.DEFAULT_TIER]
-    out: list[tuple[str, str, str, str]] = list(extras)
-    if config.GEMINI_READY:
-        out.append((config.GEMINI_BASE, config.GEMINI_API_KEY, "gemini-flash-lite-latest", "gemini"))
-        tier_gem = t.get("gemini")
-        if tier_gem and tier_gem != "gemini-flash-lite-latest":
-            out.append((config.GEMINI_BASE, config.GEMINI_API_KEY, tier_gem, "gemini"))
-    if config.TEXT_READY:
-        out.append((config.TEXT_API_BASE, effective_text_key(), t.get("qwen") or config.CHEAPDEV_MODEL, "cheapdev"))
-    seen: set[tuple[str, str]] = set()
-    uniq: list[tuple[str, str, str, str]] = []
-    for r in out:
-        if (r[0], r[2]) in seen:
-            continue
-        seen.add((r[0], r[2]))
-        uniq.append(r)
-    return uniq
+    """Vision uses the same fixed tier route as text; never add a hidden fallback.
+
+    The route still sends image_url parts and supports up to four photos. Live
+    capability checks are separate from this routing regression test.
+    """
+    return provider_chain(tier)
 
 
 def _shrink_for_vision(data: bytes) -> bytes:
@@ -872,8 +872,8 @@ async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
                        images: list[bytes] | None = None) -> str:
     """Vision через пул. Устойчивость (инцидент 14:38: все маршруты разом упали):
     1) таймаут ДЕЛИТСЯ между маршрутами — зависание одного не оставляет хвост без попытки;
-    2) после неудачного прохода пауза pause_s и ВТОРОЙ ПРОХОД — поминутные квоты
-       (gemini 429) успевают обновиться; работает и для «Картинки», не только анализа.
+    2) после неудачного прохода пауза pause_s и ВТОРОЙ ПРОХОД того же фиксированного
+       маршрута — работает и для «Картинки», не только анализа; fallback не добавляется.
     Слепые отписки и пустые ответы = провал маршрута (см. _vision_blind)."""
     chain = _vision_chain(tier)
     if not chain:
@@ -914,7 +914,7 @@ async def _vision_pool(image_bytes: bytes, instruction: str, memory: str = "",
                 last_err = e
                 prov_fail(label)
                 prov_track(label, model, ok=False, err=str(e))
-                logging.warning("vision: провайдер %s упал: %s — следующий", label, e)
+                logging.warning("vision: провайдер %s упал: %s — %s", label, e, _failure_action(chain))
                 continue
     raise last_err or ProviderError(i18n.t("provider.all_unavailable"))
 
@@ -1198,8 +1198,8 @@ async def download_image(url: str) -> bytes:
 
 
 async def _director_chat(user_content: str, system: str) -> str:
-    """Вызов промпт-режиссёра через текущую платную модель cheapdev.
-    Бесплатные модели — тихим резервом, чтобы картинки не ломались при сбоях шлюза."""
+    """Вызов промпт-режиссёра через фиксированный Neon (cheapdev qwen4-max).
+    При сбое не подставляется другая модель или провайдер."""
     chain = provider_chain("neon")
     ordered = [r for r in chain if r[3] == "cheapdev"] + [r for r in chain if r[3] != "cheapdev"]
     if not ordered:
@@ -1218,7 +1218,7 @@ async def _director_chat(user_content: str, system: str) -> str:
             last_err = e
             prov_fail(label)
             prov_track(label, model, ok=False, err=str(e))
-            logging.warning("режиссёр: провайдер %s упал (%s) — следующий", label, e)
+            logging.warning("режиссёр: провайдер %s упал (%s) — %s", label, e, _failure_action(ordered))
             continue
     raise last_err or ProviderError(i18n.t("provider.director_unavailable"))
 

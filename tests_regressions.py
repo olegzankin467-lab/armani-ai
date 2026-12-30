@@ -7,6 +7,18 @@ import os
 import re
 import sys
 
+# Fixed-route regressions are hermetic: never use real provider credentials.
+# These values exist only in this test process and are not written to .env.
+os.environ.update({
+    "CHEAPTOKEN_API_KEY": "test-cheaptoken",
+    "CHEAPTOKEN_BASE_URL": "https://cheaptoken.ru/v1",
+    "CHEAPTOKEN_FLASH_MODEL": "deepseek-v4-pro",
+    "CHEAPTOKEN_CARBON_MODEL": "claude-sonnet-5-5",
+    "DASHSCOPE_API_KEY": "test-cheapdev",
+    "TEXT_API_BASE": "https://cheapdev.store/v1",
+    "CHEAPDEV_MODEL": "qwen4-max",
+})
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 FAILS: list[tuple[str, str]] = []
@@ -124,19 +136,85 @@ def search_intent():
 
 # ------------------------------------------------------------- 4. vision не висит
 def pool_full_cascade():
-    """Текущий cheapdev отдаёт только qwen4-max: старые qwen3.8-* ID дали 404.
-    Neon и Carbon используют работающую платную модель; flash по-прежнему только gemini.
-    """
-    current = "qwen4-max"
-    n = [(r[3], r[2]) for r in qwen.provider_chain("neon")]
-    assert n == [("cheapdev", current)], f"neon: ожидалась текущая платная qwen4-max: {n}"
-    c = [(r[3], r[2]) for r in qwen.provider_chain("carbon")]
-    assert c == [("cheapdev", current)], f"carbon: удалённый qwen3.8-max не должен быть в пуле: {c}"
-    f = [(r[3], r[2]) for r in qwen.provider_chain("flash")]
-    assert f == [("gemini", "gemini-flash-lite-latest")], f"flash: только gemini: {f}"
-    for tier in ("flash", "neon", "carbon"):
-        for route in qwen.provider_chain(tier):
-            assert "qwen3.8" not in route[2], f"старый ID модели остался в {tier}: {route}"
+    """Final mapping is one fixed route per tier, including vision."""
+    expected = {
+        "flash": ("cheaptoken", "deepseek-v4-pro", "https://cheaptoken.ru/v1"),
+        "neon": ("cheapdev", "qwen4-max", "https://cheapdev.store/v1"),
+        "carbon": ("cheaptoken", "claude-sonnet-5-5", "https://cheaptoken.ru/v1"),
+    }
+    for tier, (label, model, base) in expected.items():
+        chain = qwen.provider_chain(tier)
+        assert len(chain) == 1, f"{tier}: fallback must not be present: {chain}"
+        route = chain[0]
+        assert (route[3], route[2], route[0]) == (label, model, base), (tier, route)
+        assert qwen._vision_chain(tier) == chain, f"{tier}: vision changed the fixed route"
+        assert "qwen3.8" not in route[2] and "gpt" not in route[2].lower(), route
+
+    # A saved admin provider must never silently replace a fixed route.
+    original = qwen._db_extra_providers
+    qwen._db_extra_providers = lambda: [{
+        "label": "unexpected", "base": "https://unexpected.invalid/v1",
+        "key": "test-unexpected", "models": {"flash": "other", "neon": "other", "carbon": "other"},
+    }]
+    try:
+        for tier, (_label, model, _base) in expected.items():
+            assert qwen.provider_chain(tier)[0][2] == model
+        status = qwen.pool_status()
+        assert "unexpected" in status, "archived provider is not visible in /apis"
+        assert "test-unexpected" not in status, "provider key leaked into /apis"
+    finally:
+        qwen._db_extra_providers = original
+
+
+def fixed_routes_no_fallback():
+    """A failed fixed route must not call another model or provider."""
+    original_post = qwen._post_chat
+    calls = []
+
+    async def fail(base, key, payload, timeout=240, retries=1):
+        calls.append((base, payload["model"]))
+        raise qwen.ProviderError("test failure")
+
+    qwen._post_chat = fail
+    qwen._PROV_COOLDOWN.clear()
+    try:
+        for tier, model in (("flash", "deepseek-v4-pro"), ("neon", "qwen4-max"),
+                            ("carbon", "claude-sonnet-5-5")):
+            try:
+                asyncio.run(qwen.chat("test", tier=tier))
+            except qwen.ProviderError:
+                pass
+            else:
+                raise AssertionError(f"{tier}: failure was hidden")
+    finally:
+        qwen._post_chat = original_post
+        qwen._PROV_COOLDOWN.clear()
+    assert [model for _base, model in calls] == [
+        "deepseek-v4-pro", "qwen4-max", "claude-sonnet-5-5",
+    ], calls
+
+
+def fixed_vision_payload():
+    """Every fixed route can carry the same image_url vision payload."""
+    original_post = qwen._post_chat
+    seen = []
+
+    async def fake_post(base, key, payload, timeout=240, retries=1):
+        seen.append(payload)
+        return {"choices": [{"message": {"content": "image received"}}]}
+
+    qwen._post_chat = fake_post
+    try:
+        for tier in ("flash", "neon", "carbon"):
+            route = qwen.provider_chain(tier)[0]
+            result = asyncio.run(qwen._vision(route[:3], "describe", b"\x89PNG\r\n\x1a\n" + b"x" * 16))
+            assert result == "image received"
+    finally:
+        qwen._post_chat = original_post
+    assert [p["model"] for p in seen] == ["deepseek-v4-pro", "qwen4-max", "claude-sonnet-5-5"]
+    for payload in seen:
+        content = payload["messages"][-1]["content"]
+        assert any(part.get("type") == "image_url" for part in content), payload
 
 
 def model_menu_labels_and_shape():
@@ -1490,7 +1568,9 @@ ALL = [
     ("интент картинок: многострочное лого/ава", image_intent_multiline),
     ("промпт: правило 8 честное, без «переключился»", prompt_rule8_honest),
     ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
-    ("пул: полные каскады neon/carbon/flash", pool_full_cascade),
+    ("пул: фиксированные маршруты neon/carbon/flash", pool_full_cascade),
+    ("пул: сбой не вызывает fallback", fixed_routes_no_fallback),
+    ("vision: каждый fixed route получает image_url", fixed_vision_payload),
     ("меню: Flash/Neon/Carbon + широкие кнопки", model_menu_labels_and_shape),
     ("TG: память удалена, управление только в мини-апе", telegram_memory_removed),
     ("профили: username/имя/ID и постраничный запрос", profile_storage_and_users_query),

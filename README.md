@@ -48,7 +48,7 @@
 flowchart LR
     U[Пользователь] -->|Telegram| B[bot.py + handlers.py<br/>FSM, режимы, доступ]
     B --> H[(SQLite /data<br/>чаты, юзеры, заметки, токены)]
-    B -->|LLM tiers| P[providers/qwen.py<br/>ретраи, каскады, history]
+    B -->|LLM tiers| P[providers/qwen.py<br/>fixed routes, retries, history]
     B --> A[agent.py<br/>цикл 12 шагов, инструменты]
     A --> T1[run_python sandbox]
     A --> T2[web_search каскад]
@@ -80,6 +80,18 @@ python bot.py
 ```
 
 Docker (Railway/любое облако): деплой репозитория целиком, volume на `/data` (путь БД `DB_PATH`).
+
+### Фиксированные маршруты моделей
+
+| Tier | Провайдер | Модель | Настройка |
+|---|---|---|---|
+| Flash | CheapToken | `deepseek-v4-pro` | `CHEAPTOKEN_API_KEY`, `CHEAPTOKEN_BASE_URL` |
+| Neon | cheapdev | `qwen4-max` | `DASHSCOPE_API_KEY`, `TEXT_API_BASE` |
+| Carbon | CheapToken | `claude-sonnet-5-5` | `CHEAPTOKEN_API_KEY`, `CHEAPTOKEN_BASE_URL` |
+
+Каждый tier имеет ровно один активный маршрут и не переключается на другой провайдер или модель при ошибке. vision использует тот же route. Администратор может проверить актуальные маршруты командой `/apis`; ключи в ответе не показываются.
+
+Для CheapToken нужен новый ключ после ротации засвеченного: добавь его в Railway как secret `CHEAPTOKEN_API_KEY`, не коммитай и не публикуй в чате. Подробная проверка и ограничения audio/video записаны в `REGRESSIONS.md` (урок 33).
 
 ## Скриншоты
 

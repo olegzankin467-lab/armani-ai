@@ -18,14 +18,23 @@ TEXT_API_BASE: str = (
 CHEAPDEV_MODEL: str = os.getenv("CHEAPDEV_MODEL", "qwen4-max").strip()
 TEXT_MODEL: str = os.getenv("TEXT_MODEL", CHEAPDEV_MODEL).strip()
 
-# --- Gemini (опционально): если задан ключ — уровни моделей идут через Gemini ---
-GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_BASE: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+# --- Voice transcription only (not a text-tier provider) ---
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_READY: bool = bool(GROQ_API_KEY)
 GROQ_BASE: str = "https://api.groq.com/openai/v1"
-GEMINI_READY: bool = bool(GEMINI_API_KEY)
 
+# --- CheapToken: строгие маршруты для Flash/Carbon ---
+CHEAPTOKEN_API_KEY: str = os.getenv("CHEAPTOKEN_API_KEY", "").strip()
+CHEAPTOKEN_BASE_URL: str = os.getenv(
+    "CHEAPTOKEN_BASE_URL", "https://cheaptoken.ru/v1"
+).rstrip("/")
+CHEAPTOKEN_FLASH_MODEL: str = os.getenv(
+    "CHEAPTOKEN_FLASH_MODEL", "deepseek-v4-pro"
+).strip()
+CHEAPTOKEN_CARBON_MODEL: str = os.getenv(
+    "CHEAPTOKEN_CARBON_MODEL", "claude-sonnet-5-5"
+).strip()
+CHEAPTOKEN_READY: bool = bool(CHEAPTOKEN_API_KEY)
 # --- Уровни моделей (пользователь сам выбирает, сколько токенов потратить) ---
 TIERS: dict = {
     "flash": {
@@ -34,10 +43,9 @@ TIERS: dict = {
         "desc": "быстрый — для повседневных вопросов",
         "mult": "×1",
         "qwen": CHEAPDEV_MODEL,
-        "gemini": "gemini-flash-lite-latest",
-        "groq": "qwen/qwen3.8-27b",
-        # решение 27.12: только Gemini (без бесплатных резервов)
-        "pool": ["gemini"],
+        "cheaptoken": CHEAPTOKEN_FLASH_MODEL,
+        # Final fixed route: CheapToken DeepSeek V4 Pro, no fallback.
+        "pool": ["cheaptoken"],
     },
     "neon": {
         "label": "Neon",
@@ -46,25 +54,21 @@ TIERS: dict = {
         "mult": "×2",
         # В пользовательском выборе моделей коэффициент не показываем.
         "menu_mult": "",
-        # Текущая платная модель cheapdev; бесплатных резервов по решению пользователя нет.
-        "qwen": CHEAPDEV_MODEL,
-        "gemini": "gemini-flash-latest",
-        "groq": "qwen/qwen3.8-27b",
+        # Final fixed route: cheapdev Qwen 4 Max, no fallback.
+        "qwen": "qwen4-max",
         "pool": ["cheapdev"],
     },
     "carbon": {
         "label": "Carbon",
         "emoji": "🔒",
-        "desc": "максимальное качество и глубокие рассуждения",
+        "desc": "универсальный супер-агент: текст, анализ, инструменты и код",
         "mult": "×9",
         # Пароль запрашивается при выборе Carbon; коэффициент в меню не показываем.
         "menu_mult": "",
-        # cheapdev сейчас отдаёт только qwen4-max; удалённый qwen3.8-max убрали,
-        # иначе каждый запрос начинался с 404 и терял время.
+        # Final fixed route: CheapToken Claude Sonnet 5.5, no fallback.
         "qwen": CHEAPDEV_MODEL,
-        "gemini": "gemini-pro-latest",
-        "groq": "openai/gpt-oss-120b",
-        "pool": ["cheapdev"],
+        "cheaptoken": CHEAPTOKEN_CARBON_MODEL,
+        "pool": ["cheaptoken"],
     },
 }
 DEFAULT_TIER: str = "flash"
