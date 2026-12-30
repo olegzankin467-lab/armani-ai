@@ -16,11 +16,16 @@ a push as successful without it.
 | Flash | CheapToken | `deepseek-v4-pro` | `https://cheaptoken.ru/v1` |
 | Neon | cheapdev | `qwen4-max` | `https://cheapdev.ru/v1` |
 | Carbon | CheapToken | `grok-4.7` | `https://cheaptoken.ru/v1` |
+| Agent (orchestrator only) | CheapDev | `gpt-6.1-terra` | `https://cheapdev.ru/v1` |
 
 - Carbon uses `grok-4.7` with `reasoning_effort="xhigh"` and at most eight
-  previous messages in text, streaming, vision, image-direction and agent
-  requests. `xhigh` increases reasoning depth and may increase token usage.
+  previous messages in text, streaming, vision and image-direction requests.
+  `xhigh` increases reasoning depth and may increase token usage.
   Flash/Neon routes and history behavior are unchanged.
+- The agent orchestrator uses only its dedicated CheapDev/Terra route, with an
+  independent eight-message history cap. It never selects Flash, Neon, Carbon,
+  Grok or Claude and has no fallback to another model or provider. Tool-free
+  finalization stays on that same Terra route.
 - `provider_chain(tier)` returns exactly one configured route or an empty list.
   A missing key/model/base never selects another provider or model.
 - `healthy_chain` may retry the **same** fixed route after a cooldown. It must
@@ -28,9 +33,10 @@ a push as successful without it.
 - Empty output, malformed output, blind vision output and transport failures
   are errors, not successful answers. Do not restore the old cascades from
   lessons 10–12, 15, 25 or 27.
-- Existing hard-task escalation is a deliberate **pre-request tier selection**,
-  not an error fallback. Once Carbon is selected, only its fixed route is used.
-  Do not change this into a provider cascade.
+- Existing hard-task escalation for ordinary text/chat is a deliberate
+  **pre-request tier selection**, not an error fallback. Once Carbon is selected,
+  only its fixed route is used. Agent mode is separate and always uses its Terra
+  route. Do not change either behavior into a provider cascade.
 - Admin `/addkey` tests the exact fixed model before saving. `/addapi` entries
   are archive/display data only; `/apis` never exposes keys. `/setmodel` does
   not change provider or model mapping.
@@ -117,7 +123,7 @@ a push as successful without it.
 | 30 | Admin user listing, profile storage and access controls remain covered. |
 | 31 | Russian fallback, per-user localization and case-insensitive commands remain covered. |
 | 32 | Auto-memory is available to the current turn through a row reread. |
-| 33 | Fixed routes, Carbon media reader/executor, Carbon agent and tool-free finalization are the binding architecture. |
+| 33 | Fixed user tiers, Carbon media reader/executor, the dedicated Terra agent and tool-free agent finalization are the binding architecture. |
 
 ## 6. New audit fixes and their regressions
 
@@ -132,15 +138,17 @@ a push as successful without it.
   `vision_two_pass` — no hidden fallback; retry only the same fixed route.
 - `answer_format_contract_all_languages` — one disciplined format contract in
   RU/EN/ZH for chat, media executor and agent.
+- `agent_terra_tool_cycle` — a Terra tool call executes locally and the same
+  route returns the final answer.
 - `agent_retry_uses_same_fixed_route` and
   `agent_malformed_response_forced_final` — agent retry/finalization stays on
-  Carbon and finalization has no tools.
+  the dedicated Terra route and finalization has no tools.
 - `provider_transport_errors_are_wrapped` — invalid JSON and stream network
   failures become honest `ProviderError` instances.
 
 ## 7. Verification status
 
-The hermetic regression suite contains 84 tests and is the deployment gate.
+The hermetic regression suite contains 85 tests and is the deployment gate.
 Earlier live probes confirmed canonical CheapDev text/vision, CheapToken text,
 Carbon media reader, Flash/Neon/Carbon media executors, synthetic media
 preprocessing and Groq STT. The Carbon/Grok route, xhigh reasoning setting and

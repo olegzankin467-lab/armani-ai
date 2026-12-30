@@ -23,6 +23,7 @@ from agent_prompts import SYSTEM_EN, SYSTEM_ZH
 log = logging.getLogger("agent")
 
 MAX_STEPS = 16  # предохранитель цикла
+AGENT_HISTORY_LIMIT = 8  # только для оркестратора; Carbon history не меняем
 
 
 # ================================================================== ИНСТРУМЕНТЫ
@@ -858,11 +859,10 @@ def _answer_language_instruction() -> str:
 
 
 async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -> tuple[str, list[str]]:
-    """Run the universal agent on Carbon, preserving the caller's language.
+    """Run the agent orchestrator on its dedicated Terra route.
 
-    ``tier`` remains in the public signature for compatibility, but agent mode
-    must not silently become a Flash/Neon text request: tools, OCR, reasoning
-    and coding are Carbon capabilities.
+    ``tier`` remains in the public signature for compatibility with Telegram
+    handlers, but it never selects Flash, Neon, Carbon, Grok or Claude here.
     """
     try:
         saved = db.get_user_language(user_id)
@@ -870,14 +870,13 @@ async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -
         saved = None
     language = i18n.normalize(saved or i18n.current_language())
     with i18n.use_language(language):
-        return await _run_agent(prompt, history, "carbon", user_id)
+        return await _run_agent(prompt, history, "agent", user_id)
 
 
 async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -> tuple[str, list[str]]:
     """Агентный цикл. Возвращает (финальный ответ, лог шагов для показа)."""
     set_context(asyncio.get_running_loop(), user_id)
     from providers.qwen import (
-        CARBON_HISTORY_LIMIT,
         _request_payload,
         healthy_chain,
         note_ratelimit,
@@ -896,7 +895,7 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
         [{"role": "system", "content": system_full}]
         + [
             {"role": h["role"], "content": (h.get("content") or "")[:800]}
-            for h in (history[-CARBON_HISTORY_LIMIT:] if history else [])
+            for h in (history[-AGENT_HISTORY_LIMIT:] if history else [])
         ]
         + [{"role": "user", "content": prompt}]
     )
@@ -936,9 +935,9 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
                     log.warning("API exception (шаг %s, попытка %s): %s", step, attempt, e)
                 await asyncio.sleep(6)
             if data is None:
-                # Carbon has one fixed route. Never switch to a different model
-                # or provider after a gateway failure; finalization below uses
-                # this same route and never tools.
+                # The selected agent route has one fixed model. Never switch
+                # to another model/provider after a gateway failure; finalization
+                # below uses this same route and never tools.
                 prov_fail(prov_label)
                 prov_track(prov_label, model, ok=False, err=i18n.t("agent.no_response"))
                 break

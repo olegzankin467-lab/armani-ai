@@ -1485,12 +1485,11 @@ async def _run_text_task(message: Message, status: Message, prompt: str, mode: s
 
 
 async def _run_agent_task(message: Message, status: Message, prompt: str, tier: str, label: str, uid: int | None = None):
-    """Полный агентный цикл: задача -> шаги -> финал. ВСЁ со страховками.
-    Агентные задачи сложные по определению — эскалация на carbon."""
+    """Полный агентный цикл: задача -> шаги -> финал на отдельном Terra-маршруте."""
     uid = uid or message.from_user.id
     language = _language_for(uid) or i18n.current_language()
-    # Agent mode is Carbon by definition, including short tool/coding requests.
-    tier = "carbon"
+    # Agent mode has its own route; user Flash/Neon/Carbon selections stay intact.
+    tier = "agent"
     snap = _ws_snapshot(uid)
     try:
         result, steps = await run_with_eta(

@@ -1847,8 +1847,8 @@ def miniapp_language_routes():
     asyncio.run(scenario())
 
 
-def agent_mode_forces_carbon():
-    """Agent mode is always the universal Carbon route, even for short prompts."""
+def agent_mode_uses_terra():
+    """Agent mode uses only its dedicated Terra route, not user tiers."""
     import agent as agent_mod
 
     old_run = agent_mod._run_agent
@@ -1864,23 +1864,94 @@ def agent_mode_forces_carbon():
     try:
         result = asyncio.run(agent_mod.run_agent("short tool request", [], "flash", UID))
         assert result == ("ok", [])
-        assert seen == ["carbon"], seen
+        assert seen == ["agent"], seen
+        route = qwen.provider_chain("agent")
+        assert len(route) == 1, route
+        assert route[0][0] == "https://cheapdev.ru/v1", route
+        assert route[0][2] == "gpt-6.1-terra", route
+        assert route[0][3] == "cheapdev-agent", route
+        assert qwen.provider_chain("flash")[0][2] == "deepseek-v4-pro"
+        assert qwen.provider_chain("neon")[0][2] == "qwen4-max"
+        assert qwen.provider_chain("carbon")[0][2] == "grok-4.7"
         assert agent_mod._t_calc("6*7", {}) == "42"
     finally:
         agent_mod._run_agent = old_run
         agent_mod.db.get_user_language = old_language
 
 
+def agent_terra_tool_cycle():
+    """Terra tool call executes locally, then the same route returns the answer."""
+    import agent as agent_mod
+    from unittest.mock import patch
+
+    terra = ("https://agent.invalid/v1", "agent-key", "gpt-6.1-terra", "cheapdev-agent")
+    calls = []
+
+    class Response:
+        status_code = 200
+        text = "synthetic"
+        headers = {}
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json, headers, **kwargs):
+            calls.append((url, json))
+            if len(calls) == 1:
+                return Response({"choices": [{"message": {
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{
+                        "id": "call-1", "type": "function",
+                        "function": {"name": "calculate", "arguments": '{"expr":"6*7"}'},
+                    }],
+                }}]})
+            return Response({"choices": [{"message": {"content": "AGENT_OK"}}]})
+
+    old_cooldown = qwen._PROV_COOLDOWN.copy()
+    with (
+        patch.object(agent_mod.httpx, "AsyncClient", Client),
+        patch.object(agent_mod.db, "get_memory", return_value=""),
+        patch.object(qwen, "healthy_chain", return_value=[terra]),
+    ):
+        qwen._PROV_COOLDOWN.clear()
+        try:
+            result, steps = asyncio.run(agent_mod._run_agent("calculate", [], "agent", UID))
+        finally:
+            qwen._PROV_COOLDOWN.clear()
+            qwen._PROV_COOLDOWN.update(old_cooldown)
+
+    assert result == "AGENT_OK", result
+    assert len(calls) == 2, calls
+    assert all(url == "https://agent.invalid/v1/chat/completions" for url, _ in calls)
+    assert all(payload["model"] == "gpt-6.1-terra" for _, payload in calls)
+    assert all("tools" in payload for _, payload in calls)
+    tool_messages = [m for m in calls[1][1]["messages"] if m.get("role") == "tool"]
+    assert tool_messages == [{"role": "tool", "tool_call_id": "call-1", "content": "42"}], tool_messages
+    assert steps and "42" in steps[-1], steps
+
+
 def agent_fixed_route_finalization():
-    """A failed Carbon call never falls through; finalization has no tools."""
+    """A failed Terra agent call never falls through; finalization has no tools."""
     import agent as agent_mod
 
     old_client = agent_mod.httpx.AsyncClient
     old_healthy = qwen.healthy_chain
     old_memory = agent_mod.db.get_memory
     old_cooldown = qwen._PROV_COOLDOWN.copy()
-    carbon = ("https://cheaptoken.ru/v1", "test-carbon", "grok-4.7", "cheaptoken")
-    flash = ("https://cheaptoken.ru/v1", "test-flash", "deepseek-v4-pro", "cheaptoken")
+    terra = ("https://cheapdev.ru/v1", "test-agent", "gpt-6.1-terra", "cheapdev-agent")
     calls = []
 
     class Response:
@@ -1910,11 +1981,11 @@ def agent_fixed_route_finalization():
             return Response(200, {"choices": [{"message": {"content": "FINAL"}}]})
 
     agent_mod.httpx.AsyncClient = Client
-    qwen.healthy_chain = lambda tier: [carbon, flash]
+    qwen.healthy_chain = lambda tier: [terra]
     agent_mod.db.get_memory = lambda uid: ""
     try:
         history = [{"role": "user", "content": str(i)} for i in range(12)]
-        result, steps = asyncio.run(agent_mod._run_agent("test", history, "carbon", UID))
+        result, steps = asyncio.run(agent_mod._run_agent("test", history, "agent", UID))
     finally:
         agent_mod.httpx.AsyncClient = old_client
         qwen.healthy_chain = old_healthy
@@ -1924,9 +1995,9 @@ def agent_fixed_route_finalization():
 
     assert result == "FINAL", result
     assert len(calls) == 2, calls
-    assert all(url == "https://cheaptoken.ru/v1/chat/completions" for url, _ in calls)
-    assert all(payload["model"] == "grok-4.7" for _, payload in calls)
-    assert all(payload.get("reasoning_effort") == "xhigh" for _, payload in calls)
+    assert all(url == "https://cheapdev.ru/v1/chat/completions" for url, _ in calls)
+    assert all(payload["model"] == "gpt-6.1-terra" for _, payload in calls)
+    assert all("reasoning_effort" not in payload for _, payload in calls)
     assert "tools" in calls[0][1] and "tools" not in calls[1][1]
     assert len(calls[0][1]["messages"]) == 10, calls[0][1]["messages"]
     assert [m["content"] for m in calls[0][1]["messages"][1:-1]] == [str(i) for i in range(4, 12)]
@@ -2105,11 +2176,11 @@ def answer_quality_contract_all_languages():
 
 
 def agent_retry_uses_same_fixed_route():
-    """A transient agent gateway failure retries Carbon, never Flash/Neon."""
+    """A transient agent gateway failure retries only the same Terra route."""
     import agent as agent_mod
     from unittest.mock import patch
 
-    carbon = ("https://carbon.invalid/v1", "carbon-key", "grok-4.7", "cheaptoken")
+    terra = ("https://agent.invalid/v1", "agent-key", "gpt-6.1-terra", "cheapdev-agent")
     calls = []
 
     class Response:
@@ -2146,27 +2217,27 @@ def agent_retry_uses_same_fixed_route():
         patch.object(agent_mod.httpx, "AsyncClient", Client),
         patch.object(agent_mod.asyncio, "sleep", new=no_sleep),
         patch.object(agent_mod.db, "get_memory", return_value=""),
-        patch.object(qwen, "healthy_chain", return_value=[carbon]),
+        patch.object(qwen, "healthy_chain", return_value=[terra]),
     ):
         qwen._PROV_COOLDOWN.clear()
         try:
-            result, _steps = asyncio.run(agent_mod._run_agent("test", [], "carbon", UID))
+            result, _steps = asyncio.run(agent_mod._run_agent("test", [], "agent", UID))
         finally:
             qwen._PROV_COOLDOWN.clear()
             qwen._PROV_COOLDOWN.update(old_cooldown)
     assert result == "RETRY OK", result
     assert len(calls) == 2, calls
-    assert all(url == "https://carbon.invalid/v1/chat/completions" for url, _ in calls)
-    assert all(payload["model"] == "grok-4.7" for _, payload in calls)
-    assert all(payload.get("reasoning_effort") == "xhigh" for _, payload in calls)
+    assert all(url == "https://agent.invalid/v1/chat/completions" for url, _ in calls)
+    assert all(payload["model"] == "gpt-6.1-terra" for _, payload in calls)
+    assert all("reasoning_effort" not in payload for _, payload in calls)
 
 
 def agent_malformed_response_forced_final():
-    """Malformed tool response reaches tool-free finalization on the same route."""
+    """Malformed tool response reaches tool-free finalization on the same Terra route."""
     import agent as agent_mod
     from unittest.mock import patch
 
-    carbon = ("https://carbon.invalid/v1", "carbon-key", "grok-4.7", "cheaptoken")
+    terra = ("https://agent.invalid/v1", "agent-key", "gpt-6.1-terra", "cheapdev-agent")
     calls = []
 
     class Response:
@@ -2203,19 +2274,19 @@ def agent_malformed_response_forced_final():
         patch.object(agent_mod.httpx, "AsyncClient", Client),
         patch.object(agent_mod.asyncio, "sleep", new=no_sleep),
         patch.object(agent_mod.db, "get_memory", return_value=""),
-        patch.object(qwen, "healthy_chain", return_value=[carbon]),
+        patch.object(qwen, "healthy_chain", return_value=[terra]),
     ):
         qwen._PROV_COOLDOWN.clear()
         try:
-            result, _steps = asyncio.run(agent_mod._run_agent("test", [], "carbon", UID))
+            result, _steps = asyncio.run(agent_mod._run_agent("test", [], "agent", UID))
         finally:
             qwen._PROV_COOLDOWN.clear()
             qwen._PROV_COOLDOWN.update(old_cooldown)
     assert result == "FORCED OK", result
     assert len(calls) == 2, calls
     assert "tools" in calls[0][1] and "tools" not in calls[1][1]
-    assert all(payload["model"] == "grok-4.7" for _, payload in calls)
-    assert all(payload.get("reasoning_effort") == "xhigh" for _, payload in calls)
+    assert all(payload["model"] == "gpt-6.1-terra" for _, payload in calls)
+    assert all("reasoning_effort" not in payload for _, payload in calls)
 
 
 def provider_transport_errors_are_wrapped():
@@ -2295,7 +2366,8 @@ ALL = [
     ("Carbon: Grok xhigh reasoning + bounded history", carbon_grok_request_controls),
     ("admin: ключи работают без env readiness", fixed_route_admin_key_overrides),
     ("admin: /addkey fixed routes + redaction", admin_addkey_fixed_keys),
-    ("agent: mode always uses Carbon", agent_mode_forces_carbon),
+    ("agent: dedicated Terra route, user tiers unchanged", agent_mode_uses_terra),
+    ("agent: Terra tool call and final answer", agent_terra_tool_cycle),
     ("agent: no fallback + tool-free finalization", agent_fixed_route_finalization),
     ("media: executor получает текст без image_url", media_executor_has_no_image_payload),
     ("меню: Flash/Neon/Carbon + широкие кнопки", model_menu_labels_and_shape),
@@ -2360,8 +2432,8 @@ ALL = [
     ("формат: единый контракт во всех языках", answer_format_contract_all_languages),
     ("качество: грамотный аккуратный ответ во всех языках", answer_quality_contract_all_languages),
     ("формат: удаление лишних пробелов перед переводом строки", answer_trailing_whitespace_cleanup),
-    ("агент: retry остаётся на Carbon", agent_retry_uses_same_fixed_route),
-    ("агент: malformed response -> tool-free final", agent_malformed_response_forced_final),
+    ("агент: retry остаётся на Terra", agent_retry_uses_same_fixed_route),
+    ("агент: malformed response -> tool-free Terra final", agent_malformed_response_forced_final),
     ("провайдер: JSON и stream errors обёрнуты", provider_transport_errors_are_wrapped),
 ]
 

@@ -20,6 +20,10 @@ TEXT_API_BASE: str = (
 CHEAPDEV_MODEL: str = "qwen4-max"
 TEXT_MODEL: str = CHEAPDEV_MODEL
 
+# --- Agent orchestrator: dedicated CheapDev route, independent of user tiers ---
+AGENT_MODEL: str = "gpt-6.1-terra"
+AGENT_BASE_URL: str = "https://cheapdev.ru/v1"
+
 # --- Voice transcription only (not a text-tier provider) ---
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_READY: bool = bool(GROQ_API_KEY)

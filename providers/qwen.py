@@ -470,6 +470,14 @@ def fixed_route(tier: str) -> tuple[str, str, str, str] | None:
             "qwen4-max",
             "cheapdev",
         )
+    if tier == "agent":
+        # Dedicated orchestrator route. It never changes Flash/Neon/Carbon.
+        return (
+            config.AGENT_BASE_URL,
+            effective_text_key(),
+            config.AGENT_MODEL,
+            "cheapdev-agent",
+        )
     return None
 
 
