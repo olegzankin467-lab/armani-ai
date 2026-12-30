@@ -423,6 +423,10 @@ def _md_to_html(plain: str) -> str:
 
     s, frac_tokens = _fractions_stash(plain, "telegram")
     s = MD_CODE.sub(_stash("code"), s)
+    # Models sometimes emit Markdown hard-break spaces before a newline.
+    # They are invisible clutter in Telegram, not meaningful formatting.
+    s = re.sub(r"[ \t]+(?=\n)", "", s)
+    s = re.sub(r"[ \t]+$", "", s)
     s = _math_to_unicode(s)
     s = MD_HEAD.sub(_stash("b"), s)
     s = MD_BOLD.sub(_stash("b"), s)

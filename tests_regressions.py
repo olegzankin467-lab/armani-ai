@@ -2024,6 +2024,19 @@ def answer_format_contract_all_languages():
             assert i18n.t("agent.answer_format", language) in agent_mod._system_prompt()
 
 
+def answer_trailing_whitespace_cleanup():
+    """Markdown hard-break spaces are removed without changing code blocks."""
+    import handlers
+
+    rendered = handlers.split_llm_answer("1. Выполнено  \n2. Результат: 42\t\n")[0]
+    assert "  \n" not in rendered
+    assert "\t\n" not in rendered
+    assert "1. Выполнено\n2. Результат: 42" in rendered
+
+    code = handlers.split_llm_answer("```python\nx = 1  \ny = 2\n```")[0]
+    assert "x = 1  \ny = 2" in code
+
+
 def answer_quality_contract_all_languages():
     """Provider and agent prompts require clean, clear, non-repetitive answers."""
     import i18n
@@ -2295,6 +2308,7 @@ ALL = [
     ("панель: plain user text и cursor при переключении", panel_messages_plain_and_cursor),
     ("формат: единый контракт во всех языках", answer_format_contract_all_languages),
     ("качество: грамотный аккуратный ответ во всех языках", answer_quality_contract_all_languages),
+    ("формат: удаление лишних пробелов перед переводом строки", answer_trailing_whitespace_cleanup),
     ("агент: retry остаётся на Carbon", agent_retry_uses_same_fixed_route),
     ("агент: malformed response -> tool-free final", agent_malformed_response_forced_final),
     ("провайдер: JSON и stream errors обёрнуты", provider_transport_errors_are_wrapped),
