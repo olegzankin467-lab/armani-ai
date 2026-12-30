@@ -88,16 +88,16 @@ Docker (Railway/любое облако): деплой репозитория ц
 | Tier | Провайдер | Модель | Настройка |
 |---|---|---|---|
 | Flash | CheapToken | `deepseek-v4-pro` | `CHEAPTOKEN_API_KEY`, `CHEAPTOKEN_BASE_URL` |
-| Neon | cheapdev | `qwen4-max` | `DASHSCOPE_API_KEY`, `TEXT_API_BASE` |
+| Neon | cheapdev | `qwen4-max` | `CHEAPDEV_API_KEY` (или legacy `DASHSCOPE_API_KEY`), `TEXT_API_BASE=https://cheapdev.ru/v1` |
 | Carbon | CheapToken | `claude-sonnet-5-5` | `CHEAPTOKEN_API_KEY`, `CHEAPTOKEN_BASE_URL` |
 
-Каждый текстовый tier имеет ровно один активный маршрут и не переключается на другой провайдер или модель при ошибке. Администратор может проверить актуальные маршруты командой `/apis`; ключи в ответе не показываются.
+Каждый текстовый tier имеет ровно один активный маршрут и не переключается на другой провайдер или модель при ошибке. Режим **Agent** всегда использует Carbon для текста, рассуждений, OCR, инструментов и кода. Администратор может проверить актуальные маршруты командой `/apis`; ключи в ответе не показываются.
 
-Vision для Flash/Neon использует явный двухступенчатый pipeline: **Carbon reader читает изображение/кадры, затем выбранный tier отвечает по описанию**. Carbon vision отвечает напрямую. Это не скрытый fallback, а отдельный media pipeline; DeepSeek text/stream не получает изображения.
+Vision для Flash/Neon использует явный двухступенчатый pipeline: **Carbon reader читает изображение/кадры, затем выбранный tier отвечает по описанию**. Carbon vision, OCR и image-prompt director отвечают напрямую через Carbon. Это не скрытый fallback, а отдельный media pipeline; DeepSeek text/stream не получает изображения.
 
 Аудио распознаётся отдельным Groq Whisper. Видео preprocessing (`media.py`, `imageio-ffmpeg`) извлекает до 4 кадров и WAV audio-track, после чего применяется тот же Carbon reader → executor pipeline. Для видео действуют ограничения 50 МБ / 5 минут; неподдерживаемый файл получает честную ошибку.
 
-Для CheapToken нужен новый ключ после ротации засвеченного: добавь его в Railway как secret `CHEAPTOKEN_API_KEY`, не коммитай и не публикуй в чате. Подробная проверка и ограничения audio/video записаны в `REGRESSIONS.md` (урок 33).
+`/addkey ключ [neon|cheaptoken]` проверяет существующий ключ и сохраняет его только после успеха; провайдеры и модели не меняются. Ключи не коммить и не публикуй в чате. Если ключ был засвечен, ротация остаётся рекомендацией безопасности. Подробная проверка и ограничения audio/video записаны в `REGRESSIONS.md` (урок 33).
 
 ## Скриншоты
 

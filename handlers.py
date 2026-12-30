@@ -1409,7 +1409,8 @@ async def _run_agent_task(message: Message, status: Message, prompt: str, tier: 
     Агентные задачи сложные по определению — эскалация на carbon."""
     uid = uid or message.from_user.id
     language = _language_for(uid) or i18n.current_language()
-    tier = _escalate_tier(prompt, tier)
+    # Agent mode is Carbon by definition, including short tool/coding requests.
+    tier = "carbon"
     snap = _ws_snapshot(uid)
     try:
         result, steps = await run_with_eta(
@@ -2208,6 +2209,36 @@ async def adm_apis(message: Message):
     await message.answer(pool_status())
 
 
+def _redact_admin_text(text: str, *secrets: str) -> str:
+    """Keep provider errors and model answers from echoing credentials."""
+    result = str(text)
+    for secret in secrets:
+        if secret:
+            result = result.replace(secret, "[redacted]")
+    return result
+
+
+async def _test_admin_key(base: str, model: str, key: str, language: str) -> str:
+    """Test one exact fixed model without changing the active route."""
+    async with httpx.AsyncClient(timeout=45) as client:
+        response = await client.post(
+            f"{base}/chat/completions",
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": _tr("admin.key_test_prompt", language)}],
+                "max_tokens": 32,
+            },
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        )
+    if response.status_code != 200:
+        raise RuntimeError(f"HTTP {response.status_code}: {response.text[:120]}")
+    data = response.json()
+    answer = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+    if not str(answer).strip():
+        raise RuntimeError("empty response")
+    return str(answer)
+
+
 @router.message(Command("addapi", ignore_case=True))
 async def adm_addapi(message: Message):
     """Проверить и сохранить провайдера в архиве.
@@ -2217,7 +2248,6 @@ async def adm_addapi(message: Message):
     if not _admin(message):
         return
     language = _language_for(message.from_user.id)
-    import json as _json
     import httpx as _httpx
     from urllib.parse import urlparse as _urlparse
     from providers.qwen import _db_extra_providers, _save_extra_providers
@@ -2227,8 +2257,9 @@ async def adm_addapi(message: Message):
         await message.answer(_tr("admin.addapi_format", language))
         return
     base, key, model = parts[1].rstrip("/"), parts[2], parts[3]
-    label = parts[4] if len(parts) == 5 else _urlparse(base).netloc.split(".")[0]
-    if not base.startswith("http"):
+    parsed = _urlparse(base)
+    label = parts[4] if len(parts) == 5 else parsed.netloc.split(".")[0]
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
         await message.answer(_tr("admin.base_invalid", language))
         return
     status: Message = await message.answer(_tr("admin.checking_provider", language))
@@ -2244,7 +2275,8 @@ async def adm_addapi(message: Message):
         answer = (r.json().get("choices") or [{}])[0].get("message", {}).get("content", "")
     except Exception as e:
         await status.edit_text(_tr(
-            "admin.provider_error", language, error=html.escape(str(e)[:180])
+            "admin.provider_error", language,
+            error=html.escape(_redact_admin_text(e, key)[:180]),
         ))
         return
     extras = [p_ for p_ in _db_extra_providers() if p_["label"] != label]
@@ -2253,7 +2285,8 @@ async def adm_addapi(message: Message):
     _save_extra_providers(extras)
     await status.edit_text(_tr(
         "admin.provider_added", language,
-        label=html.escape(label), answer=html.escape(str(answer)[:40]),
+        label=html.escape(label),
+        answer=html.escape(_redact_admin_text(answer, key)[:40]),
         model=html.escape(model),
     ))
 
@@ -2932,41 +2965,58 @@ async def adm_who(message: Message):
 
 @router.message(Command("addkey", ignore_case=True))
 async def adm_addkey(message: Message):
+    """Hot-swap a key for a fixed provider, never a fixed model/route.
+
+    /addkey KEY [neon|cheaptoken]. The historical one-argument form defaults
+    to Neon, except for the known sk-ct- CheapToken prefix. flash/carbon are
+    accepted as aliases for the shared CheapToken key.
+    """
     if not _admin(message):
         return
     language = _language_for(message.from_user.id)
+    from providers.qwen import fixed_route
+
     parts = (message.text or "").split()
-    if len(parts) != 2 or len(parts[1]) < 8:
+    if len(parts) not in (2, 3) or len(parts[1]) < 8:
         await message.answer(_tr("admin.addkey_format", language))
         return
     new_key = parts[1]
-    if new_key.startswith("sk-ct-"):
-        await message.answer(_tr("admin.fixed_routes", language))
+    target = parts[2].lower() if len(parts) == 3 else (
+        "cheaptoken" if new_key.startswith("sk-ct-") else "neon"
+    )
+    target = {
+        "flash": "cheaptoken", "carbon": "cheaptoken", "ct": "cheaptoken",
+        "cheapdev": "neon",
+    }.get(target, target)
+    if target not in ("neon", "cheaptoken"):
+        await message.answer(_tr("admin.addkey_format", language))
         return
+
+    route_tiers = ("flash", "carbon") if target == "cheaptoken" else ("neon",)
+    setting = "cheaptoken_api_key" if target == "cheaptoken" else "text_api_key"
     status: Message = await message.answer(_tr("admin.checking_key", language))
-    old = effective_text_key()
     try:
-        import db as _db
-
-        _db.admin_set_setting("text_api_key", new_key)
-        result = await chat(
-            _tr("admin.key_test_prompt", language),
-            mode="text", memory="", history=None, tier="neon",
-        )
-        await status.edit_text(_tr(
-            "admin.key_replaced", language, answer=html.escape(result[:50])
-        ))
+        answers = []
+        for tier in route_tiers:
+            route = fixed_route(tier)
+            if route is None or not route[0] or not route[2]:
+                raise ProviderNotConfigured()
+            base, _old_key, model, _label = route
+            # Test before writing: a bad key can never temporarily displace the
+            # working key, and a failed attempt needs no destructive rollback.
+            answers.append(await _test_admin_key(base, model, new_key, language))
+        db.admin_set_setting(setting, new_key)
     except Exception as e:
-        # откат на старый ключ
-        try:
-            import db as _db
-
-            _db.admin_set_setting("text_api_key", old)
-        except Exception:
-            pass
         await status.edit_text(_tr(
-            "admin.key_failed", language, error=html.escape(str(e)[:120])
+            "admin.key_failed", language,
+            error=html.escape(_redact_admin_text(e, new_key)[:120]),
         ))
+        return
+    answer = _redact_admin_text(" | ".join(answers), new_key)
+    await status.edit_text(_tr(
+        "admin.key_replaced_fixed", language, target=target,
+        answer=html.escape(answer[:80]),
+    ))
 
 
 @router.message()

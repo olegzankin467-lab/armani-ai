@@ -124,7 +124,8 @@ def _t_calc(expr: str, args: dict) -> str:
         raise ValueError(i18n.t("agent.unsupported_operation"))
 
     try:
-        return str(ev(ast.parse(expr.replace("^", "**"), mode="eval")))
+        tree = ast.parse(expr.replace("^", "**"), mode="eval")
+        return str(ev(tree.body if isinstance(tree, ast.Expression) else tree))
     except Exception as e:
         return i18n.t("agent.calc_error", error=str(e))
 
@@ -855,14 +856,19 @@ def _answer_language_instruction() -> str:
 
 
 async def run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -> tuple[str, list[str]]:
-    """Run the agent with the saved per-user language in every nested pipeline."""
+    """Run the universal agent on Carbon, preserving the caller's language.
+
+    ``tier`` remains in the public signature for compatibility, but agent mode
+    must not silently become a Flash/Neon text request: tools, OCR, reasoning
+    and coding are Carbon capabilities.
+    """
     try:
         saved = db.get_user_language(user_id)
     except Exception:
         saved = None
     language = i18n.normalize(saved or i18n.current_language())
     with i18n.use_language(language):
-        return await _run_agent(prompt, history, tier, user_id)
+        return await _run_agent(prompt, history, "carbon", user_id)
 
 
 async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) -> tuple[str, list[str]]:
@@ -920,16 +926,12 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
                     log.warning("API exception (шаг %s, попытка %s): %s", step, attempt, e)
                 await asyncio.sleep(6)
             if data is None:
-                # шлюз стабильно болеет → переключаемся на следующий провайдер пула
+                # Carbon has one fixed route. Never switch to a different model
+                # or provider after a gateway failure; finalization below uses
+                # this same route and never tools.
                 prov_fail(prov_label)
                 prov_track(prov_label, model, ok=False, err=i18n.t("agent.no_response"))
-                nxt = [r for r in healthy_chain(tier) if r[3] != prov_label]
-                if nxt and time.monotonic() < deadline - 20:
-                    base, key, model, prov_label = nxt[0]
-                    url = f"{base}/chat/completions"
-                    steps_log.append(i18n.t("agent.provider_fallback", provider=prov_label))
-                    continue
-                break  # резервов нет или время вышло → форс-финал с накопленным
+                break
             prov_ok(prov_label)
             prov_track(prov_label, model, ok=True)
             try:

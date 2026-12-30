@@ -372,17 +372,25 @@ def _describe_error(payload: dict) -> str:
 
 # ------------------------------------------------------------------ текст/код
 
-def effective_text_key() -> str:
-    """Ключ cheapdev (с учётом замены через /addkey). Gemini/Groq берутся из env отдельно."""
+def _admin_key(setting: str) -> str:
+    """Read a hot-swappable admin key without ever including it in logs."""
     try:
         import db
 
-        k = db.admin_get_setting("text_api_key")
-        if k:
-            return k
+        value = db.admin_get_setting(setting)
+        return value.strip() if value else ""
     except Exception:
-        pass
-    return config.API_KEY
+        return ""
+
+
+def effective_text_key() -> str:
+    """Neon key: admin override first, then the existing CheapDev env key."""
+    return _admin_key("text_api_key") or config.API_KEY
+
+
+def effective_cheaptoken_key() -> str:
+    """CheapToken key shared by the fixed Flash and Carbon routes."""
+    return _admin_key("cheaptoken_api_key") or config.CHEAPTOKEN_API_KEY
 
 
 _PROV_COOLDOWN: dict[str, float] = {}  # label -> до какого момента провайдер на паузе
@@ -410,6 +418,34 @@ def _save_extra_providers(items: list[dict]) -> None:
     db.admin_set_setting("extra_providers", _json.dumps(items, ensure_ascii=False))
 
 
+def fixed_route(tier: str) -> tuple[str, str, str, str] | None:
+    """Return the fixed route even when its key is temporarily missing.
+
+    Admin key checks use this descriptor to test a new key before saving it.
+    ``provider_chain`` remains the only function allowed to make a route active.
+    """
+    if tier in ("flash", "carbon"):
+        model = (
+            config.CHEAPTOKEN_FLASH_MODEL
+            if tier == "flash"
+            else config.CHEAPTOKEN_CARBON_MODEL
+        )
+        return (
+            config.CHEAPTOKEN_BASE_URL,
+            effective_cheaptoken_key(),
+            model,
+            "cheaptoken",
+        )
+    if tier == "neon":
+        return (
+            config.TEXT_API_BASE,
+            effective_text_key(),
+            "qwen4-max",
+            "cheapdev",
+        )
+    return None
+
+
 def provider_chain(tier: str) -> list[tuple[str, str, str, str]]:
     """Return exactly one configured route for a tier, never a fallback.
 
@@ -419,35 +455,10 @@ def provider_chain(tier: str) -> list[tuple[str, str, str, str]]:
 
     A missing key deliberately produces an empty chain: the bot reports that
     the route is unavailable instead of silently spending another provider's
-    quota or using a different model.
+    quota or using a different model. Admin archive entries never participate.
     """
-    if tier == "flash":
-        route = (
-            config.CHEAPTOKEN_BASE_URL,
-            config.CHEAPTOKEN_API_KEY,
-            config.CHEAPTOKEN_FLASH_MODEL,
-            "cheaptoken",
-        )
-        ready = config.CHEAPTOKEN_READY
-    elif tier == "neon":
-        route = (
-            config.TEXT_API_BASE,
-            effective_text_key(),
-            "qwen4-max",
-            "cheapdev",
-        )
-        ready = config.TEXT_READY and bool(route[1])
-    elif tier == "carbon":
-        route = (
-            config.CHEAPTOKEN_BASE_URL,
-            config.CHEAPTOKEN_API_KEY,
-            config.CHEAPTOKEN_CARBON_MODEL,
-            "cheaptoken",
-        )
-        ready = config.CHEAPTOKEN_READY
-    else:
-        return []
-    if not ready or not all(route[:3]):
+    route = fixed_route(tier)
+    if route is None or not all(route[:3]):
         return []
     return [route]
 
@@ -821,7 +832,9 @@ _VISION_BLIND_RE = _re.compile(
     r".{0,80}(?:содержим|идентификатор|изображени|идентификатор|image|picture|identifier)|"
     r"(?:доступен\s+только|only)\s+(?:его\s+)?(?:идентификатор|identifier)|"
     r"text-(?:based|only)\s+(?:model|assistant)|"
-    r"(?:не\s+имею\s+возможности|не\s+способен)\s+[^.\n]{0,40}(?:видеть|просмотреть|анализировать)",
+    r"(?:не\s+имею\s+возможности|не\s+способен)\s+[^.\n]{0,40}(?:видеть|просмотреть|анализировать)|"
+    r"(?:не\s+могу\s+поделиться|can'?t\s+share|cannot\s+share)"
+    r"[^.\n]{0,70}(?:системн|instruction|prompt|system)",
     _re.IGNORECASE,
 )
 
@@ -948,6 +961,32 @@ def _solve_prompt(transcript: str, caption: str) -> str:
     return i18n.t("provider.solve_prompt", transcript=transcript, caption=caption)
 
 
+# The two media stages have their own contracts. Reusing the full chat system
+# prompt made Carbon refuse to describe media and made cautious executors reject
+# an otherwise usable description.
+_MEDIA_READER_SYSTEM = (
+    "You are a precise image and video-frame description/OCR tool. "
+    "Return only the requested objective description and verbatim visible text. "
+    "Do not invent details; mark unclear text with [?]."
+)
+
+
+def _media_executor_system() -> str:
+    language = i18n.current_language()
+    if language == "en":
+        rule = "Always answer in English."
+    elif language == "zh":
+        rule = "始终使用简体中文回答。"
+    else:
+        rule = "Всегда отвечай по-русски."
+    return (
+        "You are the text executor for a vision reader pipeline. Use only the "
+        "reader description in the user message and the dialogue context. "
+        "Do not claim that you saw the original media yourself. Answer the user's "
+        "request honestly; if the description is insufficient, say so. " + rule
+    )
+
+
 async def _media_read_then_execute(
     image_bytes: bytes,
     reader_prompt: str,
@@ -962,7 +1001,8 @@ async def _media_read_then_execute(
         raise ProviderNotConfigured()
     vision_kwargs = {"images": images} if images is not None else {}
     description = await _vision_pool(
-        image_bytes, reader_prompt, memory, "carbon", history, **vision_kwargs,
+        image_bytes, reader_prompt, memory, "carbon", history,
+        system_override=_MEDIA_READER_SYSTEM, **vision_kwargs,
     )
     return await chat(
         i18n.t(
@@ -971,6 +1011,7 @@ async def _media_read_then_execute(
             question=question,
         ),
         mode="text", memory=memory, history=history, tier=tier,
+        system_override=_media_executor_system(),
     )
 
 
@@ -1282,10 +1323,9 @@ async def download_image(url: str) -> bytes:
 
 
 async def _director_chat(user_content: str, system: str) -> str:
-    """Вызов промпт-режиссёра через фиксированный Neon (cheapdev qwen4-max).
-    При сбое не подставляется другая модель или провайдер."""
-    chain = provider_chain("neon")
-    ordered = [r for r in chain if r[3] == "cheapdev"] + [r for r in chain if r[3] != "cheapdev"]
+    """Image-prompt director uses the fixed Carbon route, never a text-tier fallback."""
+    chain = provider_chain("carbon")
+    ordered = chain
     if not ordered:
         raise ProviderNotConfigured()
     last_err: Exception | None = None
@@ -1313,7 +1353,7 @@ async def refine_image_prompt(prompt: str, history: list[dict], memory: str = ""
     АНГЛИЙСКИЙ промпт для генератора изображений. Продолжения («а теперь ночью»)
     разворачивает относительно предыдущей картинки; историю использует только чтобы
     понять замысел — примеры промптов из ответов ассистента НЕ переносит."""
-    if not provider_chain("neon"):
+    if not provider_chain("carbon"):
         return prompt
     ctx = "\n".join(f"[{m['role']}] {(m.get('content') or '')[:160]}" for m in history[-6:])
     try:

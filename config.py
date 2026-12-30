@@ -7,16 +7,18 @@ load_dotenv()
 # --- Telegram ---
 BOT_TOKEN: str = os.getenv("BOT_TOKEN", "")
 
-# --- Провайдер нейросети (текст/код): прямой Alibaba или реселлер ---
-API_KEY: str = os.getenv("DASHSCOPE_API_KEY", "").strip()
-TEXT_API_BASE: str = (
-    os.getenv("TEXT_API_BASE", "").strip()
-    or os.getenv("DASHSCOPE_BASE_URL", "https://dashscope-intl.aliyuncs.com").rstrip("/")
-    + "/compatible-mode/v1"
+# --- Neon: только CheapDev, канонический OpenAI-совместимый endpoint ---
+# DASHSCOPE_API_KEY остаётся legacy-именем для существующих Railway/deployment.
+API_KEY: str = (
+    os.getenv("CHEAPDEV_API_KEY", "").strip()
+    or os.getenv("DASHSCOPE_API_KEY", "").strip()
 )
-# Текущая платная модель cheapdev. Старые qwen3.8-* ID провайдер уже удалил (404).
-CHEAPDEV_MODEL: str = os.getenv("CHEAPDEV_MODEL", "qwen4-max").strip()
-TEXT_MODEL: str = os.getenv("TEXT_MODEL", CHEAPDEV_MODEL).strip()
+TEXT_API_BASE: str = (
+    os.getenv("TEXT_API_BASE", "").strip() or "https://cheapdev.ru/v1"
+).rstrip("/")
+# Neon always uses this exact model; no DashScope or other provider fallback.
+CHEAPDEV_MODEL: str = "qwen4-max"
+TEXT_MODEL: str = CHEAPDEV_MODEL
 
 # --- Voice transcription only (not a text-tier provider) ---
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "").strip()

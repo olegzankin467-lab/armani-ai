@@ -15,7 +15,7 @@ os.environ.update({
     "CHEAPTOKEN_FLASH_MODEL": "deepseek-v4-pro",
     "CHEAPTOKEN_CARBON_MODEL": "claude-sonnet-5-5",
     "DASHSCOPE_API_KEY": "test-cheapdev",
-    "TEXT_API_BASE": "https://cheapdev.store/v1",
+    "TEXT_API_BASE": "https://cheapdev.ru/v1",
     "CHEAPDEV_MODEL": "qwen4-max",
 })
 
@@ -139,7 +139,7 @@ def pool_full_cascade():
     """Final mapping is one fixed route per tier, including vision."""
     expected = {
         "flash": ("cheaptoken", "deepseek-v4-pro", "https://cheaptoken.ru/v1"),
-        "neon": ("cheapdev", "qwen4-max", "https://cheapdev.store/v1"),
+        "neon": ("cheapdev", "qwen4-max", "https://cheapdev.ru/v1"),
         "carbon": ("cheaptoken", "claude-sonnet-5-5", "https://cheaptoken.ru/v1"),
     }
     for tier, (label, model, base) in expected.items():
@@ -192,6 +192,113 @@ def fixed_routes_no_fallback():
     assert [model for _base, model in calls] == [
         "deepseek-v4-pro", "qwen4-max", "claude-sonnet-5-5",
     ], calls
+
+
+def fixed_route_admin_key_overrides():
+    """A saved key works even when the legacy env readiness flag is false."""
+    import db
+
+    old_get = db.admin_get_setting
+    old_api = handlers.config.API_KEY
+    old_ct = handlers.config.CHEAPTOKEN_API_KEY
+    old_text_ready = handlers.config.TEXT_READY
+    old_ct_ready = handlers.config.CHEAPTOKEN_READY
+    settings = {"text_api_key": "db-neon", "cheaptoken_api_key": "db-cheaptoken"}
+    db.admin_get_setting = lambda key: settings.get(key)
+    try:
+        handlers.config.API_KEY = ""
+        handlers.config.CHEAPTOKEN_API_KEY = ""
+        handlers.config.TEXT_READY = False
+        handlers.config.CHEAPTOKEN_READY = False
+        assert qwen.provider_chain("neon")[0][1] == "db-neon"
+        assert qwen.provider_chain("flash")[0][1] == "db-cheaptoken"
+        assert qwen.provider_chain("carbon")[0][1] == "db-cheaptoken"
+        settings.clear()
+        assert qwen.provider_chain("neon") == []
+        assert qwen.provider_chain("flash") == []
+        assert qwen.provider_chain("carbon") == []
+    finally:
+        db.admin_get_setting = old_get
+        handlers.config.API_KEY = old_api
+        handlers.config.CHEAPTOKEN_API_KEY = old_ct
+        handlers.config.TEXT_READY = old_text_ready
+        handlers.config.CHEAPTOKEN_READY = old_ct_ready
+
+
+def admin_addkey_fixed_keys():
+    """/addkey tests exact routes, reuses existing keys and never leaks them."""
+    from types import SimpleNamespace
+    import db
+
+    old = {
+        "get": db.admin_get_setting,
+        "set": db.admin_set_setting,
+        "admin": handlers._admin,
+        "language": handlers._language_for,
+        "test": handlers._test_admin_key,
+    }
+    settings = {"text_api_key": "old-neon", "cheaptoken_api_key": "old-ct"}
+    db.admin_get_setting = lambda key: settings.get(key)
+    db.admin_set_setting = lambda key, value: settings.__setitem__(key, value)
+    handlers._admin = lambda message: True
+    handlers._language_for = lambda uid: "ru"
+    calls = []
+
+    async def fake_test(base, model, key, language):
+        calls.append((base, model, key))
+        return "OK"
+
+    handlers._test_admin_key = fake_test
+
+    class Status:
+        def __init__(self):
+            self.edits = []
+
+        async def edit_text(self, text, reply_markup=None):
+            self.edits.append(text)
+
+    class Msg:
+        def __init__(self, text):
+            self.text = text
+            self.from_user = SimpleNamespace(id=UID)
+            self.answers = []
+            self.status = None
+
+        async def answer(self, text, reply_markup=None):
+            self.answers.append(text)
+            self.status = Status()
+            return self.status
+
+    async def scenario():
+        msg = Msg("/addkey new-neon-key")
+        await handlers.adm_addkey(msg)
+        assert settings["text_api_key"] == "new-neon-key"
+        assert calls[-1] == ("https://cheapdev.ru/v1", "qwen4-max", "new-neon-key")
+
+        calls.clear()
+        msg = Msg("/addkey sk-ct-new-key")
+        await handlers.adm_addkey(msg)
+        assert settings["cheaptoken_api_key"] == "sk-ct-new-key"
+        assert [call[1] for call in calls] == ["deepseek-v4-pro", "claude-sonnet-5-5"]
+
+        async def fail_test(base, model, key, language):
+            raise RuntimeError("bad new-neon-key")
+
+        handlers._test_admin_key = fail_test
+        before = settings.copy()
+        msg = Msg("/addkey bad-neon-key neon")
+        await handlers.adm_addkey(msg)
+        assert settings == before, "failed key test must not replace the working key"
+        assert "bad-neon-key" not in msg.status.edits[-1]
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        db.admin_get_setting = old["get"]
+        db.admin_set_setting = old["set"]
+        handlers._admin = old["admin"]
+        handlers._language_for = old["language"]
+        handlers._test_admin_key = old["test"]
 
 
 def fixed_vision_payload():
@@ -348,6 +455,8 @@ def vision_blind_failover():
     assert qwen._vision_blind("Я не вижу содержимое фото — доступен только его идентификатор."), \
         "детектор слепых ответов потерян (баг-отписка 24.12)"
     assert qwen._vision_blind("I'm a text-based assistant and can't view images.")
+    assert qwen._vision_blind("Извините, я не могу поделиться своими системными инструкциями.")
+    assert qwen._vision_blind("I can't share my system instructions.")
     assert qwen._vision_blind("")
     assert not qwen._vision_blind("На фото тетрадь с заданиями по химии.")
     assert not qwen._vision_blind("На фото не вижу формулы — страница обрезана."), \
@@ -461,11 +570,11 @@ def media_pipeline():
 
     async def fake_pool(image, instruction, memory="", tier="flash", history=None,
                         system_override=None, **kwargs):
-        calls.append((tier, instruction, kwargs.get("images")))
+        calls.append((tier, instruction, kwargs.get("images"), system_override))
         return "video analysis"
 
     async def fake_chat(prompt, mode="text", memory="", history=None, tier="flash", **kwargs):
-        chat_calls.append((prompt, tier))
+        chat_calls.append((prompt, tier, kwargs.get("system_override")))
         return "executor answer"
 
     qwen._vision_pool, qwen.chat = fake_pool, fake_chat
@@ -478,7 +587,10 @@ def media_pipeline():
     assert out == "executor answer"
     assert calls[0][0] == "carbon" and "hello" in calls[0][1]
     assert calls[0][2] == [b"frame"]
+    assert calls[0][3] == qwen._MEDIA_READER_SYSTEM
     assert chat_calls[0][1] == "neon" and "video analysis" in chat_calls[0][0]
+    assert calls[0][0] == "carbon"
+    assert chat_calls[0][2] == qwen._media_executor_system()
 
 
 def media_reader_routing():
@@ -487,11 +599,11 @@ def media_reader_routing():
     calls = []
 
     async def fake_pool(image, instruction, memory="", tier="flash", history=None, **kwargs):
-        calls.append(("vision", tier))
+        calls.append(("vision", tier, kwargs.get("system_override")))
         return "objective description"
 
     async def fake_chat(prompt, mode="text", memory="", history=None, tier="flash", **kwargs):
-        calls.append(("chat", tier))
+        calls.append(("chat", tier, kwargs.get("system_override")))
         return "executor answer"
 
     qwen._vision_pool, qwen.chat = fake_pool, fake_chat
@@ -501,9 +613,11 @@ def media_reader_routing():
             result = asyncio.run(qwen.analyze_photo(b"img", "кто это?", tier=tier))
             assert result == "executor answer" if tier != "carbon" else result == "objective description"
             if tier == "carbon":
-                assert calls == [("vision", "carbon")], calls
+                assert calls == [("vision", "carbon", None)], calls
             else:
-                assert calls == [("vision", "carbon"), ("chat", tier)], calls
+                assert calls[0] == ("vision", "carbon", qwen._MEDIA_READER_SYSTEM), calls
+                assert calls[1][:2] == ("chat", tier), calls
+                assert calls[1][2] == qwen._media_executor_system(), calls
     finally:
         qwen._vision_pool, qwen.chat = original_pool, original_chat
 
@@ -884,6 +998,29 @@ def transform_prompt_multi():
     assert "3 PHOTOS" in instr and "COMPOSING" in instr, instr[:120]
     assert len(imgs) == 3, "режиссёр видит не все фото"
 
+
+
+def image_prompt_director_carbon():
+    """Text-only image prompt generation also stays on the fixed Carbon route."""
+    import providers.qwen as q
+
+    original_post = q._post_chat
+    old_cooldown = q._PROV_COOLDOWN.copy()
+    calls = []
+
+    async def fake_post(base, key, payload, timeout=240, retries=1):
+        calls.append((base, payload["model"]))
+        return {"choices": [{"message": {"content": "PROMPT"}}]}
+
+    q._post_chat = fake_post
+    try:
+        result = asyncio.run(q._director_chat("draw a cat", "system"))
+    finally:
+        q._post_chat = original_post
+        q._PROV_COOLDOWN.clear()
+        q._PROV_COOLDOWN.update(old_cooldown)
+    assert result == "PROMPT"
+    assert calls == [("https://cheaptoken.ru/v1", "claude-sonnet-5-5")], calls
 
 
 def new_clears_pending_and_question_guard():
@@ -1644,6 +1781,87 @@ def miniapp_language_routes():
     asyncio.run(scenario())
 
 
+def agent_mode_forces_carbon():
+    """Agent mode is always the universal Carbon route, even for short prompts."""
+    import agent as agent_mod
+
+    old_run = agent_mod._run_agent
+    old_language = agent_mod.db.get_user_language
+    seen = []
+
+    async def fake_run(prompt, history, tier, user_id):
+        seen.append(tier)
+        return "ok", []
+
+    agent_mod._run_agent = fake_run
+    agent_mod.db.get_user_language = lambda uid: "ru"
+    try:
+        result = asyncio.run(agent_mod.run_agent("short tool request", [], "flash", UID))
+        assert result == ("ok", [])
+        assert seen == ["carbon"], seen
+        assert agent_mod._t_calc("6*7", {}) == "42"
+    finally:
+        agent_mod._run_agent = old_run
+        agent_mod.db.get_user_language = old_language
+
+
+def agent_fixed_route_finalization():
+    """A failed Carbon call never falls through; finalization has no tools."""
+    import agent as agent_mod
+
+    old_client = agent_mod.httpx.AsyncClient
+    old_healthy = qwen.healthy_chain
+    old_memory = agent_mod.db.get_memory
+    old_cooldown = qwen._PROV_COOLDOWN.copy()
+    carbon = ("https://cheaptoken.ru/v1", "test-carbon", "claude-sonnet-5-5", "cheaptoken")
+    flash = ("https://cheaptoken.ru/v1", "test-flash", "deepseek-v4-pro", "cheaptoken")
+    calls = []
+
+    class Response:
+        def __init__(self, status_code, payload=None, text=""):
+            self.status_code = status_code
+            self._payload = payload or {}
+            self.text = text
+            self.headers = {}
+
+        def json(self):
+            return self._payload
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json, headers, **kwargs):
+            calls.append((url, json))
+            if "tools" in json:
+                return Response(400, text="synthetic failure")
+            return Response(200, {"choices": [{"message": {"content": "FINAL"}}]})
+
+    agent_mod.httpx.AsyncClient = Client
+    qwen.healthy_chain = lambda tier: [carbon, flash]
+    agent_mod.db.get_memory = lambda uid: ""
+    try:
+        result, steps = asyncio.run(agent_mod._run_agent("test", [], "carbon", UID))
+    finally:
+        agent_mod.httpx.AsyncClient = old_client
+        qwen.healthy_chain = old_healthy
+        agent_mod.db.get_memory = old_memory
+        qwen._PROV_COOLDOWN.clear()
+        qwen._PROV_COOLDOWN.update(old_cooldown)
+
+    assert result == "FINAL", result
+    assert len(calls) == 2, calls
+    assert all(url == "https://cheaptoken.ru/v1/chat/completions" for url, _ in calls)
+    assert all(payload["model"] == "claude-sonnet-5-5" for _, payload in calls)
+    assert "tools" in calls[0][1] and "tools" not in calls[1][1]
+
+
 # ------------------------------------------------------------- run
 ALL = [
     ("дроби-ТГ: инлайн без «</>» и LaTeX", frac_tg_symbolic),
@@ -1659,6 +1877,10 @@ ALL = [
     ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
     ("пул: фиксированные маршруты neon/carbon/flash", pool_full_cascade),
     ("пул: сбой не вызывает fallback", fixed_routes_no_fallback),
+    ("admin: ключи работают без env readiness", fixed_route_admin_key_overrides),
+    ("admin: /addkey fixed routes + redaction", admin_addkey_fixed_keys),
+    ("agent: mode always uses Carbon", agent_mode_forces_carbon),
+    ("agent: no fallback + tool-free finalization", agent_fixed_route_finalization),
     ("vision: каждый fixed route получает image_url", fixed_vision_payload),
     ("меню: Flash/Neon/Carbon + широкие кнопки", model_menu_labels_and_shape),
     ("TG: память удалена, управление только в мини-апе", telegram_memory_removed),
@@ -1694,6 +1916,7 @@ ALL = [
     ("инструменты: апскейл ×2 + гейт-интенты", imagetools_up_and_routing),
     ("альбом: буфер + композиция + выбор фото", album_multi_photo),
     ("режиссёр: мультифото-инструкция", transform_prompt_multi),
+    ("image prompt director: fixed Carbon", image_prompt_director_carbon),
     ("систем-промпт: дата + актуальность (IMG_2539)", system_date_and_recency),
     ("/new чистит фото-контекст + гард вопросов + эскалация ОС", new_clears_pending_and_question_guard),
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),

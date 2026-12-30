@@ -554,15 +554,16 @@ _TRANSLATIONS.update({
     "admin.settokens_done": ("✓ Остаток зафиксирован: <b>{count}</b> токенов.", "✓ Balance saved: <b>{count}</b> tokens.", "✓ 已保存余额：<b>{count}</b> 令牌。"),
     "admin.fixed_routes": (
         "ℹ️ Flash, Neon и Carbon используют фиксированные маршруты без fallback. "
-        "Для смены провайдера или модели обнови переменные Railway "
-        "<code>CHEAPTOKEN_*</code> / <code>TEXT_API_BASE</code> и перезапусти бота. "
-        "Эта команда не меняет маршруты.",
+        "<code>/addkey</code> меняет только проверенный ключ; <code>/addapi</code> и "
+        "<code>/setmodel</code> работают с архивом. Для смены провайдера или модели "
+        "обнови Railway <code>CHEAPTOKEN_*</code> / <code>TEXT_API_BASE</code>.",
         "ℹ️ Flash, Neon and Carbon use fixed routes without fallback. "
-        "To change a provider or model, update the Railway variables "
-        "<code>CHEAPTOKEN_*</code> / <code>TEXT_API_BASE</code> and restart the bot. "
-        "This command does not change routes.",
-        "ℹ️ Flash、Neon 和 Carbon 使用固定路由，无备选。如需更换提供商或模型，请更新 Railway "
-        "变量 <code>CHEAPTOKEN_*</code> / <code>TEXT_API_BASE</code> 并重启机器人。此命令不会更改路由。",
+        "<code>/addkey</code> changes only a verified key; <code>/addapi</code> and "
+        "<code>/setmodel</code> affect the archive. To change a provider or model, "
+        "update Railway <code>CHEAPTOKEN_*</code> / <code>TEXT_API_BASE</code>.",
+        "ℹ️ Flash、Neon 和 Carbon 使用固定路由，无备选。<code>/addkey</code> 只更换已验证的密钥；"
+        "<code>/addapi</code> 和 <code>/setmodel</code>仅影响归档。如需更换提供商或模型，请更新 "
+        "Railway <code>CHEAPTOKEN_*</code> / <code>TEXT_API_BASE</code>。",
     ),
     "admin.addapi_format": (
         "Формат: <code>/addapi base ключ модель [имя]</code>\n"
@@ -624,20 +625,27 @@ _TRANSLATIONS.update({
         "▸ 永久代码（仅自己使用）：<code>/start {master}</code>",
     ),
     "admin.addkey_format": (
-        "Формат: <code>/addkey новый_ключ</code>\n"
-        "Заменяет только ключ Neon (cheapdev) без передеплоя. Ключ проверяется "
-        "тестовым запросом к qwen4-max; при ошибке старый ключ возвращается. "
-        "Ключ CheapToken задаётся в Railway <code>CHEAPTOKEN_API_KEY</code>.",
-        "Format: <code>/addkey new_key</code>\n"
-        "Replaces only the Neon key (cheapdev) without redeploying. It is tested "
-        "against qwen4-max; the old key is restored on failure. Set the CheapToken "
-        "key in Railway <code>CHEAPTOKEN_API_KEY</code>.",
-        "格式：<code>/addkey 新密钥</code>\n"
-        "仅更换 Neon（cheapdev）密钥，无需重新部署。将通过 qwen4-max 测试；失败时恢复旧密钥。"
-        "CheapToken 密钥请设置 Railway <code>CHEAPTOKEN_API_KEY</code>。",
+        "Формат: <code>/addkey новый_ключ [neon|cheaptoken]</code>\n"
+        "Без параметра — Neon; ключ <code>sk-ct-…</code> относится к CheapToken. "
+        "Для CheapToken проверяются Flash и Carbon. Ключ сохраняется только после "
+        "успешного теста; провайдеры и модели не меняются. Существующий ключ можно "
+        "использовать повторно.",
+        "Format: <code>/addkey new_key [neon|cheaptoken]</code>\n"
+        "Without a target it uses Neon; an <code>sk-ct-…</code> key belongs to "
+        "CheapToken. CheapToken keys are tested on Flash and Carbon. The key is "
+        "saved only after a successful test; providers and models never change. "
+        "An existing key can be reused.",
+        "格式：<code>/addkey 新密钥 [neon|cheaptoken]</code>\n"
+        "未指定目标时使用 Neon；<code>sk-ct-…</code> 属于 CheapToken。CheapToken 密钥会同时测试 "
+        "Flash 和 Carbon。仅测试成功后保存，提供商和模型不会改变。可重复使用已有密钥。",
     ),
     "admin.checking_key": ("⏳ Проверяю ключ тестовым запросом…", "⏳ Testing the key…", "⏳ 正在测试密钥……"),
     "admin.key_replaced": ("✓ Ключ заменён и работает. Ответ модели: «{answer}»", "✓ Key replaced and working. Model answer: “{answer}”", "✓ 密钥已替换并正常工作。模型回复：“{answer}”"),
+    "admin.key_replaced_fixed": (
+        "✓ Ключ <b>{target}</b> проверен и сохранён. Фиксированные модели и маршруты не изменены. Ответ: «{answer}»",
+        "✓ <b>{target}</b> key verified and saved. Fixed models and routes are unchanged. Answer: “{answer}”",
+        "✓ <b>{target}</b> 密钥已验证并保存。固定模型和路由未更改。回复：“{answer}”",
+    ),
     "admin.provider_ping": ("пинг", "ping", "测试"),
     "admin.key_test_prompt": (
         "Ответь одним словом: работает?",
@@ -1218,9 +1226,9 @@ _TRANSLATIONS.update({
     "provider.page_no_text": ("(страница не отдала текст)", "(the page did not provide text)", "（页面未提供文本）"),
     "provider.wikipedia_suffix": ("— Википедия", "— Wikipedia", "— 维基百科"),
     "provider.media_reader_prompt": (
-        "Ты — vision reader. Дай объективное описание изображения или кадров видео: люди, объекты, обстановка, изменения, видимый текст и важные детали. Передавай текст дословно, ничего не выдумывай. Не отвечай на вопрос пользователя вместо описания. Количество изображений: {count}. Вопрос пользователя: {question}. Аудио: {transcript}",
-        "You are a vision reader. Give an objective description of the image or video frames: people, objects, setting, changes, visible text and important details. Transcribe text verbatim and do not invent anything. Do not answer the user's question instead of describing. Image count: {count}. User question: {question}. Audio: {transcript}",
-        "你是视觉阅读器。请客观描述图像或视频画面：人物、物体、环境、变化、可见文字和重要细节。文字应逐字转写，不要编造。不要代替用户回答问题，只需描述。图像数量：{count}。用户问题：{question}。音频：{transcript}",
+        "Верни только объективное описание изображения или кадров видео: люди, объекты, обстановка, изменения, видимый текст и важные детали. Передавай текст дословно, ничего не выдумывай. Это промежуточный OCR/description, не финальный ответ на вопрос. Количество изображений: {count}. Контекст вопроса пользователя: {question}. Аудио: {transcript}",
+        "Return only an objective description of the image or video frames: people, objects, setting, changes, visible text and important details. Transcribe text verbatim and do not invent anything. This is an intermediate OCR/description, not a final answer to the question. Image count: {count}. User question context: {question}. Audio: {transcript}",
+        "仅返回图像或视频画面的客观描述：人物、物体、环境、变化、可见文字和重要细节。文字应逐字转写，不要编造。这是中间 OCR/description，不是对问题的最终回答。图像数量：{count}。用户问题上下文：{question}。音频：{transcript}",
     ),
     "provider.media_executor_prompt": (
         "Vision reader подготовил описание изображения/видео:\n\n<<<\n{description}\n>>>\n\nТеперь ответь на запрос пользователя, используя только это описание и контекст диалога. Не утверждай, что сам видел исходное изображение; опирайся на описание vision reader. Запрос: {question}",
