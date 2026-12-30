@@ -1217,6 +1217,16 @@ _TRANSLATIONS.update({
     "provider.fragment": ("Фрагмент", "Fragment", "片段"),
     "provider.page_no_text": ("(страница не отдала текст)", "(the page did not provide text)", "（页面未提供文本）"),
     "provider.wikipedia_suffix": ("— Википедия", "— Wikipedia", "— 维基百科"),
+    "provider.media_reader_prompt": (
+        "Ты — vision reader. Дай объективное описание изображения или кадров видео: люди, объекты, обстановка, изменения, видимый текст и важные детали. Передавай текст дословно, ничего не выдумывай. Не отвечай на вопрос пользователя вместо описания. Количество изображений: {count}. Вопрос пользователя: {question}. Аудио: {transcript}",
+        "You are a vision reader. Give an objective description of the image or video frames: people, objects, setting, changes, visible text and important details. Transcribe text verbatim and do not invent anything. Do not answer the user's question instead of describing. Image count: {count}. User question: {question}. Audio: {transcript}",
+        "你是视觉阅读器。请客观描述图像或视频画面：人物、物体、环境、变化、可见文字和重要细节。文字应逐字转写，不要编造。不要代替用户回答问题，只需描述。图像数量：{count}。用户问题：{question}。音频：{transcript}",
+    ),
+    "provider.media_executor_prompt": (
+        "Vision reader подготовил описание изображения/видео:\n\n<<<\n{description}\n>>>\n\nТеперь ответь на запрос пользователя, используя только это описание и контекст диалога. Не утверждай, что сам видел исходное изображение; опирайся на описание vision reader. Запрос: {question}",
+        "The vision reader prepared this description of the image/video:\n\n<<<\n{description}\n>>>\n\nNow answer the user's request using only this description and the dialogue context. Do not claim that you saw the original image; rely on the reader's description. Request: {question}",
+        "视觉阅读器已准备好图像/视频描述：\n\n<<<\n{description}\n>>>\n\n现在仅根据此描述和对话上下文回答用户请求。不要声称你亲眼看到了原始图像，而应依赖阅读器的描述。请求：{question}",
+    ),
     "provider.photo_context": (
         "Ниже — предыдущий диалог пользователя с тобой. Проанализируй фото В КОНТЕКСТЕ этого разговора: подпись к фото связывай с темой диалога (например, если обсуждали ремонт турки — фото относится к ней). Не угадывай «что хотел спросить» — отвечай по делу в контексте.\n\n{question}",
         "Below is the previous dialogue with you. Analyze the photo IN THE CONTEXT of this conversation: connect the photo caption to the dialogue topic (for example, if you discussed tea repairs, the photo relates to them). Do not guess what the user wanted to ask — answer the point in context.\n\n{question}",

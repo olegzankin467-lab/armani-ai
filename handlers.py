@@ -1777,8 +1777,8 @@ async def _handle_photo_analysis(message: Message, bot: Bot | None = None,
         await _follow_up(message)
     except ProviderError as e:
         logging.warning("Vision-каскад исчерпан: %s", e)
-        # Одна повторная попытка того же фиксированного vision-маршрута.
-        # Другой провайдер или модель не подставляются.
+        # Одна повторная попытка того же media pipeline (Carbon reader → executor).
+        # Скрытый fallback на другой провайдер не добавляется.
         await status.edit_text(_tr("photo.busy_retry", language))
         asyncio.create_task(_photo_auto_retry(message, status, image_bytes, q, row, tier))
     except Exception as e:

@@ -456,24 +456,56 @@ def media_pipeline():
         assert all(frame[:2] == b"\xff\xd8" for frame in frames)
         assert audio and audio[:4] == b"RIFF"
 
-    original = qwen._vision_pool
-    calls = []
+    original_pool, original_chat = qwen._vision_pool, qwen.chat
+    calls, chat_calls = [], []
 
     async def fake_pool(image, instruction, memory="", tier="flash", history=None,
                         system_override=None, **kwargs):
         calls.append((tier, instruction, kwargs.get("images")))
         return "video analysis"
 
-    qwen._vision_pool = fake_pool
+    async def fake_chat(prompt, mode="text", memory="", history=None, tier="flash", **kwargs):
+        chat_calls.append((prompt, tier))
+        return "executor answer"
+
+    qwen._vision_pool, qwen.chat = fake_pool, fake_chat
     try:
         out = asyncio.run(qwen.analyze_video(
             [b"frame"], "describe", tier="neon", audio_transcript="hello",
         ))
     finally:
-        qwen._vision_pool = original
-    assert out == "video analysis"
-    assert calls[0][0] == "neon" and "hello" in calls[0][1]
+        qwen._vision_pool, qwen.chat = original_pool, original_chat
+    assert out == "executor answer"
+    assert calls[0][0] == "carbon" and "hello" in calls[0][1]
     assert calls[0][2] == [b"frame"]
+    assert chat_calls[0][1] == "neon" and "video analysis" in chat_calls[0][0]
+
+
+def media_reader_routing():
+    """Images never go to Flash/Neon text models; Carbon is the explicit reader."""
+    original_pool, original_chat = qwen._vision_pool, qwen.chat
+    calls = []
+
+    async def fake_pool(image, instruction, memory="", tier="flash", history=None, **kwargs):
+        calls.append(("vision", tier))
+        return "objective description"
+
+    async def fake_chat(prompt, mode="text", memory="", history=None, tier="flash", **kwargs):
+        calls.append(("chat", tier))
+        return "executor answer"
+
+    qwen._vision_pool, qwen.chat = fake_pool, fake_chat
+    try:
+        for tier in ("flash", "neon", "carbon"):
+            calls.clear()
+            result = asyncio.run(qwen.analyze_photo(b"img", "кто это?", tier=tier))
+            assert result == "executor answer" if tier != "carbon" else result == "objective description"
+            if tier == "carbon":
+                assert calls == [("vision", "carbon")], calls
+            else:
+                assert calls == [("vision", "carbon"), ("chat", tier)], calls
+    finally:
+        qwen._vision_pool, qwen.chat = original_pool, original_chat
 
 
 def sanitizer_latex_leaks():
@@ -551,7 +583,7 @@ def photo_solve_two_stage():
     calls: list = []
 
     async def fake_vp(img, instr, memory="", tier="flash", history=None, system_override=None):
-        calls.append(("vision", instr))
+        calls.append(("vision", instr, tier))
         return "2. Расположите в порядке уменьшения: 1) азот 2) кислород 3) углерод 4) бор"
 
     async def fake_chat(prompt, mode="text", memory="", history=None, tier="flash", system_override=None):
@@ -565,23 +597,27 @@ def photo_solve_two_stage():
         qwen._vision_pool, qwen.chat = orig_vp, orig_chat
     assert out == "Ответ: 2134"
     assert [c[0] for c in calls] == ["vision", "chat"], f"порядок ступеней: {calls}"
-    assert calls[1][2] == "carbon", f"фото-солвер должен решать платной мощной цепочкой: {calls[1][2]}"
+    assert calls[0][2] == "carbon", "OCR reader должен быть Carbon vision"
+    assert calls[1][2] == "carbon", f"фото-солвер должен решать Carbon: {calls[1][2]}"
     solver_prompt = calls[1][1]
     assert "углерод" in solver_prompt, "транскрипт не попал в промпт солвера целиком"
     assert "Реши быстро" in solver_prompt, "запрос юзера не попал в промпт солвера"
-    # обычное фото остаётся прямым vision-путём
+    # обычное фото: Carbon reader → selected tier executor
     calls.clear()
 
     async def fake_vp2(img, instr, memory="", tier="flash", history=None, system_override=None):
-        calls.append(("vision", instr))
+        calls.append(("vision", instr, tier))
         return "На фото кот."
 
-    qwen._vision_pool = fake_vp2
+    qwen._vision_pool, qwen.chat = fake_vp2, fake_chat
     try:
         out2 = asyncio.run(qwen.analyze_photo(b"img", "кто это?"))
     finally:
-        qwen._vision_pool = orig_vp
-    assert out2 == "На фото кот." and [c[0] for c in calls] == ["vision"], "прямой путь сломан"
+        qwen._vision_pool, qwen.chat = orig_vp, orig_chat
+    assert out2 == "Ответ: 2134"
+    assert [c[0] for c in calls] == ["vision", "chat"], calls
+    assert calls[0][2] == "carbon" and calls[1][2] == "flash", calls
+    assert "На фото кот." in calls[1][1], "reader description не дошла до executor"
 
 
 def hard_tier_escalation():
@@ -1641,6 +1677,7 @@ ALL = [
     ("vision: 2 прохода при общем падении", vision_two_pass),
     ("vision: сжатие фото ≤1280px", vision_shrink),
     ("media: видео → кадры + audio + fixed vision", media_pipeline),
+    ("media: Carbon reader → selected tier executor", media_reader_routing),
     ("санитайзер: \\text, \\%, ^{n}⁄_{m} (скрин IMG_2513)", sanitizer_latex_leaks),
     ("стрим: каскад + живой on_chunk", chat_stream_cascade),
     ("стрим: обрыв середины → ProviderError", chat_stream_midstream_fail),

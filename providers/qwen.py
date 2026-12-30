@@ -948,6 +948,32 @@ def _solve_prompt(transcript: str, caption: str) -> str:
     return i18n.t("provider.solve_prompt", transcript=transcript, caption=caption)
 
 
+async def _media_read_then_execute(
+    image_bytes: bytes,
+    reader_prompt: str,
+    question: str,
+    memory: str,
+    tier: str,
+    history: list[dict] | None,
+    images: list[bytes] | None = None,
+) -> str:
+    """Carbon reads media; the selected fixed tier executes the request."""
+    if not provider_chain("carbon") or not provider_chain(tier):
+        raise ProviderNotConfigured()
+    vision_kwargs = {"images": images} if images is not None else {}
+    description = await _vision_pool(
+        image_bytes, reader_prompt, memory, "carbon", history, **vision_kwargs,
+    )
+    return await chat(
+        i18n.t(
+            "provider.media_executor_prompt",
+            description=description,
+            question=question,
+        ),
+        mode="text", memory=memory, history=history, tier=tier,
+    )
+
+
 async def analyze_photo(
     image_bytes: bytes,
     question: str,
@@ -956,12 +982,13 @@ async def analyze_photo(
     history: list[dict] | None = None,
     images: list[bytes] | None = None,
 ) -> str:
-    """Анализ фото С КОНТЕКСТОМ диалога. Задачи «реши/вычисли/задание…» —
-    ДВУХСТУПЕНЧАТО: зрение только дословно переписывает текст (легко даже для
-    лёгкой модели), затем ПОЛНЫЙ текстовый каскад решает по транскрипту —
-    точность несравнимо выше, чем у vision-модели, решающей сама. Остальные
-    фото (что на картинке, кто это) — напрямую через vision."""
-    if not provider_chain("flash"):
+    """Analyze photos through an explicit Carbon-reader media pipeline.
+
+    OCR tasks are transcribed by Carbon and solved by Carbon. For Flash/Neon,
+    Carbon describes the image and the selected fixed tier answers from that
+    description. Carbon itself answers vision requests directly.
+    """
+    if not provider_chain("carbon"):
         raise ProviderNotConfigured()
     import i18n
 
@@ -969,20 +996,35 @@ async def analyze_photo(
     if _SOLVE_INTENT_RE.search(q.lower()):
         transcript = (
             await _vision_pool(
-                image_bytes, _OCR_TRANSCRIBE_INSTR, memory, tier, None,
+                image_bytes, _OCR_TRANSCRIBE_INSTR, memory, "carbon", None,
                 system_override=_OCR_SYSTEM,
             )
         ).strip()
-        # решение по транскрипту — всегда фиксированный Carbon (Claude Sonnet 5.5):
-        # именно здесь бесплатные модели проседали (потеря вариантов, кривые формулы)
         return await chat(_solve_prompt(transcript, q), mode="text", memory=memory,
                           history=history, tier="carbon")
+
+    if tier != "carbon" and not provider_chain(tier):
+        raise ProviderNotConfigured()
     if history:
         q = i18n.t("provider.photo_context", question=q)
     if images and len(images) > 1:
         q = i18n.t("provider.album_question", count=len(images), question=q)
-        return await _vision_pool(images[0], q, memory, tier, history, images=images)
-    return await _vision_pool(image_bytes, q, memory, tier, history)
+
+    first_image = images[0] if images else image_bytes
+    if tier == "carbon":
+        if images is None:
+            return await _vision_pool(first_image, q, memory, "carbon", history)
+        return await _vision_pool(first_image, q, memory, "carbon", history, images=images)
+
+    reader_prompt = i18n.t(
+        "provider.media_reader_prompt",
+        count=len(images) if images else 1,
+        question=q,
+        transcript="",
+    )
+    return await _media_read_then_execute(
+        first_image, reader_prompt, q, memory, tier, history, images=images,
+    )
 
 
 async def analyze_video(
@@ -994,33 +1036,43 @@ async def analyze_video(
     audio_transcript: str = "",
     audio_note: str = "",
 ) -> str:
-    """Analyze a video through its fixed tier vision route.
+    """Analyze video through Carbon vision, then the selected tier if needed.
 
-    Frames are ordered chronologically. Audio is a separate STT input; it never
-    causes a fallback to another text model or provider.
+    Audio is a separate STT input. It never causes a fallback to another text
+    model or provider.
     """
     if not frames:
         raise ProviderError(i18n.t("video.no_frames"))
+    if not provider_chain("carbon") or (tier != "carbon" and not provider_chain(tier)):
+        raise ProviderNotConfigured()
     import i18n
 
     transcript = (audio_transcript or "").strip()[:12000]
     if not transcript:
         transcript = audio_note or i18n.t("video.no_audio")
-    prompt = i18n.t(
-        "video.analysis_prompt",
-        count=min(len(frames), 4),
-        question=(question or "").strip()[:1000],
-        transcript=transcript,
+    q = (question or "").strip()[:1000]
+    if tier == "carbon":
+        prompt = i18n.t(
+            "video.analysis_prompt",
+            count=min(len(frames), 4), question=q, transcript=transcript,
+        )
+        return await _vision_pool(
+            frames[0], prompt, memory, "carbon", history, images=frames[:4],
+        )
+
+    reader_prompt = i18n.t(
+        "provider.media_reader_prompt",
+        count=min(len(frames), 4), question=q, transcript=transcript,
     )
-    return await _vision_pool(
-        frames[0], prompt, memory, tier, history, images=frames[:4],
+    return await _media_read_then_execute(
+        frames[0], reader_prompt, q, memory, tier, history, images=frames[:4],
     )
 
 
 async def transform_prompt(images: list[bytes], instruction: str, memory: str = "") -> str:
     """Vision-режиссёр превращает фото + инструкцию в детальный АНГЛИЙСКИЙ промпт.
     Несколько фото → инструкция КОМПОЗИЦИИ (кто с какого фото, сохранение лиц)."""
-    if not provider_chain("flash"):
+    if not provider_chain("carbon"):
         raise ProviderNotConfigured()
     n = len(images)
     multi = n > 1
@@ -1064,7 +1116,7 @@ async def transform_prompt(images: list[bytes], instruction: str, memory: str = 
         "you cannot draw."
     )
     return await _vision_pool(
-        images[0], head + "\n\n" + body + tail, memory, "flash",
+        images[0], head + "\n\n" + body + tail, memory, "carbon",
         system_override=system, images=images,
     )
 
@@ -1261,7 +1313,7 @@ async def refine_image_prompt(prompt: str, history: list[dict], memory: str = ""
     АНГЛИЙСКИЙ промпт для генератора изображений. Продолжения («а теперь ночью»)
     разворачивает относительно предыдущей картинки; историю использует только чтобы
     понять замысел — примеры промптов из ответов ассистента НЕ переносит."""
-    if not provider_chain("flash"):
+    if not provider_chain("neon"):
         return prompt
     ctx = "\n".join(f"[{m['role']}] {(m.get('content') or '')[:160]}" for m in history[-6:])
     try:
@@ -1906,7 +1958,7 @@ async def search_answer(query: str, memory: str = "", tier: str = "flash") -> tu
 
     Возвращает (ответ, использованные_источники).
     """
-    if not provider_chain("flash"):
+    if not provider_chain(tier):
         raise ProviderNotConfigured()
 
     results = await web_search(query)
