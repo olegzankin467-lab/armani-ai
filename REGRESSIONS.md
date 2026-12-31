@@ -21,7 +21,7 @@ a push as successful without it.
 - Carbon uses `grok-4.7` with `reasoning_effort="xhigh"` and at most eight
   previous messages in text, streaming, vision and image-direction requests.
   `xhigh` increases reasoning depth and may increase token usage.
-  Flash/Neon routes and history behavior are unchanged.
+  Text routes and history behavior are unchanged; photo reader routing is specified in section 2.
 - The agent orchestrator uses only its dedicated CheapToken/Terra route, with an
   independent eight-message history cap. It never selects Flash, Neon, Carbon,
   Grok or Claude and has no fallback to another model or provider. Tool-free
@@ -43,15 +43,19 @@ a push as successful without it.
 
 ## 2. Media architecture and limits
 
-- Flash/Neon media: **Carbon vision reader → selected-tier text executor**.
-  The executor receives the reader description as text, never an `image_url`.
-- Carbon vision answers directly. Carbon OCR transcription is followed by a
-  Carbon text solver for “solve this” tasks; it is not a provider fallback.
-- Reader and executor have separate system prompts. Reusing the full chat
-  prompt caused refusals and must not be restored.
-- Video: at most 50 MB and 300 seconds; up to four chronological JPEG frames;
-  optional mono 16 kHz WAV audio. `imageio-ffmpeg` is the supported ffmpeg
-  source; system `ffmpeg`/`ffprobe` are not required.
+- Flash photos: **Neon/Qwen reader → Flash/DeepSeek text executor**. For
+  “solve this” photos, Qwen performs verbatim OCR and DeepSeek solves from the
+  transcript. The Flash executor receives text, never an `image_url`.
+- Neon photos: **one Qwen vision request** reads the image and answers directly;
+  there is no Carbon reader or second text-executor stage.
+- Carbon mode keeps direct Carbon vision and Carbon OCR transcription followed
+  by a Carbon text solver for “solve this” tasks; it is not a provider fallback.
+- Reader and executor have separate system prompts where a two-stage pipeline
+  is used. Reusing the full chat prompt caused refusals and must not be restored.
+- Video remains **Carbon vision reader → selected-tier text executor**: at most
+  50 MB and 300 seconds; up to four chronological JPEG frames; optional mono
+  16 kHz WAV audio. `imageio-ffmpeg` is the supported ffmpeg source; system
+  `ffmpeg`/`ffprobe` are not required.
 - Audio transcription is a separate Groq STT path. Do not retry the known
   CheapDev `/audio/transcriptions` 404 or the rejected DeepSeek image payloads.
 - Photo storage remains on disk. Bad, foreign or expired photo routes return
@@ -106,7 +110,7 @@ a push as successful without it.
 | 6–9 | Search/image intents, multiline image requests, self-identity prompts and handler ordering remain covered. |
 | 10–12 | Old multi-provider vision cascades are superseded. Current code detects blind/empty vision answers, shares timeout budget, retries only the fixed route and detects MIME by signature. |
 | 13 | Real streaming and mid-stream failure handling remain covered; no fake typing animation. |
-| 14 | “Solve photo” is Carbon OCR transcription followed by Carbon text solving, preserving every option. |
+| 14 | Carbon-mode “solve photo” remains Carbon OCR → Carbon solver; Flash/Neon photo routes are defined in section 2. |
 | 15 | Hard-task escalation may select Carbon before the request, but old paid-provider cascades and free failover are deleted. |
 | 16 | Arrow, nested-brace fraction and stream-preview sanitizer cases remain covered. |
 | 17–19 | Photo edit routing, verbatim text in img2img prompts and iterative edit context remain covered. |
@@ -123,7 +127,7 @@ a push as successful without it.
 | 30 | Admin user listing, profile storage and access controls remain covered. |
 | 31 | Russian fallback, per-user localization and case-insensitive commands remain covered. |
 | 32 | Auto-memory is available to the current turn through a row reread. |
-| 33 | Fixed user tiers, Carbon media reader/executor, the dedicated Terra agent and tool-free agent finalization are the binding architecture. |
+| 33 | Fixed user tiers, tier-specific photo readers/executors, the dedicated Terra agent and tool-free agent finalization are the binding architecture. |
 
 ## 6. New audit fixes and their regressions
 
@@ -133,7 +137,7 @@ a push as successful without it.
 - `answer_split_limits` — long prose/code/entities and truncation stay bounded.
 - `panel_messages_plain_and_cursor` — plain user text and per-chat poll cursor.
 - `share_page_ok` — share rendering has no aurora/glass UI or raw placeholders.
-- `media_executor_has_no_image_payload` — Flash/Neon executor gets text only.
+- `media_executor_has_no_image_payload` — Flash executor gets text only; Neon direct vision remains one request.
 - `chat_empty_answer_is_error`, `vision_blind_is_error`,
   `vision_two_pass` — no hidden fallback; retry only the same fixed route.
 - `answer_format_contract_all_languages` — one disciplined format contract in

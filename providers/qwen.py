@@ -1030,21 +1030,35 @@ async def _media_read_then_execute(
     tier: str,
     history: list[dict] | None,
     images: list[bytes] | None = None,
+    reader_tier: str = "carbon",
+    solve: bool = False,
 ) -> str:
-    """Carbon reads media; the selected fixed tier executes the request."""
-    if not provider_chain("carbon") or not provider_chain(tier):
+    """Read media on ``reader_tier``; the selected fixed tier answers.
+
+    Video keeps the default Carbon reader. Flash photos explicitly select Neon
+    (Qwen) as their reader. ``solve`` uses verbatim OCR and the existing solve
+    prompt, but the final text executor remains the selected tier.
+    """
+    if not provider_chain(reader_tier) or not provider_chain(tier):
         raise ProviderNotConfigured()
     vision_kwargs = {"images": images} if images is not None else {}
+    reader_system = _OCR_SYSTEM if solve else _MEDIA_READER_SYSTEM
+    if solve:
+        reader_prompt = _OCR_TRANSCRIBE_INSTR
     description = await _vision_pool(
-        image_bytes, reader_prompt, memory, "carbon", history,
-        system_override=_MEDIA_READER_SYSTEM, **vision_kwargs,
+        image_bytes, reader_prompt, memory, reader_tier, history,
+        system_override=reader_system, **vision_kwargs,
     )
-    return await chat(
-        i18n.t(
+    if solve:
+        executor_prompt = _solve_prompt(description.strip(), question)
+    else:
+        executor_prompt = i18n.t(
             "provider.media_executor_prompt",
             description=description,
             question=question,
-        ),
+        )
+    return await chat(
+        executor_prompt,
         mode="text", memory=memory, history=history, tier=tier,
         system_override=_media_executor_system(),
     )
@@ -1058,18 +1072,22 @@ async def analyze_photo(
     history: list[dict] | None = None,
     images: list[bytes] | None = None,
 ) -> str:
-    """Analyze photos through an explicit Carbon-reader media pipeline.
+    """Analyze photos using the user-selected fixed-tier media route.
 
-    OCR tasks are transcribed by Carbon and solved by the fixed Carbon text route. For Flash/Neon,
-    Carbon describes the image and the selected fixed tier answers from that
-    description. Carbon itself answers vision requests directly.
+    Flash photos are read by Neon/Qwen and answered by Flash/DeepSeek. Neon
+    photos are read and answered by Qwen in one vision request. Carbon keeps
+    its existing direct vision and OCR/solver behavior. Video is unchanged and
+    still uses the Carbon reader through ``_media_read_then_execute``.
     """
-    if not provider_chain("carbon"):
-        raise ProviderNotConfigured()
     import i18n
 
     q = (question or "").strip() or i18n.t("photo.default_question")
-    if _SOLVE_INTENT_RE.search(q.lower()):
+    solve_intent = bool(_SOLVE_INTENT_RE.search(q.lower()))
+
+    # Carbon and legacy tiers retain the original OCR/solver pipeline.
+    if solve_intent and tier not in ("flash", "neon"):
+        if not provider_chain("carbon"):
+            raise ProviderNotConfigured()
         transcript = (
             await _vision_pool(
                 image_bytes, _OCR_TRANSCRIBE_INSTR, memory, "carbon", None,
@@ -1079,8 +1097,18 @@ async def analyze_photo(
         return await chat(_solve_prompt(transcript, q), mode="text", memory=memory,
                           history=history, tier="carbon")
 
-    if tier != "carbon" and not provider_chain(tier):
+    if tier == "carbon":
+        if not provider_chain("carbon"):
+            raise ProviderNotConfigured()
+    elif tier == "neon":
+        if not provider_chain("neon"):
+            raise ProviderNotConfigured()
+    elif tier == "flash":
+        if not provider_chain("neon") or not provider_chain("flash"):
+            raise ProviderNotConfigured()
+    elif not provider_chain("carbon") or not provider_chain(tier):
         raise ProviderNotConfigured()
+
     if history:
         q = i18n.t("provider.photo_context", question=q)
     if images and len(images) > 1:
@@ -1092,6 +1120,11 @@ async def analyze_photo(
             return await _vision_pool(first_image, q, memory, "carbon", history)
         return await _vision_pool(first_image, q, memory, "carbon", history, images=images)
 
+    if tier == "neon":
+        if images is None:
+            return await _vision_pool(first_image, q, memory, "neon", history)
+        return await _vision_pool(first_image, q, memory, "neon", history, images=images)
+
     reader_prompt = i18n.t(
         "provider.media_reader_prompt",
         count=len(images) if images else 1,
@@ -1100,6 +1133,8 @@ async def analyze_photo(
     )
     return await _media_read_then_execute(
         first_image, reader_prompt, q, memory, tier, history, images=images,
+        reader_tier="neon" if tier == "flash" else "carbon",
+        solve=solve_intent and tier == "flash",
     )
 
 

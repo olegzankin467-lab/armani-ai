@@ -346,10 +346,11 @@ def admin_addkey_fixed_keys():
 
 
 def media_executor_has_no_image_payload():
-    """Flash/Neon executor receives text only; Carbon alone reads the image."""
+    """Flash uses Neon/Qwen as reader; DeepSeek executor receives text only."""
     routes = {
-        "carbon": ("https://carbon.invalid", "carbon-key", "grok-4.7", "cheaptoken"),
+        "neon": ("https://neon.invalid", "neon-key", "qwen4-max", "cheapdev"),
         "flash": ("https://flash.invalid", "flash-key", "deepseek-v4-pro", "cheaptoken"),
+        "carbon": ("https://carbon.invalid", "carbon-key", "grok-4.7", "cheaptoken"),
     }
     originals = (
         qwen.provider_chain, qwen.healthy_chain, qwen._vision_pool, qwen._post_chat,
@@ -380,7 +381,7 @@ def media_executor_has_no_image_payload():
         qwen._PROV_COOLDOWN.clear()
         qwen._PROV_COOLDOWN.update(originals[4])
     assert out == "executor answer"
-    assert vision_calls == [("carbon", qwen._MEDIA_READER_SYSTEM)], vision_calls
+    assert vision_calls == [("neon", qwen._MEDIA_READER_SYSTEM)], vision_calls
     assert len(chat_payloads) == 1
     payload = chat_payloads[0]
     assert payload["model"] == "deepseek-v4-pro"
@@ -655,7 +656,7 @@ def media_pipeline():
 
 
 def media_reader_routing():
-    """Images never go to Flash/Neon text models; Carbon is the explicit reader."""
+    """Flash: Qwen reader → DeepSeek; Neon: Qwen direct; Carbon unchanged."""
     original_pool, original_chat = qwen._vision_pool, qwen.chat
     calls = []
 
@@ -672,13 +673,18 @@ def media_reader_routing():
         for tier in ("flash", "neon", "carbon"):
             calls.clear()
             result = asyncio.run(qwen.analyze_photo(b"img", "кто это?", tier=tier))
-            assert result == "executor answer" if tier != "carbon" else result == "objective description"
-            if tier == "carbon":
-                assert calls == [("vision", "carbon", None)], calls
+            if tier == "flash":
+                assert result == "executor answer"
+                assert calls == [
+                    ("vision", "neon", qwen._MEDIA_READER_SYSTEM),
+                    ("chat", "flash", qwen._media_executor_system()),
+                ], calls
+            elif tier == "neon":
+                assert result == "objective description"
+                assert calls == [("vision", "neon", None)], calls
             else:
-                assert calls[0] == ("vision", "carbon", qwen._MEDIA_READER_SYSTEM), calls
-                assert calls[1][:2] == ("chat", tier), calls
-                assert calls[1][2] == qwen._media_executor_system(), calls
+                assert result == "objective description"
+                assert calls == [("vision", "carbon", None)], calls
     finally:
         qwen._vision_pool, qwen.chat = original_pool, original_chat
 
@@ -743,7 +749,7 @@ def chat_stream_midstream_fail():
 
 
 def photo_solve_intent_re():
-    """Подписи-«решить» идут через двухступенчатый конвейер; обычные фото — нет."""
+    """Подписи-«решить» распознаются интентом; маршрут зависит от tier."""
     for q in ("Реши быстро и правильно", "вычисли массовую долю азота", "задание 5",
               "расставь коэффициенты", "№ 3 и 7", "помоги с задачей", "сколько грамм селитры"):
         assert qwen._SOLVE_INTENT_RE.search(q.lower()), f"интент не распознан: {q}"
@@ -752,14 +758,14 @@ def photo_solve_intent_re():
 
 
 def photo_solve_two_stage():
-    """«Реши»-фото: Carbon OCR transcribes, then fixed Carbon text solves,
-    транскрипт и запрос попадают в промпт солвера целиком (баг №2 без углерода)."""
+    """Flash solve uses Qwen OCR → DeepSeek; Carbon and Neon stay explicit."""
     orig_vp, orig_chat = qwen._vision_pool, qwen.chat
     calls: list = []
+    transcript = "2. Расположите в порядке уменьшения: 1) азот 2) кислород 3) углерод 4) бор"
 
     async def fake_vp(img, instr, memory="", tier="flash", history=None, system_override=None):
-        calls.append(("vision", instr, tier))
-        return "2. Расположите в порядке уменьшения: 1) азот 2) кислород 3) углерод 4) бор"
+        calls.append(("vision", instr, tier, system_override))
+        return transcript
 
     async def fake_chat(prompt, mode="text", memory="", history=None, tier="flash", system_override=None):
         calls.append(("chat", prompt, tier))
@@ -767,32 +773,31 @@ def photo_solve_two_stage():
 
     qwen._vision_pool, qwen.chat = fake_vp, fake_chat
     try:
-        out = asyncio.run(qwen.analyze_photo(b"img", "Реши быстро и правильно"))
+        out = asyncio.run(qwen.analyze_photo(b"img", "Реши быстро и правильно", tier="flash"))
+        assert out == "Ответ: 2134"
+        assert [c[0] for c in calls] == ["vision", "chat"], calls
+        assert calls[0][2] == "neon", "Flash photo OCR reader must be Qwen/Neon"
+        assert calls[0][3] == qwen._OCR_SYSTEM
+        assert calls[1][2] == "flash", "Flash photo answer must be DeepSeek/Flash"
+        solver_prompt = calls[1][1]
+        assert "углерод" in solver_prompt, "транскрипт не попал в промпт солвера целиком"
+        assert "Реши быстро" in solver_prompt, "запрос юзера не попал в промпт солвера"
+
+        calls.clear()
+        out_carbon = asyncio.run(qwen.analyze_photo(b"img", "Реши быстро и правильно", tier="carbon"))
+        assert out_carbon == "Ответ: 2134"
+        assert [c[0] for c in calls] == ["vision", "chat"], calls
+        assert calls[0][2] == "carbon" and calls[0][3] == qwen._OCR_SYSTEM, calls
+        assert calls[1][2] == "carbon", "Carbon solve route must remain Carbon"
+
+        calls.clear()
+        out_neon = asyncio.run(qwen.analyze_photo(b"img", "Реши быстро и правильно", tier="neon"))
+        assert out_neon == transcript
+        assert [c[0] for c in calls] == ["vision"], "Neon solve must be one vision request"
+        assert calls[0][1] == "Реши быстро и правильно", calls
+        assert calls[0][2] == "neon", calls
     finally:
         qwen._vision_pool, qwen.chat = orig_vp, orig_chat
-    assert out == "Ответ: 2134"
-    assert [c[0] for c in calls] == ["vision", "chat"], f"порядок ступеней: {calls}"
-    assert calls[0][2] == "carbon", "OCR reader должен быть Carbon vision"
-    assert calls[1][2] == "carbon", f"фото-солвер должен решать Carbon: {calls[1][2]}"
-    solver_prompt = calls[1][1]
-    assert "углерод" in solver_prompt, "транскрипт не попал в промпт солвера целиком"
-    assert "Реши быстро" in solver_prompt, "запрос юзера не попал в промпт солвера"
-    # обычное фото: Carbon reader → selected tier executor
-    calls.clear()
-
-    async def fake_vp2(img, instr, memory="", tier="flash", history=None, system_override=None):
-        calls.append(("vision", instr, tier))
-        return "На фото кот."
-
-    qwen._vision_pool, qwen.chat = fake_vp2, fake_chat
-    try:
-        out2 = asyncio.run(qwen.analyze_photo(b"img", "кто это?"))
-    finally:
-        qwen._vision_pool, qwen.chat = orig_vp, orig_chat
-    assert out2 == "Ответ: 2134"
-    assert [c[0] for c in calls] == ["vision", "chat"], calls
-    assert calls[0][2] == "carbon" and calls[1][2] == "flash", calls
-    assert "На фото кот." in calls[1][1], "reader description не дошла до executor"
 
 
 def hard_tier_escalation():
@@ -2387,12 +2392,12 @@ ALL = [
     ("vision: 2 прохода при общем падении", vision_retries_same_route),
     ("vision: сжатие фото ≤1280px", vision_shrink),
     ("media: видео → кадры + audio + fixed vision", media_pipeline),
-    ("media: Carbon reader → selected tier executor", media_reader_routing),
+    ("media: Qwen/DeepSeek photo routes + Neon direct + Carbon", media_reader_routing),
     ("санитайзер: \\text, \\%, ^{n}⁄_{m} (скрин IMG_2513)", sanitizer_latex_leaks),
     ("стрим: fixed route + живой on_chunk", chat_stream_fixed_route),
     ("стрим: обрыв середины → ProviderError", chat_stream_midstream_fail),
-    ("фото: интент «реши» → 2 ступени", photo_solve_intent_re),
-    ("фото: транскрипт → fixed Carbon solver", photo_solve_two_stage),
+    ("фото: интент «реши» по tier", photo_solve_intent_re),
+    ("фото: Qwen OCR → Flash solve; Carbon/Neon routes", photo_solve_two_stage),
     ("эскалация: сложные → fixed Carbon", hard_tier_escalation),
     ("санитайзер: стрелки/⇌/{,}/)_2 (IMG_2505)", sanitizer_chem_arrows),
     ("стрим-превью: без ** и недописанных формул", stream_preview_clean),
