@@ -87,6 +87,19 @@ def _get() -> sqlite3.Connection:
         )
         _conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS model_usage (
+                key_id        TEXT NOT NULL,
+                model         TEXT NOT NULL,
+                tokens        INTEGER NOT NULL DEFAULT 0,
+                requests      INTEGER NOT NULL DEFAULT 0,
+                usage_reports INTEGER NOT NULL DEFAULT 0,
+                updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (key_id, model)
+            )
+            """
+        )
+        _conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS docs (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id    INTEGER NOT NULL,
@@ -705,6 +718,58 @@ def record_usage(n: int) -> None:
             (str(left),),
         )
         _get().commit()
+
+
+def record_model_usage(
+    tokens: int,
+    key_id: str,
+    model: str,
+    *,
+    usage_reported: bool = True,
+) -> None:
+    """Accumulate API usage without storing the secret API key.
+
+    ``requests`` counts successful HTTP responses. ``usage_reports`` counts
+    responses that actually contained ``usage.total_tokens``; this lets the
+    admin report distinguish missing usage from a genuine zero.
+    """
+    if not key_id or not model:
+        return
+    tokens = max(0, int(tokens or 0))
+    reported = 1 if usage_reported else 0
+    with _lock:
+        conn = _get()
+        conn.execute(
+            """
+            INSERT INTO model_usage
+                (key_id, model, tokens, requests, usage_reports, updated_at)
+            VALUES (?, ?, ?, 1, ?, datetime('now'))
+            ON CONFLICT(key_id, model) DO UPDATE SET
+                tokens = model_usage.tokens + excluded.tokens,
+                requests = model_usage.requests + 1,
+                usage_reports = model_usage.usage_reports + excluded.usage_reports,
+                updated_at = datetime('now')
+            """,
+            (key_id, model, tokens, reported),
+        )
+        conn.commit()
+
+
+def model_usage_rows(key_id: str | None = None) -> list[dict]:
+    """Return aggregated usage rows, optionally for one provider key id."""
+    with _lock:
+        if key_id is None:
+            rows = _get().execute(
+                "SELECT key_id, model, tokens, requests, usage_reports "
+                "FROM model_usage ORDER BY key_id, model"
+            ).fetchall()
+        else:
+            rows = _get().execute(
+                "SELECT key_id, model, tokens, requests, usage_reports "
+                "FROM model_usage WHERE key_id = ? ORDER BY model",
+                (key_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
 
 def set_mode(user_id: int, mode: str) -> None:

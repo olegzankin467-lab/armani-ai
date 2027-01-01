@@ -28,6 +28,78 @@ class ProviderError(Exception):
     """Провайдер вернул ошибку."""
 
 
+def _usage_key_id(base: str) -> str:
+    """Return a non-secret provider key identifier for usage aggregation."""
+    host = (_up.urlparse(base or "").hostname or "").lower()
+    if host == "cheaptoken.ru" or host.endswith(".cheaptoken.ru"):
+        return "cheaptoken"
+    if host == "cheapdev.ru" or host.endswith(".cheapdev.ru"):
+        return "cheapdev"
+    return host or "unknown"
+
+
+def _record_api_usage(
+    base: str,
+    payload: dict,
+    data: dict,
+    *,
+    fallback_tokens: int = 0,
+) -> None:
+    """Record per-key/model usage and preserve the legacy global counter.
+
+    Per-model tokens come only from ``usage.total_tokens``. If an API does not
+    return usage, the request is still counted but is marked as missing usage;
+    no invented per-model token value is stored. ``fallback_tokens`` is used
+    only for the pre-existing global estimate.
+    """
+    payload = payload if isinstance(payload, dict) else {}
+    data = data if isinstance(data, dict) else {}
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    raw = usage.get("total_tokens")
+    if raw is None:
+        # Some gateways expose input/output counts instead of total_tokens.
+        prompt = usage.get("prompt_tokens", usage.get("input_tokens"))
+        completion = usage.get("completion_tokens", usage.get("output_tokens"))
+        if prompt is not None and completion is not None:
+            try:
+                raw = int(prompt) + int(completion)
+            except (TypeError, ValueError):
+                raw = None
+    usage_reported = raw is not None
+    try:
+        tokens = max(0, int(raw or 0)) if usage_reported else 0
+    except (TypeError, ValueError):
+        tokens = 0
+        usage_reported = False
+
+    model = str(payload.get("model") or data.get("model") or "").strip()
+    key_id = _usage_key_id(base)
+    if model and key_id:
+        try:
+            import db
+
+            db.record_model_usage(
+                tokens, key_id, model, usage_reported=usage_reported,
+            )
+        except Exception:
+            # Usage accounting must never break a completed model response.
+            pass
+
+    global_used = tokens
+    if not global_used:
+        try:
+            global_used = max(0, int(fallback_tokens or 0))
+        except (TypeError, ValueError):
+            global_used = 0
+    if global_used:
+        try:
+            import db
+
+            db.record_usage(global_used)
+        except Exception:
+            pass
+
+
 async def _post_chat(base: str, key: str, payload: dict, timeout: int = 240, retries: int = 1) -> dict:
     """POST /chat/completions with bounded retries on the same fixed route."""
     url = f"{base}/chat/completions"
@@ -58,14 +130,12 @@ async def _post_chat(base: str, key: str, payload: dict, timeout: int = 240, ret
             if not isinstance(data, dict):
                 raise ProviderError(i18n.t("provider.bad_response", error="invalid response"))
             try:
-                # списываем токены по факту из ответа API (или оценка для RU-текста)
+                # Global counter keeps its legacy estimate; per-model accounting
+                # uses only the actual usage returned by the API.
                 used = (data.get("usage") or {}).get("total_tokens") or 0
                 if not used:
                     used = sum(len(str(m.get("content", ""))) for m in payload.get("messages", [])) // 3
-                if used:
-                    import db as _db
-
-                    _db.record_usage(int(used))
+                _record_api_usage(base, payload, data, fallback_tokens=int(used))
             except Exception:
                 pass
             return data
@@ -83,7 +153,11 @@ async def _post_chat(base: str, key: str, payload: dict, timeout: int = 240, ret
 
 async def _post_chat_stream(base: str, key: str, payload: dict, timeout: int = 240):
     """POST /chat/completions со stream=True: async-генератор дельт контента.
-    Провайдер без поддержки stream отдаст обычный JSON — он уходит одной дельтой."""
+
+    Non-SSE JSON and final SSE usage chunks are recorded through the same
+    per-key/model usage counter as ordinary responses. If a provider omits
+    usage, the completed request is marked as missing usage rather than guessed.
+    """
     url = f"{base}/chat/completions"
     payload = {**payload, "stream": True}
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -96,12 +170,17 @@ async def _post_chat_stream(base: str, key: str, payload: dict, timeout: int = 2
                 data = await r.aread()
                 try:
                     obj = json.loads(data)
+                except Exception as e:
+                    raise ProviderError(i18n.t("provider.bad_stream", error=repr(data[:120]))) from e
+                _record_api_usage(base, payload, obj)
+                try:
                     c = obj["choices"][0]["message"]["content"] or ""
                 except Exception as e:
                     raise ProviderError(i18n.t("provider.bad_stream", error=repr(data[:120]))) from e
                 if c:
                     yield c
                 return
+            usage_data = None
             async for line in r.aiter_lines():
                 if not line.startswith("data:"):
                     continue
@@ -114,10 +193,22 @@ async def _post_chat_stream(base: str, key: str, payload: dict, timeout: int = 2
                     obj = json.loads(data)
                 except Exception:
                     continue
-                ch = (obj.get("choices") or [{}])[0]
+                if not isinstance(obj, dict):
+                    continue
+                usage = obj.get("usage")
+                if isinstance(usage, dict) and usage:
+                    usage_data = usage
+                choices = obj.get("choices") or [{}]
+                ch = choices[0] if choices else {}
+                if not isinstance(ch, dict):
+                    continue
                 delta = (ch.get("delta") or {}).get("content") or (ch.get("message") or {}).get("content")
                 if delta:
                     yield delta
+            _record_api_usage(
+                base, payload,
+                {"usage": usage_data} if usage_data is not None else {},
+            )
 
 
 _UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
@@ -678,41 +769,108 @@ def tiers_quota_text() -> str:
 
 
 def keys_quota_text() -> str:
-    """Команда 2: лимиты в разрезе каждого ключа."""
+    """Admin report: API usage by the two LLM keys and each model."""
     import html as _h
     import i18n
 
-    seen: dict[str, tuple[str, str, dict]] = {}
-    for tid, t in config.TIERS.items():
-        for base, key, model, label in provider_chain(tid):
-            if label not in seen:
-                seen[label] = (base, key, {})
-            seen[label][2][tid] = model
+    routes = []
+    for tid, tier in config.TIERS.items():
+        for base, key, model, _label in provider_chain(tid):
+            routes.append((
+                _usage_key_id(base), base, key, model,
+                f"{tier['emoji']} {tier['label']}",
+            ))
+    # Agent uses the same CheapToken key as Flash/Carbon, but has its own model.
+    for base, key, model, _label in provider_chain("agent"):
+        routes.append((
+            _usage_key_id(base), base, key, model, i18n.t("quota.agent_tier"),
+        ))
+
+    groups: dict[str, dict] = {}
+    for key_id, base, key, model, tier_label in routes:
+        group = groups.setdefault(key_id, {"base": base, "key": key, "models": {}})
+        if not group["key"] and key:
+            group["key"] = key
+        group["models"].setdefault(model, []).append(tier_label)
+
+    try:
+        import db
+
+        usage_rows = db.model_usage_rows()
+        usage_error = False
+    except Exception:
+        usage_rows = []
+        usage_error = True
+    rows_by_key: dict[str, dict] = {}
+    for row in usage_rows:
+        rows_by_key.setdefault(str(row["key_id"]), {})[str(row["model"])] = row
+
     out = [i18n.t("quota.keys_title")]
 
-    def _mask(k: str) -> str:
-        return f"{_h.escape(k[:6])}…{_h.escape(k[-4:])}" if k and len(k) > 12 else "—"
-
-    for label, (base, key, models) in seen.items():
-        c = _COUNTS.get(label, {})
-        out.append(
-            f"\n<b>{_h.escape(label)}</b> "
-            + i18n.t("quota.key", key=_mask(key))
+    def _mask(key: str) -> str:
+        return (
+            f"{_h.escape(key[:6])}…{_h.escape(key[-4:])}"
+            if key and len(key) > 12 else "—"
         )
-        out.append("   " + ", ".join(f"{config.TIERS[tid]['emoji']} <code>{_h.escape(m)}</code>" for tid, m in models.items()))
-        out.append(f"   {_rl_line(label)}")
-        extra = []
-        if c.get("ok"):
-            extra.append(i18n.t("quota.ok_day", count=c["ok"]))
-        if c.get("fail"):
-            text = i18n.t("quota.failures", count=c["fail"])
-            if c.get("err"):
-                text += i18n.t("quota.last_failure", error=_h.escape(c["err"]))
-            extra.append(text)
-        if _PROV_COOLDOWN.get(label, 0) > time.monotonic():
-            extra.append(i18n.t("quota.cooldown"))
-        if extra:
-            out.append("   " + " · ".join(extra))
+
+    def _num(value: int) -> str:
+        return f"{int(value):,}".replace(",", " ")
+
+    for key_id, group in groups.items():
+        provider_name = {
+            "cheaptoken": "CheapToken",
+            "cheapdev": "CheapDev",
+        }.get(key_id, key_id)
+        out.append(
+            f"\n<b>{_h.escape(provider_name)}</b> "
+            + i18n.t("quota.key", masked=_mask(group["key"]))
+        )
+        rows = rows_by_key.get(key_id, {})
+        model_names = list(dict.fromkeys([*group["models"], *rows]))
+        total_tokens = total_requests = 0
+        has_usage = False
+        for model in model_names:
+            labels = group["models"].get(model, [])
+            label_text = " · ".join(_h.escape(label) for label in labels)
+            model_html = f"<code>{_h.escape(model)}</code>"
+            if label_text:
+                model_html += f" ({label_text})"
+            row = rows.get(model)
+            tokens = int(row["tokens"]) if row else 0
+            requests = int(row["requests"]) if row else 0
+            reports = int(row["usage_reports"]) if row else 0
+            total_tokens += tokens
+            total_requests += requests
+            has_usage = has_usage or reports > 0
+            if row is None or reports == 0:
+                out.append(
+                    "   " + model_html + " — "
+                    + i18n.t("quota.no_usage", requests=_num(requests))
+                )
+            else:
+                missing = max(0, requests - reports)
+                out.append(
+                    "   " + model_html + " — "
+                    + i18n.t(
+                        "quota.model_usage",
+                        tokens=_num(tokens),
+                        requests=_num(requests),
+                        missing=_num(missing),
+                    )
+                )
+        if has_usage:
+            out.append(
+                "   " + i18n.t(
+                    "quota.key_total",
+                    tokens=_num(total_tokens),
+                    requests=_num(total_requests),
+                )
+            )
+
+    if not groups:
+        out.append("   " + i18n.t("common.key_missing"))
+    if usage_error:
+        out.append("\n" + i18n.t("quota.usage_unavailable"))
     out.append("\n" + i18n.t("quota.footer"))
     return "\n".join(out)
 

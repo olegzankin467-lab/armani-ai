@@ -800,6 +800,218 @@ def photo_solve_two_stage():
         qwen._vision_pool, qwen.chat = orig_vp, orig_chat
 
 
+def model_usage_storage():
+    """Persistent usage is aggregated by provider key id and model."""
+    import tempfile
+
+    import db
+
+    old_conn = db._conn
+    old_path = db.config.DB_PATH
+    with tempfile.TemporaryDirectory() as directory:
+        db._conn = None
+        db.config.DB_PATH = os.path.join(directory, "usage.db")
+        try:
+            db.record_model_usage(100, "cheaptoken", "deepseek-v4-pro")
+            db.record_model_usage(0, "cheaptoken", "deepseek-v4-pro", usage_reported=False)
+            db.record_model_usage(25, "cheaptoken", "gpt-6.1-terra")
+            db.record_model_usage(80, "cheapdev", "qwen4-max")
+            rows = {
+                (row["key_id"], row["model"]): row
+                for row in db.model_usage_rows()
+            }
+            flash = rows[("cheaptoken", "deepseek-v4-pro")]
+            assert flash["tokens"] == 100
+            assert flash["requests"] == 2
+            assert flash["usage_reports"] == 1
+            assert rows[("cheaptoken", "gpt-6.1-terra")]["tokens"] == 25
+            assert rows[("cheapdev", "qwen4-max")]["tokens"] == 80
+            assert len(db.model_usage_rows("cheaptoken")) == 2
+        finally:
+            if db._conn is not None:
+                db._conn.close()
+            db._conn = old_conn
+            db.config.DB_PATH = old_path
+
+
+def api_usage_by_key_and_model():
+    """The usage recorder maps routes to non-secret provider key ids."""
+    import db
+
+    old_model = db.record_model_usage
+    old_global = db.record_usage
+    model_calls = []
+    global_calls = []
+    db.record_model_usage = lambda tokens, key_id, model, usage_reported=True: model_calls.append(
+        (tokens, key_id, model, usage_reported)
+    )
+    db.record_usage = lambda n: global_calls.append(n)
+    try:
+        qwen._record_api_usage(
+            "https://cheaptoken.ru/v1", {"model": "gpt-6.1-terra"},
+            {"usage": {"total_tokens": 1044}},
+        )
+        qwen._record_api_usage(
+            "https://cheapdev.ru/v1", {"model": "qwen4-max"}, {},
+        )
+        qwen._record_api_usage(
+            "https://cheaptoken.ru/v1", {"model": "deepseek-v4-pro"},
+            {"usage": {"total_tokens": 0}}, fallback_tokens=12,
+        )
+    finally:
+        db.record_model_usage = old_model
+        db.record_usage = old_global
+    assert model_calls == [
+        (1044, "cheaptoken", "gpt-6.1-terra", True),
+        (0, "cheapdev", "qwen4-max", False),
+        (0, "cheaptoken", "deepseek-v4-pro", True),
+    ], model_calls
+    assert global_calls == [1044, 12], global_calls
+
+
+def keys_report_by_key_and_model():
+    """/keys shows two provider sections, all models and masked keys."""
+    import db
+
+    old_chain = qwen.provider_chain
+    old_rows = db.model_usage_rows
+    routes = {
+        "flash": ("https://cheaptoken.ru/v1", "cheaptoken-secret-123", "deepseek-v4-pro", "cheaptoken"),
+        "carbon": ("https://cheaptoken.ru/v1", "cheaptoken-secret-123", "grok-4.7", "cheaptoken"),
+        "neon": ("https://cheapdev.ru/v1", "cheapdev-secret-123", "qwen4-max", "cheapdev"),
+        "agent": ("https://cheaptoken.ru/v1", "cheaptoken-secret-123", "gpt-6.1-terra", "cheaptoken-agent"),
+    }
+    rows = [
+        {"key_id": "cheaptoken", "model": "deepseek-v4-pro", "tokens": 1200, "requests": 3, "usage_reports": 3},
+        {"key_id": "cheaptoken", "model": "grok-4.7", "tokens": 0, "requests": 2, "usage_reports": 0},
+        {"key_id": "cheaptoken", "model": "gpt-6.1-terra", "tokens": 1044, "requests": 1, "usage_reports": 1},
+        {"key_id": "cheapdev", "model": "qwen4-max", "tokens": 1812, "requests": 1, "usage_reports": 1},
+    ]
+    qwen.provider_chain = lambda tier: [routes[tier]] if tier in routes else []
+    db.model_usage_rows = lambda: rows
+    try:
+        text = qwen.keys_quota_text()
+    finally:
+        qwen.provider_chain = old_chain
+        db.model_usage_rows = old_rows
+    assert text.count("<b>CheapToken</b>") == 1, text
+    assert text.count("<b>CheapDev</b>") == 1, text
+    for model in ("deepseek-v4-pro", "grok-4.7", "gpt-6.1-terra", "qwen4-max"):
+        assert model in text, model
+    for number in ("1 200", "1 044", "1 812"):
+        assert number in text, (number, text)
+    assert "cheaptoken-secret-123" not in text
+    assert "cheapdev-secret-123" not in text
+    assert "🤖 Агент" in text
+    assert "usage API ещё не вернул токены" in text
+
+
+def keys_admin_feedback():
+    """Non-admin gets an explanation; report errors are not silent."""
+    from types import SimpleNamespace
+
+    import handlers
+
+    class Msg:
+        def __init__(self):
+            self.from_user = SimpleNamespace(id=UID)
+            self.answers = []
+
+        async def answer(self, text):
+            self.answers.append(text)
+
+    old_admin = handlers._admin
+    old_language = handlers._language_for
+    old_report = qwen.keys_quota_text
+    handlers._language_for = lambda uid: "ru"
+    try:
+        handlers._admin = lambda message: False
+        qwen.keys_quota_text = lambda: (_ for _ in ()).throw(AssertionError("report must stay private"))
+        message = Msg()
+        asyncio.run(handlers.adm_keys(message))
+        assert len(message.answers) == 1
+        assert "только администратору" in message.answers[0]
+
+        handlers._admin = lambda message: True
+        qwen.keys_quota_text = lambda: (_ for _ in ()).throw(RuntimeError("synthetic"))
+        message = Msg()
+        asyncio.run(handlers.adm_keys(message))
+        assert len(message.answers) == 1
+        assert "Не удалось сформировать отчёт" in message.answers[0]
+
+        qwen.keys_quota_text = lambda: "SYNTHETIC_REPORT"
+        message = Msg()
+        asyncio.run(handlers.adm_keys(message))
+        assert message.answers == ["SYNTHETIC_REPORT"]
+    finally:
+        handlers._admin = old_admin
+        handlers._language_for = old_language
+        qwen.keys_quota_text = old_report
+
+
+def stream_usage_recording():
+    """SSE usage chunks are counted once for the correct key and model."""
+    from unittest.mock import patch
+
+    import db
+
+    old_model = db.record_model_usage
+    old_global = db.record_usage
+    model_calls = []
+    global_calls = []
+    db.record_model_usage = lambda tokens, key_id, model, usage_reported=True: model_calls.append(
+        (tokens, key_id, model, usage_reported)
+    )
+    db.record_usage = lambda n: global_calls.append(n)
+
+    class Response:
+        status_code = 200
+        headers = {"content-type": "text/event-stream"}
+
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"ок"}}]}'
+            yield 'data: {"choices":[],"usage":{"total_tokens":17}}'
+            yield "data: [DONE]"
+
+    class StreamContext:
+        async def __aenter__(self):
+            return Response()
+
+        async def __aexit__(self, *args):
+            return False
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return StreamContext()
+
+    async def collect():
+        return [
+            chunk async for chunk in qwen._post_chat_stream(
+                "https://cheapdev.ru/v1", "secret",
+                {"model": "qwen4-max", "messages": []},
+            )
+        ]
+
+    try:
+        with patch.object(qwen.httpx, "AsyncClient", Client):
+            chunks = asyncio.run(collect())
+    finally:
+        db.record_model_usage = old_model
+        db.record_usage = old_global
+    assert chunks == ["ок"], chunks
+    assert model_calls == [(17, "cheapdev", "qwen4-max", True)], model_calls
+    assert global_calls == [17], global_calls
+
+
 def hard_tier_escalation():
     """Hard tasks may select Carbon before the request; its route stays fixed."""
     import handlers
@@ -2393,6 +2605,11 @@ ALL = [
     ("vision: сжатие фото ≤1280px", vision_shrink),
     ("media: видео → кадры + audio + fixed vision", media_pipeline),
     ("media: Qwen/DeepSeek photo routes + Neon direct + Carbon", media_reader_routing),
+    ("учёт: persistent usage по ключу и модели", model_usage_storage),
+    ("учёт: usage mapping CheapToken/CheapDev", api_usage_by_key_and_model),
+    ("admin: /keys два ключа, модели и Terra", keys_report_by_key_and_model),
+    ("admin: /keys доступ и ошибки", keys_admin_feedback),
+    ("стрим: usage по ключу и модели", stream_usage_recording),
     ("санитайзер: \\text, \\%, ^{n}⁄_{m} (скрин IMG_2513)", sanitizer_latex_leaks),
     ("стрим: fixed route + живой on_chunk", chat_stream_fixed_route),
     ("стрим: обрыв середины → ProviderError", chat_stream_midstream_fail),

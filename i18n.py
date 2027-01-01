@@ -528,6 +528,16 @@ _TRANSLATIONS.update({
         "▸ 小程序：{miniapp}\n▸ 数据库：<code>{db}</code>\n▸ 级别：{tiers}\n▸ 管理员：{admins}",
     ),
     "admin.sys_image_active": ("FLUX.2 активен", "FLUX.2 active", "FLUX.2 已激活"),
+    "admin.admin_only": (
+        "Эта команда доступна только администратору.",
+        "This command is available only to administrators.",
+        "此命令仅管理员可用。",
+    ),
+    "admin.keys_error": (
+        "Не удалось сформировать отчёт /keys. Проверьте логи бота.",
+        "Could not build the /keys report. Check the bot logs.",
+        "无法生成 /keys 报告，请检查机器人日志。",
+    ),
     "admin.tokens": (
         "🎟 <b>Токены нейросети</b>\n\n▸ Остаток (оценка): <b>~{left}</b> из {pack}\n"
         "▸ Потрачено ботом: ~{used} ({pct}%)\n"
@@ -1015,8 +1025,29 @@ _TRANSLATIONS.update({
     "quota.tiers_title": ("📊 <b>Лимиты по уровням</b>", "📊 <b>Limits by tier</b>", "📊 <b>各级别限额</b>"),
     "quota.current": ("— сейчас отвечает: <b>{active}</b>", "— currently answered by: <b>{active}</b>", "——当前由 <b>{active}</b> 回答"),
     "quota.pause": (" ⏳пауза", " ⏳ paused", " ⏳ 已暂停"),
-    "quota.keys_title": ("🔑 <b>Лимиты по ключам</b>", "🔑 <b>Limits by key</b>", "🔑 <b>各密钥限额</b>"),
-    "quota.key": ("· ключ <code>{key}</code>", "· key <code>{key}</code>", "· 密钥 <code>{key}</code>"),
+    "quota.keys_title": ("🔑 <b>Расход токенов по ключам и моделям</b>", "🔑 <b>Token usage by key and model</b>", "🔑 <b>各密钥和模型的 Token 用量</b>"),
+    "quota.key": ("· ключ <code>{masked}</code>", "· key <code>{masked}</code>", "· 密钥 <code>{masked}</code>"),
+    "quota.agent_tier": ("🤖 Агент", "🤖 Agent", "🤖 代理"),
+    "quota.model_usage": (
+        "токены usage: <b>{tokens}</b> · запросов: {requests} · без usage: {missing}",
+        "usage tokens: <b>{tokens}</b> · requests: {requests} · without usage: {missing}",
+        "usage Token：<b>{tokens}</b> · 请求：{requests} · 无 usage：{missing}",
+    ),
+    "quota.no_usage": (
+        "usage API ещё не вернул токены (запросов: {requests})",
+        "API has not returned usage tokens yet (requests: {requests})",
+        "API 尚未返回 usage Token（请求：{requests}）",
+    ),
+    "quota.key_total": (
+        "Итого по полученному usage: токены <b>{tokens}</b> · запросов: {requests}",
+        "Total reported usage: <b>{tokens}</b> tokens · requests: {requests}",
+        "累计已上报 usage：<b>{tokens}</b> Token · 请求：{requests}",
+    ),
+    "quota.usage_unavailable": (
+        "Не удалось прочитать локальный учёт usage.",
+        "Could not read the local usage ledger.",
+        "无法读取本地 usage 账本。",
+    ),
     "quota.groq_requests": (
         "осталось запросов: {remaining} из {limit} (сброс {reset})",
         "Requests remaining: {remaining} of {limit} (resets {reset})",
@@ -1058,9 +1089,9 @@ _TRANSLATIONS.update({
     "quota.last_failure": (", последний сбой: «{error}»", ", last error: “{error}”", "，最后一次错误：“{error}”"),
     "quota.cooldown": ("⏳ на паузе после сбоя", "⏳ paused after a failure", "⏳ 因故障暂停"),
     "quota.footer": (
-        "Groq — живые заголовки API (обновляются с каждым ответом); Google остаток не отдаёт — наш расход; cheapdev — учёт пакa токенов бота.",
-        "Groq — live API headers (updated with every response); Google does not provide the remaining quota — our usage; cheapdev — the bot's token-pack usage.",
-        "Groq——实时 API 请求头（每次响应更新）；Google 不提供剩余配额——显示我们的用量；cheapdev——统计机器人的令牌包用量。",
+        "Токены — usage.total_tokens из ответов API. Списание с баланса провайдера может отличаться из-за множителей модели; точный остаток баланса смотрите в личном кабинете.",
+        "Tokens are usage.total_tokens from API responses. Provider balance deductions may differ because of model multipliers; check your exact balance in the provider cabinet.",
+        "Token 为 API 响应中的 usage.total_tokens。由于模型倍率，实际余额扣款可能不同；请在服务商个人中心查看精确余额。",
     ),
 })
 
@@ -1077,7 +1108,7 @@ _TRANSLATIONS.update({
     "command.users": ("Список пользователей", "User list", "用户列表"),
     "command.tokens": ("Остаток токенов", "Token balance", "令牌余额"),
     "command.apis": ("Фиксированные маршруты", "Fixed AI routes", "固定 AI 路由"),
-    "command.keys": ("Лимиты по ключам", "Limits by key", "各密钥限额"),
+    "command.keys": ("Расход по ключам и моделям", "Usage by key and model", "各密钥和模型的用量"),
     "command.tiers": ("Лимиты по уровням", "Limits by tier", "各级别限额"),
     "command.sys": ("Системный статус", "System status", "系统状态"),
     "command.invite": ("Пригласить", "Invite", "邀请"),

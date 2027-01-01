@@ -2273,11 +2273,20 @@ async def adm_tiers(message: Message):
 
 @router.message(Command("keys", ignore_case=True))
 async def adm_keys(message: Message):
-    """Команда 2: остаток лимита отдельно по каждому ключу."""
+    """Admin-only report of API usage by provider key and model."""
+    language = _language_for(message.from_user.id)
     if not _admin(message):
+        await message.answer(_tr("admin.admin_only", language))
         return
-    from providers.qwen import keys_quota_text
-    await message.answer(keys_quota_text())
+    try:
+        from providers.qwen import keys_quota_text
+
+        text = keys_quota_text()
+    except Exception as exc:
+        logging.warning("keys report failed: %s", type(exc).__name__)
+        await message.answer(_tr("admin.keys_error", language))
+        return
+    await message.answer(text)
 
 
 @router.message(Command("apis", ignore_case=True))

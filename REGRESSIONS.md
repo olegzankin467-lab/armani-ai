@@ -41,6 +41,25 @@ a push as successful without it.
   are archive/display data only; `/apis` never exposes keys. `/setmodel` does
   not change provider or model mapping.
 
+### Key/model usage accounting
+
+- `/keys` remains **admin-only**. Non-admin users receive an explicit
+  administrator-only message; report-generation errors produce an honest error
+  instead of a silent no-op.
+- The report has two LLM-key groups: **CheapToken** for Flash, Carbon and the
+  Terra agent, and **CheapDev** for Neon. Keys are masked; every active model,
+  including `gpt-6.1-terra`, is listed even when no usage has arrived yet.
+- SQLite table `model_usage` stores only `key_id`, `model`, `tokens`, `requests`
+  and `usage_reports`; raw API keys are never written. Aggregation is by provider
+  key id and model, so Terra usage is grouped with CheapToken rather than shown
+  as a third key.
+- Ordinary responses, non-SSE stream responses, SSE usage chunks and agent
+  main/final/forced-final responses use the same recorder. If usage is absent,
+  the request is marked as missing usage; per-model tokens are never invented.
+- Reported tokens are `usage.total_tokens`, not a guaranteed provider balance
+  deduction. Model multipliers can make the balance charge different; exact
+  provider balances must be checked in the provider cabinet.
+
 ## 2. Media architecture and limits
 
 - Flash photos: **Neon/Qwen reader → Flash/DeepSeek text executor**. For
@@ -149,10 +168,14 @@ a push as successful without it.
   the dedicated Terra route and finalization has no tools.
 - `provider_transport_errors_are_wrapped` — invalid JSON and stream network
   failures become honest `ProviderError` instances.
+- `model_usage_storage`, `api_usage_by_key_and_model`,
+  `keys_report_by_key_and_model`, `keys_admin_feedback` and
+  `stream_usage_recording` — per-key/model usage, Terra grouping, masked keys,
+  admin feedback and SSE usage accounting stay covered.
 
 ## 7. Verification status
 
-The hermetic regression suite contains 85 tests and is the deployment gate.
+The hermetic regression suite contains 90 tests and is the deployment gate.
 Earlier live probes confirmed canonical CheapDev text/vision, CheapToken text,
 Carbon media reader, Flash/Neon/Carbon media executors, synthetic media
 preprocessing and Groq STT. The Carbon/Grok route, xhigh reasoning setting and
@@ -181,3 +204,8 @@ model `qwen4-max`, answer `Красный`, with 1812 reported total tokens. Thi
 verifies basic Neon/Qwen vision only. Live Flash reader → DeepSeek executor,
 OCR accuracy, automatic retries, and real Telegram photo E2E remain unverified;
 no additional paid retry was made.
+
+The `/keys` per-key/model ledger and the `{key}` placeholder fix are covered
+only by hermetic tests so far; no live paid test was run for this feature.
+Streaming usage is recorded when the provider returns it, and missing usage is
+explicitly marked rather than estimated per model.

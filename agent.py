@@ -877,6 +877,7 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
     """Агентный цикл. Возвращает (финальный ответ, лог шагов для показа)."""
     set_context(asyncio.get_running_loop(), user_id)
     from providers.qwen import (
+        _record_api_usage,
         _request_payload,
         healthy_chain,
         note_ratelimit,
@@ -944,9 +945,7 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
             prov_ok(prov_label)
             prov_track(prov_label, model, ok=True)
             try:
-                used = (data.get("usage") or {}).get("total_tokens") or 0
-                if used:
-                    db.record_usage(used)
+                _record_api_usage(base, {"model": model}, data)
             except Exception:
                 pass
             try:
@@ -979,7 +978,9 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                     )
                     if r2.status_code == 200:
-                        c2 = (r2.json()["choices"][0]["message"].get("content") or "").strip()
+                        data2 = r2.json()
+                        _record_api_usage(base, {"model": model}, data2)
+                        c2 = (data2["choices"][0]["message"].get("content") or "").strip()
                         if c2:
                             return c2, steps_log
                 except Exception as e:
@@ -1049,7 +1050,9 @@ async def _run_agent(prompt: str, history: list[dict], tier: str, user_id: int) 
                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                 )
             if r.status_code == 200:
-                final = (r.json()["choices"][0]["message"].get("content") or "").strip()
+                final_data = r.json()
+                _record_api_usage(base, {"model": model}, final_data)
+                final = (final_data["choices"][0]["message"].get("content") or "").strip()
                 if final:
                     return final, steps_log
             log.warning("forced final HTTP %s", r.status_code)
