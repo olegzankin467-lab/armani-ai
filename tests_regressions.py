@@ -1935,7 +1935,12 @@ def localization_catalog_and_menus():
     for language, label in expected.items():
         labels = [b.text for row in handlers.main_menu(language).inline_keyboard for b in row]
         assert label in labels, (language, labels)
-        assert any("🌐" in text for text in labels), labels
+        callbacks = [b.callback_data for row in handlers.main_menu(language).inline_keyboard for b in row]
+        assert callbacks == [
+            "mode:text", "mode:code", "mode:image", "mode:agent", "models",
+            "menu:new", "menu:cancel",
+        ], callbacks
+        assert not {"language", "history", "filesui", "svcopen"}.intersection(callbacks)
     keyboard = handlers.language_keyboard()
     callbacks = [b.callback_data for row in keyboard.inline_keyboard for b in row]
     assert callbacks == ["lang:ru", "lang:en", "lang:zh"], callbacks
@@ -2172,7 +2177,7 @@ def miniapp_language_routes():
             await server.start_server()
             client = TestClient(server)
             first = await (await client.get(f"/chats/{token}")).text()
-            assert "Choose your language" in first and "/language/en" in first
+            assert "Выберите язык интерфейса" in first and "/language/en" in first
             changed = await client.get(f"/chats/{token}/language/en", allow_redirects=False)
             assert changed.status in (302, 303, 307, 308)
             assert values[UID] == "en"
@@ -2707,6 +2712,138 @@ def provider_transport_errors_are_wrapped():
 
 
 # ------------------------------------------------------------- run
+def minimal_menu_and_commands():
+    import commands
+
+    menu = handlers.main_menu("en")
+    buttons = [b for row in menu.inline_keyboard for b in row]
+    assert len(buttons) == 7, [b.text for b in buttons]
+    assert [b.callback_data for b in buttons] == [
+        "mode:text", "mode:code", "mode:image", "mode:agent", "models",
+        "menu:new", "menu:cancel",
+    ]
+    names = [c.command for c in commands.make_commands("en")]
+    assert "cancel" not in names and "new" in names and "language" in names
+    assert "services" in names
+    admin_names = [c.command for c in commands.make_commands("en", admin=True)]
+    assert admin_names.count("services") == 1
+
+
+def miniapp_copy_contract():
+    answer = "Before\n```py\nprint('x')\n```\nAfter"
+    rendered = webapp._answer_html(answer)
+    assert "copyEl(this)" in rendered and "copy-code" in rendered
+    message = webapp._message_html({"role": "assistant", "content": answer, "time": "12:00"})
+    assert "copyAnswer(this)" in message and "answer-source" in message
+    assert "print(&#x27;x&#x27;)" in message or "print('x')" in message
+    page = webapp._render_i18n(
+        webapp.PAGE, "en", REQUEST="question", ANSWER=rendered,
+        ANSWER_SOURCE=webapp._answer_source(answer, "answer-source"),
+    )
+    assert "source.value" in page and "copyAll(this)" in page
+    assert "document.body.innerText.replace" not in page
+    assert 'type="file"' not in page and "FormData" not in page
+
+
+def miniapp_pin_permission_and_reuse():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    class FakeBot:
+        def __init__(self, pinned=None, pin_error=False):
+            self.pinned = pinned
+            self.pin_error = pin_error
+            self.sent = []
+            self.pins = []
+
+        async def get_chat(self, uid):
+            return SimpleNamespace(pinned_message=self.pinned)
+
+        async def send_message(self, uid, text, **kwargs):
+            self.sent.append((uid, text, kwargs))
+            return SimpleNamespace(id=99)
+
+        async def pin_chat_message(self, uid, message_id):
+            if self.pin_error:
+                raise RuntimeError("pin denied")
+            self.pins.append((uid, message_id))
+            self.pinned = SimpleNamespace(text=self.sent[-1][1])
+
+    async def scenario():
+        with (
+            patch.object(handlers.config, "WEBAPP_READY", True),
+            patch.object(handlers.config, "PUBLIC_URL", "https://example.invalid"),
+            patch.object(handlers.db, "get_user_language", return_value="en"),
+        ):
+            bot = FakeBot()
+            assert await handlers.ensure_miniapp_pin(bot, 1001) is True
+            assert len(bot.sent) == 1 and bot.pins == [(1001, 99)]
+            assert bot.sent[0][2]["reply_markup"].inline_keyboard[0][0].web_app.url
+
+            # A second reconciliation must not send another launcher.
+            assert await handlers.ensure_miniapp_pin(bot, 1001) is True
+            assert len(bot.sent) == 1
+
+            denied = FakeBot(pin_error=True)
+            assert await handlers.ensure_miniapp_pin(denied, 1002) is False
+            assert denied.pins == []
+
+    asyncio.run(scenario())
+
+
+def miniapp_secondary_panels():
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def scenario():
+        with TemporaryDirectory() as directory:
+            base = Path(directory) / str(UID)
+            (base / "nested").mkdir(parents=True)
+            (base / "index.html").write_text("<h1>site</h1>", encoding="utf-8")
+            (base / "nested" / "a.txt").write_text("agent file", encoding="utf-8")
+            with (
+                patch.object(webapp, "_panel_workspace", return_value=base),
+                patch.object(
+                    webapp, "chats_token_uid",
+                    side_effect=lambda token: UID if token == "panel-token" else None,
+                ),
+                patch.object(
+                    webapp.db_helpers, "list_user_settings",
+                    return_value={"github_pat": "do-not-expose"},
+                ),
+                patch.object(webapp.db_helpers, "ensure_site_token", return_value="site-token"),
+                patch.object(webapp.config, "PUBLIC_URL", "https://example.invalid"),
+            ):
+                app = webapp.build_app()
+                server = TestServer(app)
+                await server.start_server()
+                client = TestClient(server)
+                try:
+                    response = await client.get("/chats/panel-token/files")
+                    payload = await response.json()
+                    assert response.status == 200
+                    assert {item["name"] for item in payload["files"]} == {"index.html", "nested/a.txt"}
+                    assert payload["site_url"] == "/site/site-token"
+                    download = await client.get("/chats/panel-token/files/nested/a.txt")
+                    assert download.status == 200 and await download.text() == "agent file"
+                    archive = await client.get("/chats/panel-token/files.zip")
+                    assert archive.status == 200 and (await archive.read()).startswith(b"PK")
+                    services = await client.get("/chats/panel-token/services")
+                    service_payload = await services.json()
+                    assert services.status == 200
+                    assert service_payload["services"][0]["linked"] is True
+                    assert "do-not-expose" not in await services.text()
+                    assert (await client.get("/chats/bad/files")).status == 404
+                    assert webapp._safe_panel_file(UID, "../secret.txt") is None
+                finally:
+                    await client.close()
+                    await server.close()
+
+    asyncio.run(scenario())
+
+
 ALL = [
     ("дроби-ТГ: инлайн без «</>» и LaTeX", frac_tg_symbolic),
     ("дроби-ТГ: ½ ¾ ⅓ и ¹²⁄₅", frac_tg_vulgar),
@@ -2729,6 +2866,7 @@ ALL = [
     ("agent: no fallback + tool-free finalization", agent_fixed_route_finalization),
     ("media: executor получает текст без image_url", media_executor_has_no_image_payload),
     ("меню: Flash/Neon/Carbon + широкие кнопки", model_menu_labels_and_shape),
+    ("меню: семь действий и только cancel убран из команд", minimal_menu_and_commands),
     ("TG: память удалена, управление только в мини-апе", telegram_memory_removed),
     ("профили: username/имя/ID и постраничный запрос", profile_storage_and_users_query),
     ("middleware: сохранение Telegram-профиля", profile_capture_middleware),
@@ -2775,6 +2913,9 @@ ALL = [
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: крупные кнопки, SVG, flex и poll", page_features),
     ("панель: плоский redesign + вкладка памяти", miniapp_redesign),
+    ("панель: копирование ответа и блоков кода", miniapp_copy_contract),
+    ("панель: Services/Files и защита токена", miniapp_secondary_panels),
+    ("панель: auto-pin повторно не дублирует и respects permissions", miniapp_pin_permission_and_reuse),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),
     ("фото: битые/чужие pid → 404", photo_security),
     ("БД: id реплик и chat_messages_after", db_row_ids),

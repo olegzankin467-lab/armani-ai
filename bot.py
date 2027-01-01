@@ -12,7 +12,7 @@ import config
 import db
 import webapp
 import commands as command_menu
-from handlers import AccessGate, router
+from handlers import AccessGate, pin_miniapp_for_users, router
 
 
 async def main():
@@ -34,8 +34,8 @@ async def main():
     dp.update.outer_middleware(AccessGate())  # приватный режим: white-list
     dp.include_router(router)
 
-    # Шапка бота: список команд (MenuButtonWebApp прятал его — решено вернуть команды).
-    # Панель чатов открывается кнопкой «📜 История» в главном меню.
+    # Keep the slash-command menu visible. The miniapp launcher is pinned separately
+    # in each eligible personal chat instead of adding more buttons to the bot menu.
     from aiogram.types import MenuButtonDefault
 
     try:
@@ -64,6 +64,9 @@ async def main():
         site = web.TCPSite(runner, "0.0.0.0", config.WEB_PORT)
         await site.start()
         logging.info("Мини-ап: %s/app/<id> на порту %s", config.PUBLIC_URL, config.WEB_PORT)
+        # Pin a fresh launcher in every eligible personal chat.  The helper
+        # reuses an existing ARMANI pin and tolerates denied Bot API permissions.
+        await pin_miniapp_for_users(bot, db.all_user_ids())
 
     try:
         await bot.delete_webhook(drop_pending_updates=True)

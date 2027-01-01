@@ -261,15 +261,7 @@ def return_kb(language: str | None = None) -> InlineKeyboardMarkup:
 
 
 def main_menu(language: str | None = None) -> InlineKeyboardMarkup:
-    """Главное меню: широкие стандартные кнопки Telegram, без декоративных перегрузок."""
-    history_button = (
-        InlineKeyboardButton(
-            text=_tr("menu.history", language),
-            web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp?lang={i18n.normalize(language or i18n.current_language())}"),
-        )
-        if config.WEBAPP_READY and config.PUBLIC_URL
-        else InlineKeyboardButton(text=_tr("menu.history", language), callback_data="history")
-    )
+    """Compact mode menu; secondary controls live in the mini-app."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=_tr("menu.text", language), callback_data="mode:text")],
@@ -277,12 +269,84 @@ def main_menu(language: str | None = None) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text=_tr("menu.image", language), callback_data="mode:image")],
             [InlineKeyboardButton(text=_tr("menu.agent", language), callback_data="mode:agent")],
             [InlineKeyboardButton(text=_tr("menu.model", language), callback_data="models")],
-            [InlineKeyboardButton(text=_tr("menu.language", language), callback_data="language")],
-            [history_button],
-            [InlineKeyboardButton(text=_tr("menu.files", language), callback_data="filesui")],
-            [InlineKeyboardButton(text=_tr("menu.services", language), callback_data="svcopen")],
+            [InlineKeyboardButton(text=_tr("menu.new_chat", language), callback_data="menu:new")],
+            [InlineKeyboardButton(text=_tr("menu.cancel_request", language), callback_data="menu:cancel")],
         ]
     )
+
+
+MINIAPP_PIN_MARKER = "ARMANI AI · Mini app"
+
+
+def miniapp_launcher_keyboard(language: str | None = None) -> InlineKeyboardMarkup:
+    """The single launcher button used by pinned mini-app messages."""
+    lang = i18n.normalize(language or i18n.current_language())
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text=_tr("mini.open", lang),
+            web_app=WebAppInfo(url=f"{config.PUBLIC_URL}/chatsapp?lang={lang}"),
+        )
+    ]])
+
+
+def _is_miniapp_pin(message) -> bool:
+    text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+    return str(text).startswith(MINIAPP_PIN_MARKER)
+
+
+async def ensure_miniapp_pin(bot: Bot, user_id: int) -> bool:
+    """Create/pin one launcher in a personal chat, only when Telegram allows it.
+
+    getChat's pinned_message makes this idempotent across restarts: an existing
+    ARMANI launcher is reused, while a missing/deleted pin gets a fresh message.
+    Permission errors are deliberately non-fatal and are never reported as success.
+    """
+    if not config.WEBAPP_READY or not config.PUBLIC_URL:
+        return False
+    try:
+        chat = await bot.get_chat(user_id)
+        if _is_miniapp_pin(getattr(chat, "pinned_message", None)):
+            return True
+    except Exception as exc:  # Telegram may deny getChat or the chat may be blocked.
+        log.info("miniapp pin inspection skipped for %s: %s", user_id, exc)
+
+    try:
+        language = db.get_user_language(user_id) or "ru"
+    except Exception:
+        language = "ru"
+    text = f"{MINIAPP_PIN_MARKER}\n{_tr('mini.pin_text', language)}"
+    try:
+        sent = await bot.send_message(
+            user_id,
+            text,
+            reply_markup=miniapp_launcher_keyboard(language),
+            parse_mode=None,
+        )
+    except Exception as exc:
+        log.info("miniapp launcher send skipped for %s: %s", user_id, exc)
+        return False
+    try:
+        await bot.pin_chat_message(user_id, sent.id)
+    except Exception as exc:
+        # Sending and pinning are separate Bot API permissions.  Keep the
+        # launcher usable, but do not claim that it was pinned.
+        log.info("miniapp launcher pin skipped for %s: %s", user_id, exc)
+        return False
+    return True
+
+
+async def pin_miniapp_for_users(bot: Bot, user_ids) -> None:
+    """Reconcile all known personal chats without stopping bot startup on errors."""
+    for user_id in user_ids:
+        uid = int(user_id)
+        try:
+            if config.ACCESS_MODE == "private" and not (
+                uid in config.ADMIN_IDS or db.is_approved(uid)
+            ):
+                continue
+            await ensure_miniapp_pin(bot, uid)
+        except Exception as exc:
+            log.info("miniapp pin reconciliation skipped for %s: %s", user_id, exc)
 
 
 def _tier_menu_parts(tier: str) -> tuple[dict, str, str]:
@@ -746,7 +810,7 @@ async def cb_language(cb: CallbackQuery, state: FSMContext):
 
 
 @router.message(CommandStart(ignore_case=True))
-async def cmd_start(message: Message, state: FSMContext, command: CommandObject):
+async def cmd_start(message: Message, state: FSMContext, command: CommandObject, bot: Bot):
     await state.clear()
     uid = message.from_user.id
     access_granted = False
@@ -764,6 +828,9 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject)
         else:
             await message.answer(i18n.PRIVATE_NOTICE)
             return
+    # A new personal chat gets the same pinned launcher as existing users.
+    # This is best-effort and never blocks the normal /start response.
+    await ensure_miniapp_pin(bot, uid)
     language = db.get_user_language(uid)
     if not i18n.is_supported(language):
         # Language is deliberately the first required step; no chat is created yet.
@@ -797,6 +864,21 @@ async def cmd_new(message: Message, state: FSMContext):
         _tr("new.created", language, title=html.escape(chat["title"])),
         reply_markup=main_menu(language),
     )
+
+
+@router.message(F.web_app_data)
+async def on_web_app_data(message: Message, state: FSMContext):
+    """Mini-app handoff for secure service setup; no credentials cross the web UI."""
+    data = message.web_app_data.data if message.web_app_data else ""
+    if data == "services":
+        await state.clear()
+        language = _language_for(message.from_user.id)
+        await message.answer(
+            _services_text(message.from_user.id, language),
+            reply_markup=_services_kb(message.from_user.id),
+        )
+    elif data == "files":
+        await cmd_files(message)
 
 
 # ------------------------------------------------------- файлы агента
@@ -1025,6 +1107,40 @@ async def cb_menu(cb: CallbackQuery, state: FSMContext):
     except TelegramBadRequest:
         await cb.message.answer(_tr("menu.main", language), reply_markup=main_menu(language))
     await cb.answer()
+
+
+@router.callback_query(F.data == "menu:new")
+async def cb_menu_new(cb: CallbackQuery, state: FSMContext):
+    """New Chat stays in the Telegram menu; History remains in the mini-app."""
+    cid = db.create_chat(cb.from_user.id)
+    chat = db.get_chat(cid)
+    _ART_LAST.pop(cb.from_user.id, None)
+    _ART_PHOTO.pop(cb.from_user.id, None)
+    db.set_mode(cb.from_user.id, "text")
+    await state.clear()
+    await state.set_state(Wait.prompt)
+    await state.update_data(mode="text")
+    language = _language_for(cb.from_user.id)
+    await cb.answer()
+    text = _tr("new.created", language, title=html.escape(chat["title"]))
+    try:
+        await cb.message.edit_text(text, reply_markup=main_menu(language))
+    except TelegramBadRequest:
+        await cb.message.answer(text, reply_markup=main_menu(language))
+
+
+@router.callback_query(F.data == "menu:cancel")
+async def cb_menu_cancel(cb: CallbackQuery, state: FSMContext):
+    """Cancel the pending input without removing the other menu commands."""
+    _ART_LAST.pop(cb.from_user.id, None)
+    _ART_PHOTO.pop(cb.from_user.id, None)
+    await state.clear()
+    language = _language_for(cb.from_user.id)
+    await cb.answer(_tr("cancel.done", language))
+    try:
+        await cb.message.edit_text(_tr("menu.main", language), reply_markup=main_menu(language))
+    except TelegramBadRequest:
+        await cb.message.answer(_tr("menu.main", language), reply_markup=main_menu(language))
 
 
 @router.callback_query(F.data == "follow:stay")

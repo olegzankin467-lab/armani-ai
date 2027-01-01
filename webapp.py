@@ -1,6 +1,8 @@
-"""Мини-приложение Telegram: страница полного ответа с кнопкой «Копировать».
+"""ARMANI AI Telegram mini-app: chats, memory, services, files, and copying.
 
-Ничего лишнего: запрос, ответ нейронки, копирование. Тёмная тема ARMANI.
+The interface uses original inline vector icons, a monochrome responsive layout,
+and token-protected workspace endpoints. Photo upload is intentionally not part
+of this UI; existing photo rendering remains available for generated history.
 """
 
 import html
@@ -32,6 +34,62 @@ _ITAL_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
 _CODE_IN_RE = re.compile(r"`([^`]+)`")
 
 
+COPY_SVG = (
+    '<svg class="copyicon" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+    'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<rect x="8" y="8" width="11" height="12" rx="2"/>'
+    '<path d="M5 16V5a2 2 0 0 1 2-2h9"/></svg>'
+)
+
+
+# Shared by the full-answer, chat, and public-reading pages.  Keeping the raw
+# answer in a hidden textarea avoids copying UI labels or code-language bars.
+COPY_JS = r"""
+const _copyLabel=(btn,text)=>{const span=btn.querySelector('span');if(span)span.textContent=text;else btn.textContent=text};
+function _copyDone(btn){
+  const old=btn.querySelector('span')?btn.querySelector('span').textContent:btn.textContent;
+  _copyLabel(btn,tr('answer.copied'));btn.classList.add('done');
+  setTimeout(()=>{_copyLabel(btn,old);btn.classList.remove('done')},1400);
+}
+function fallbackCopy(text,done){
+  const ta=document.createElement('textarea');ta.value=text;
+  ta.setAttribute('readonly','');ta.style.cssText='position:fixed;left:-9999px;top:0;opacity:0';
+  document.body.appendChild(ta);ta.focus();ta.select();
+  let ok=false;try{ok=document.execCommand('copy')}catch(e){}
+  document.body.removeChild(ta);if(ok)done();
+}
+function copyText(text,btn){
+  const done=()=>_copyDone(btn);
+  const fallback=()=>fallbackCopy(text,done);
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(done).catch(fallback);
+  }else fallback();
+}
+function copyEl(btn){
+  const code=btn.closest('.codebox')?.querySelector('code');
+  if(code)copyText(code.innerText,btn);
+}
+function copyAnswer(btn){
+  const source=btn.closest('.msg')?.querySelector('.answer-source');
+  if(source)copyText(source.value,btn);
+}
+"""
+
+
+def _copy_button(label: str, action: str, class_name: str = "") -> str:
+    cls = f" {class_name}" if class_name else ""
+    return (
+        f"<button type='button' class='copybtn{cls}' onclick='{action}' "
+        f"aria-label='{html.escape(label, quote=True)}'>{COPY_SVG}"
+        f"<span>{html.escape(label)}</span></button>"
+    )
+
+
+def _answer_source(content: str, element_id: str = "") -> str:
+    id_attr = f" id='{element_id}'" if element_id else ""
+    return f"<textarea{id_attr} class='answer-source' hidden>{html.escape(content, quote=False)}</textarea>"
+
+
 def _tr(key: str, language: str | None = None, **kwargs) -> str:
     return i18n.t(key, language, **kwargs)
 
@@ -52,6 +110,8 @@ def _render_i18n(template: str, language: str | None = None, **values) -> str:
     rendered = rendered.replace("__LANG__", lang)
     rendered = rendered.replace("__LANG_JSON__", json.dumps(lang))
     rendered = rendered.replace("__I18N__", catalog)
+    rendered = rendered.replace("__COPY_JS__", COPY_JS)
+    rendered = rendered.replace("__COPY_SVG__", COPY_SVG)
     for key, value in values.items():
         rendered = rendered.replace("__" + key + "__", str(value))
     return rendered
@@ -200,7 +260,7 @@ def _answer_html(answer: str) -> str:
             out.append(
                 f"<div class='codebox'><div class='codebar'>"
                 f"<span>{html.escape(lang)}</span>"
-                f"<button onclick='copyEl(this)'>{_tr('chat.copy')}</button></div>"
+                f"{_copy_button(_tr('chat.copy'), 'copyEl(this)', 'copy-code')}</div>"
                 f"<pre><code>{html.escape(part.rstrip())}</code></pre></div>"
             )
             continue
@@ -215,73 +275,88 @@ def _answer_html(answer: str) -> str:
     return joined or f"<p>({_tr('common.empty')})</p>"
 
 
+def _message_html(m, photo_base: str = "", *, copy_answer: bool = True) -> str:
+    """Render one history message with optional full-answer and code copying."""
+    is_user = m["role"] == "user"
+    who = _tr("chat.user") if is_user else "ARMANI AI"
+    cls = "msg user" if is_user else "msg"
+    inner = html.escape(m["content"]) if is_user else _answer_html(m["content"])
+    if photo_base:
+        inner = photos.render_photos(inner, photo_base)
+    inner = photos.render_history_labels(inner)
+    source = "" if is_user else _answer_source(m["content"])
+    action = _copy_button(_tr("answer.copy_all"), "copyAnswer(this)", "answer-copy") if not is_user else ""
+    return (
+        f"<div class='{cls}'><div class='who'>{who}</div>"
+        f"<div class='txt'>{inner}</div>"
+        f"<div class='time'>{html.escape(m['time'])}</div>"
+        f"{action}{source}</div>"
+    )
+
+
 PAGE = """<!doctype html><html lang="__LANG__"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>ARMANI AI — __H_answer.answer__</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{color-scheme:dark}
+:root{color-scheme:dark;--bg:#0a0a0a;--surface:#151515;--surface2:#1e1e1e;--line:#303030;--text:#f4f4f4;--muted:#a3a3a3;--accent:#f4f4f4;--accent-text:#111}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:#0d0d0f;color:#e9e9ee;font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;padding:14px 14px 40px}
-.hdr{display:flex;align-items:center;gap:10px;margin-bottom:14px}
-.logo{width:30px;height:30px;border-radius:9px;background:#fff;color:#000;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:17px;font-family:Arial}
-.brand{font-weight:700;font-size:15px;letter-spacing:.12em}
-.card{background:#16161a;border:1px solid #26262c;border-radius:14px;padding:13px;margin-bottom:12px}
-.lbl{font-size:11px;letter-spacing:.14em;color:#8b8b94;text-transform:uppercase;margin-bottom:7px}
-.txt{white-space:pre-wrap;word-wrap:break-word}
-#answer p{margin:0 0 10px;line-height:1.6}
-#answer h2,#answer h3,#answer h4{color:#fff;margin:18px 0 8px;line-height:1.3}
-#answer h2{font-size:18px}#answer h3{font-size:16px}#answer h4{font-size:14.5px;color:#c9c9d4}
-#answer strong{color:#fff}
-#answer em{color:#c9c9d4}
-#answer code{background:#23232b;border:1px solid #30303a;border-radius:6px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:#b8a6ff;word-break:break-word}
-#answer .frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}#answer .frac .fn{border-bottom:1.5px solid #c9c9d4;padding:0 5px}#answer .frac .fd{padding:0 5px}
-#answer .tblwrap{overflow-x:auto;margin:0 0 12px;border-radius:10px;border:1px solid #26262c}
+[hidden]{display:none!important}
+html{background:var(--bg)}
+body{background:var(--bg);color:var(--text);font:15px/1.6 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;padding:calc(14px + env(safe-area-inset-top)) 14px calc(28px + env(safe-area-inset-bottom))}
+button{font:inherit;cursor:pointer;-webkit-tap-highlight-color:transparent}
+button:focus-visible,a:focus-visible{outline:2px solid var(--text);outline-offset:3px}
+.page{width:min(100%,820px);margin:0 auto}
+.hdr{display:flex;align-items:center;gap:10px;margin-bottom:18px}
+.logo{width:34px;height:34px;border:1px solid var(--line);border-radius:10px;display:grid;place-items:center;color:var(--text);background:var(--surface)}
+.logo svg{width:21px;height:21px}
+.brand{font-weight:750;font-size:14px;letter-spacing:.14em}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:16px}
+.lbl{font-size:11px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase;margin-bottom:7px}
+.txt{white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere}
+#answer p{margin:0 0 10px;line-height:1.65}
+#answer h2,#answer h3,#answer h4{color:var(--text);margin:18px 0 8px;line-height:1.3}
+#answer h2{font-size:19px}#answer h3{font-size:16px}#answer h4{font-size:14.5px;color:var(--muted)}
+#answer strong{color:var(--text)}#answer em{color:var(--muted)}
+#answer code{background:var(--surface2);border:1px solid var(--line);border-radius:6px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:var(--text);word-break:break-word}
+#answer .frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}#answer .frac .fn{border-bottom:1.5px solid var(--text);padding:0 5px}#answer .frac .fd{padding:0 5px}
+#answer .tblwrap{overflow-x:auto;margin:0 0 12px;border-radius:10px;border:1px solid var(--line)}
 #answer table{width:100%;border-collapse:collapse;font-size:13.5px}
-#answer th{background:#1f1f26;color:#cfcfda;text-align:left;padding:7px 10px;border:1px solid #2c2c34;font-weight:600;white-space:nowrap}
-#answer td{padding:6px 10px;border:1px solid #26262c;color:#d8d8e0}
-#answer tr:nth-child(even) td{background:#191920}
-#answer ul,#answer ol{margin:0 0 12px 22px;line-height:1.55}
-#answer li{margin:0 0 5px}
-#answer hr{border:0;border-top:1px solid #2c2c34;margin:14px 0}
-#answer blockquote{border-left:3px solid #7c5cff;background:#1a1a22;padding:8px 12px;margin:0 0 12px;border-radius:0 10px 10px 0;color:#c9c9d4}
-#answer a{color:#9d8cff}
-.codebox{background:#16161a;border:1px solid #26262c;border-radius:14px;overflow:hidden;margin-bottom:12px}
-.codebar{display:flex;justify-content:space-between;align-items:center;background:#1c1c21;padding:8px 13px;font-size:12px;color:#8b8b94}
-.codebar button{background:#2b2540;color:#d5c9ff;border:1px solid #494060;border-radius:12px;min-height:40px;padding:7px 14px;font-size:13px;font-weight:700;cursor:pointer}
-.codebar button:active{background:#3a3a42}
-pre{padding:13px;overflow-x:auto;font:12.5px/1.5 ui-monospace,Menlo,Consolas,monospace;color:#dcdce4}
-.big{display:block;width:100%;margin-top:16px;background:#c7b9ff;color:#17131f;border:0;border-radius:14px;min-height:52px;padding:14px 18px;font-size:16px;font-weight:750;cursor:pointer}
-.big:active{background:#b5a4f5}
-.done{background:#1d1d22!important;color:#9d9da6!important}
-</style></head><body>
-<div class="hdr"><div class="logo">A</div><div class="brand">ARMANI AI</div></div>
+#answer th{background:var(--surface2);color:var(--text);text-align:left;padding:7px 10px;border:1px solid var(--line);font-weight:600;white-space:nowrap}
+#answer td{padding:6px 10px;border:1px solid var(--line);color:var(--text)}
+#answer tr:nth-child(even) td{background:var(--surface)}
+#answer ul,#answer ol{margin:0 0 12px 22px;line-height:1.55}#answer li{margin:0 0 5px}
+#answer hr{border:0;border-top:1px solid var(--line);margin:14px 0}
+#answer blockquote{border-left:3px solid var(--muted);background:var(--surface2);padding:8px 12px;margin:0 0 12px;border-radius:0 10px 10px 0;color:var(--muted)}
+#answer a{color:var(--text);text-decoration:underline;text-underline-offset:3px}
+.codebox{background:var(--surface);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:12px}
+.codebar{display:flex;justify-content:space-between;align-items:center;gap:8px;background:var(--surface2);padding:7px 10px;font-size:12px;color:var(--muted)}
+.copybtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:10px;min-height:40px;padding:7px 11px;font-size:12px;font-weight:650}
+.copybtn:active,.copybtn.done{background:var(--surface2);color:var(--muted)}
+.copyicon{display:block;width:17px;height:17px;flex:0 0 auto}
+pre{padding:13px;overflow-x:auto;font:12.5px/1.5 ui-monospace,Menlo,Consolas,monospace;color:var(--text);tab-size:4}
+.big{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin-top:16px;background:var(--accent);color:var(--accent-text);border:1px solid var(--accent);border-radius:14px;min-height:52px;padding:13px 18px;font-size:15px;font-weight:750}
+.big:active{background:var(--muted)}
+.answer-source{display:none!important}
+@media(max-width:520px){body{padding-left:11px;padding-right:11px}.card{padding:12px;border-radius:14px}#answer h2{font-size:18px}.codebar{align-items:flex-start}.copybtn{min-height:44px}}
+@media(min-width:700px){body{padding-left:24px;padding-right:24px}.card{padding:18px}}
+@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--surface2:#e9e9e9;--line:#d2d2d2;--text:#151515;--muted:#606060;--accent:#151515;--accent-text:#fff}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+</style></head><body><main class="page">
+<div class="hdr"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg></div><div class="brand">ARMANI AI</div></div>
 <div class="card"><div class="lbl">__H_answer.request__</div><div class="txt">__REQUEST__</div></div>
 <div class="lbl">__H_answer.answer__</div>
 <div id="answer">__ANSWER__</div>
-<button class="big" onclick="copyAll(this)">__H_answer.copy_all__</button>
+<button class="big copybtn" onclick="copyAll(this)">__COPY_SVG__<span>__H_answer.copy_all__</span></button>
+__ANSWER_SOURCE__
+</main>
 <script>
 const I18N=__I18N__;
 const tr=(key)=>I18N[key]||key;
-function copyEl(btn){
-  const code=btn.closest('.codebox').querySelector('code').innerText;
-  copyText(code,btn);
-}
+__COPY_JS__
 function copyAll(btn){
-  copyText(document.body.innerText.replace(tr('answer.copy_all'),'').trim(),btn);
-}
-function copyText(text,btn){
-  const ok=()=>{const old=btn.innerText;btn.innerText=tr('answer.copied');btn.classList.add('done');
-    setTimeout(()=>{btn.innerText=old;btn.classList.remove('done');},1600);};
-  if(navigator.clipboard&&navigator.clipboard.writeText){
-    navigator.clipboard.writeText(text).then(ok).catch(()=>fallback(text,ok));
-  }else fallback(text,ok);
-}
-function fallback(text,ok){
-  const ta=document.createElement('textarea');ta.value=text;
-  ta.style.cssText='position:fixed;opacity:0';document.body.appendChild(ta);
-  ta.focus();ta.select();try{document.execCommand('copy');ok();}catch(e){}
-  document.body.removeChild(ta);
+  const source=document.getElementById('answer-source');
+  copyText(source?source.value:document.getElementById('answer').innerText,btn);
 }
 </script></body></html>"""
 
@@ -292,17 +367,19 @@ _oauth_states: dict[str, tuple[int, float]] = {}
 
 
 def _oauth_page(title: str, body: str, ok: bool = True) -> web.Response:
-    color = "#31c48d" if ok else "#f97066"
+    color = "var(--text)" if ok else "var(--muted)"
     language = i18n.current_language()
     return web.Response(
         text=(
             f"<!doctype html><html lang=\"{language}\"><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">"
             f"<title>{html.escape(title)}</title><style>"
-            "body{background:#0d0d0f;color:#e9e9ee;font:16px/1.5 -apple-system,'Segoe UI',Roboto,sans-serif;"
-            "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}"
-            ".c{max-width:420px;padding:32px;border:1px solid #26262c;border-radius:16px;text-align:center}"
-            f"h1{{color:{color};font-size:20px}}p{{color:#9d9da6}}"
+            ":root{color-scheme:dark;--bg:#0a0a0a;--surface:#151515;--line:#303030;--text:#f4f4f4;--muted:#a3a3a3}"
+            "body{background:var(--bg);color:var(--text);font:16px/1.5 -apple-system,'Segoe UI',Roboto,sans-serif;"
+            "display:flex;align-items:center;justify-content:center;min-height:100vh;min-height:100dvh;margin:0;padding:24px}"
+            ".c{max-width:420px;padding:28px;border:1px solid var(--line);border-radius:16px;text-align:center;background:var(--surface)}"
+            f"h1{{color:{color};font-size:20px}}p{{color:var(--muted)}}"
+            "@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--line:#d2d2d2;--text:#151515;--muted:#606060}}"
             "</style></head><body><div class=\"c\"><h1>"
             + html.escape(title) + "</h1><p>" + body + "</p></div></body></html>"
         ),
@@ -456,6 +533,7 @@ async def app_page(request: web.Request) -> web.Response:
         PAGE,
         REQUEST=html.escape(row["request"]),
         ANSWER=_answer_html(row["answer"]),
+        ANSWER_SOURCE=_answer_source(row["answer"], "answer-source"),
     )
     return web.Response(
         text=html_page, content_type="text/html", headers={"Cache-Control": "no-store"}
@@ -468,18 +546,7 @@ async def chat_page(request: web.Request) -> web.Response:
     if chat is None:
         return web.Response(text=_tr("mini.not_found"), status=404)
     msgs = db.chat_messages(chat["id"], limit=100)
-    blocks: list[str] = []
-    for m in msgs:
-        who = _tr("chat.user") if m["role"] == "user" else "ARMANI AI"
-        cls = "msg user" if m["role"] == "user" else "msg"
-        inner = html.escape(m["content"]) if m["role"] == "user" else _answer_html(m["content"])
-        inner = photos.render_photos(inner, f"/chat/{token}")
-        inner = photos.render_history_labels(inner)
-        blocks.append(
-            f"<div class='{cls}'><div class='who'>{who}</div>"
-            f"<div class='txt'>{inner}</div>"
-            f"<div class='time'>{html.escape(m['time'])}</div></div>"
-        )
+    blocks = [_message_html(m, f"/chat/{token}") for m in msgs]
     body = "".join(blocks) or f"<div class='msg'><div class='txt'>{_tr('chat.empty')}</div></div>"
     page = _render_i18n(
         SHARE_PAGE, TITLE=html.escape(chat["title"]), BODY=body
@@ -537,19 +604,10 @@ def _chats_body(uid: int, view_id: int | None = None, token: str = "") -> tuple[
         sel = " sel" if c["id"] == view_id else ""
         tabs.append(f"<div class='tab{sel}' data-id='{c['id']}' onclick='openChat(this)'>{t}</div>")
     msgs = db.chat_messages(view_id, limit=60)
-    blocks = []
-    for m in msgs:
-        who = _tr("chat.user") if m["role"] == "user" else "ARMANI AI"
-        cls = "msg user" if m["role"] == "user" else "msg"
-        inner = html.escape(m["content"]) if m["role"] == "user" else _answer_html(m["content"])
-        if token:
-            inner = photos.render_photos(inner, f"/chats/{token}")
-        inner = photos.render_history_labels(inner)
-        blocks.append(
-            f"<div class='{cls}'><div class='who'>{who}</div>"
-            f"<div class='txt'>{inner}</div>"
-            f"<div class='time'>{html.escape(m['time'])}</div></div>"
-        )
+    blocks = [
+        _message_html(m, f"/chats/{token}" if token else "")
+        for m in msgs
+    ]
     body = "".join(blocks) or f"<div class='msg'><div class='txt'>{_tr('chat.empty')}</div></div>"
     last_id = max((m.get("id") or 0 for m in msgs), default=0)
     return "".join(tabs), body, int(view_id), int(current), int(last_id)
@@ -612,26 +670,20 @@ def _initdata_uid(request: web.Request) -> int | None:
 
 LAUNCHER = """<!doctype html>
 <html lang="__LANG__"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>ARMANI AI — __H_nav.chats__</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{color-scheme:dark}
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:#0b0d12;color:#f1f3f8;font:15px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px}
-.loader{text-align:center;max-width:340px}
-.logo{width:58px;height:58px;border-radius:18px;background:#c7b9ff;color:#17131f;display:grid;place-items:center;margin:0 auto 18px}
-.logo svg{width:30px;height:30px}
-h1{font-size:20px;margin-bottom:8px}
-#st{color:#9aa3b2;line-height:1.5}
-.sub{color:#697386;font-size:12px;margin-top:14px}
+:root{color-scheme:dark;--bg:#0a0a0a;--surface:#151515;--line:#303030;--text:#f4f4f4;--muted:#a3a3a3}
+*{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font:15px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;min-height:100dvh;padding:calc(24px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom))}.loader{text-align:center;max-width:360px;width:100%}.logo{width:58px;height:58px;border:1px solid var(--line);border-radius:17px;background:var(--surface);color:var(--text);display:grid;place-items:center;margin:0 auto 18px}.logo svg{width:31px;height:31px}h1{font-size:21px;margin-bottom:8px;letter-spacing:.08em}#st{color:var(--muted);line-height:1.5}.sub{color:var(--muted);font-size:12px;margin-top:14px;opacity:.75}@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--line:#d2d2d2;--text:#151515;--muted:#606060}}
 </style></head><body><main class="loader">
-<div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3.2"/></svg></div>
+<div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg></div>
 <h1>ARMANI AI</h1><div id="st" role="status" aria-live="polite">__H_mini.opening__</div><div class="sub">__H_mini.subtitle__</div>
 </main>
 <script>
 const I18N=__I18N__;
 const tr=(key)=>I18N[key]||key;
+try{Telegram.WebApp.ready();Telegram.WebApp.expand()}catch(e){}
 (async()=>{
 const st=document.getElementById('st');
 try{
@@ -648,22 +700,19 @@ try{
 
 LANGUAGE_PAGE = """<!doctype html>
 <html lang="__LANG__"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>ARMANI AI — __H_language.mini_title__</title>
 <style>
-:root{color-scheme:dark}*{box-sizing:border-box;margin:0;padding:0}
-body{background:#0b0d12;color:#f1f3f8;font:16px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;min-height:100vh;padding:28px 18px;display:flex;align-items:center;justify-content:center}
-.card{width:min(100%,520px);background:#151820;border:1px solid #2a2f3a;border-radius:22px;padding:24px}
-h1{font-size:24px;margin-bottom:8px}p{color:#9aa3b2;margin-bottom:20px}.intro{white-space:pre-line;margin-bottom:20px}
-.langbtn{display:flex;align-items:center;justify-content:center;gap:10px;min-height:58px;margin:10px 0;border-radius:16px;background:#1c202a;color:#f1f3f8;border:1px solid #2a2f3a;text-decoration:none;font-size:17px;font-weight:700}
-.langbtn:active{background:#2b2540;color:#c7b9ff}.note{font-size:13px;margin-top:18px;margin-bottom:0}
+:root{color-scheme:dark;--bg:#0a0a0a;--surface:#151515;--surface2:#1d1d1d;--line:#303030;--text:#f4f4f4;--muted:#a3a3a3;--accent:#f4f4f4;--accent-text:#111}
+*{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font:16px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;min-height:100vh;min-height:100dvh;padding:calc(24px + env(safe-area-inset-top)) 18px calc(24px + env(safe-area-inset-bottom));display:flex;align-items:center;justify-content:center}.card{width:min(100%,520px);background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:22px}h1{font-size:23px;margin-bottom:8px}p{color:var(--muted);margin-bottom:18px}.intro{white-space:pre-line;margin-bottom:18px;color:var(--muted);font-size:14px}.langbtn{display:flex;align-items:center;justify-content:flex-start;gap:12px;min-height:56px;margin:9px 0;border-radius:14px;background:var(--surface2);color:var(--text);border:1px solid var(--line);text-decoration:none;font-size:16px;font-weight:700;padding:10px 14px}.langbtn:active{background:var(--accent);color:var(--accent-text)}.langcode{display:grid;place-items:center;width:38px;height:30px;border:1px solid var(--line);border-radius:8px;font-size:11px;letter-spacing:.08em}.note{font-size:13px;margin:16px 0 0}.back{display:inline-block;color:var(--muted);font-size:13px;margin-top:17px;text-decoration:underline;text-underline-offset:3px}@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--surface2:#e9e9e9;--line:#d2d2d2;--text:#151515;--muted:#606060;--accent:#151515;--accent-text:#fff}}
 </style></head><body><main class="card">
-<h1>__H_language.title__</h1><p>__H_language.subtitle__</p>
+<h1>__H_language.mini_title__</h1><p>__H_language.subtitle__</p>
 <div class="intro">__INTRO__</div>
-<a class="langbtn" href="/chats/__TOKEN__/language/ru">🇷🇺 Русский</a>
-<a class="langbtn" href="/chats/__TOKEN__/language/en">🇬🇧 English</a>
-<a class="langbtn" href="/chats/__TOKEN__/language/zh">🇨🇳 中文</a>
+<a class="langbtn" href="/chats/__TOKEN__/language/ru"><span class="langcode">RU</span><span>Русский</span></a>
+<a class="langbtn" href="/chats/__TOKEN__/language/en"><span class="langcode">EN</span><span>English</span></a>
+<a class="langbtn" href="/chats/__TOKEN__/language/zh"><span class="langcode">ZH</span><span>中文</span></a>
 <p class="note">__H_language.mini_description__</p>
+<a class="back" href="/chats/__TOKEN__">__H_nav.chats__</a>
 </main></body></html>"""
 
 
@@ -674,9 +723,9 @@ async def chats_language_page(request: web.Request) -> web.Response:
         return web.Response(text=_tr("mini.expired"), status=404)
     current = db.get_user_language(uid)
     intro = (
-        _tr("language.first", current)
+        _tr("language.mini_first", current)
         if i18n.is_supported(current)
-        else i18n.FIRST_LANGUAGE_TEXT
+        else _tr("language.mini_first", "ru")
     )
     page = _render_i18n(
         LANGUAGE_PAGE, current or "ru", TOKEN=token,
@@ -704,6 +753,129 @@ async def chats_language_set(request: web.Request) -> web.Response:
         # A command-menu refresh must never block the mini-app language switch.
         pass
     raise web.HTTPFound(f"/chats/{token}")
+
+
+def _panel_workspace(uid: int):
+    from pathlib import Path
+
+    root = Path("/data/workspace") if Path("/data").is_dir() else Path("workspace")
+    return root / str(uid)
+
+
+def _safe_panel_file(uid: int, relative: str):
+    """Resolve a workspace file without allowing `..` or symlink escapes."""
+    from pathlib import Path
+
+    base = _panel_workspace(uid).resolve()
+    candidate = (base / relative).resolve()
+    try:
+        candidate.relative_to(base)
+    except ValueError:
+        return None
+    return candidate if candidate.is_file() else None
+
+
+def _panel_files(uid: int) -> list:
+    base = _panel_workspace(uid).resolve()
+    if not base.is_dir():
+        return []
+    files = []
+    for path in base.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            relative = path.relative_to(base).as_posix()
+        except ValueError:
+            continue
+        if _safe_panel_file(uid, relative) is not None:
+            files.append((relative, path))
+    return sorted(files, key=lambda item: item[0])[:50]
+
+
+async def chats_services(request: web.Request) -> web.Response:
+    """Public-safe connection states; credentials never leave the bot database."""
+    uid = chats_token_uid(request.match_info["token"])
+    if not uid:
+        return web.json_response({"error": _tr("mini.expired")}, status=404)
+    settings = db_helpers.list_user_settings(uid)
+    definitions = (
+        ("github", "GitHub", ("github_pat",)),
+        ("gmail", "Gmail", ("gmail_app_password", "gmail_email")),
+        ("gdrive", "Google Drive", ()),
+    )
+    services = []
+    for service_id, title, keys in definitions:
+        linked = bool(settings.get("gdrive_oauth_refresh")) if service_id == "gdrive" else all(
+            settings.get(key) for key in keys
+        )
+        services.append({"id": service_id, "title": title, "linked": bool(linked)})
+    return web.json_response(
+        {"services": services}, headers={"Cache-Control": "no-store"}
+    )
+
+
+async def chats_files(request: web.Request) -> web.Response:
+    """List only the authenticated user's agent workspace."""
+    token = request.match_info["token"]
+    uid = chats_token_uid(token)
+    if not uid:
+        return web.json_response({"error": _tr("mini.expired")}, status=404)
+    from urllib.parse import quote
+
+    files = [
+        {
+            "name": relative,
+            "size": path.stat().st_size,
+            "url": f"/chats/{token}/files/{quote(relative, safe='/')}",
+        }
+        for relative, path in _panel_files(uid)
+    ]
+    site_url = ""
+    if _safe_panel_file(uid, "index.html") and config.PUBLIC_URL:
+        site_url = f"/site/{db_helpers.ensure_site_token(uid)}"
+    return web.json_response(
+        {"files": files, "site_url": site_url}, headers={"Cache-Control": "no-store"}
+    )
+
+
+def _panel_zip(uid: int) -> bytes | None:
+    import io
+    import zipfile
+
+    files = _panel_files(uid)
+    if not files or sum(path.stat().st_size for _name, path in files) > 45_000_000:
+        return None
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, path in files:
+            archive.write(path, name)
+    return buffer.getvalue()
+
+
+async def chats_files_zip(request: web.Request) -> web.Response:
+    uid = chats_token_uid(request.match_info["token"])
+    if not uid:
+        return web.json_response({"error": _tr("mini.expired")}, status=404)
+    import asyncio
+
+    data = await asyncio.to_thread(_panel_zip, uid)
+    if data is None:
+        return web.json_response({"error": _tr("files.archive_empty")}, status=404)
+    return web.Response(
+        body=data,
+        content_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="armani-site.zip"'},
+    )
+
+
+async def chats_file(request: web.Request) -> web.Response:
+    uid = chats_token_uid(request.match_info["token"])
+    if not uid:
+        return web.Response(text=_tr("mini.expired"), status=404)
+    path = _safe_panel_file(uid, request.match_info.get("path", ""))
+    if path is None:
+        return web.Response(text=_tr("files.not_found"), status=404)
+    return web.FileResponse(path, headers={"Cache-Control": "private, no-store"})
 
 
 async def chats_app(request: web.Request) -> web.Response:
@@ -764,7 +936,7 @@ async def chats_page(request: web.Request) -> web.Response:
     if not i18n.is_supported(language):
         page = _render_i18n(
             LANGUAGE_PAGE, "ru", TOKEN=request.match_info["token"],
-            INTRO=html.escape(i18n.FIRST_LANGUAGE_TEXT),
+            INTRO=html.escape(_tr("language.mini_first", "ru")),
         )
         return web.Response(text=page, content_type="text/html", headers={"Cache-Control": "no-store"})
     view_id = None
@@ -795,22 +967,11 @@ async def chats_messages(request: web.Request) -> web.Response:
     chat = db.get_chat(chat_id)
     if not chat or chat["user_id"] != uid:
         return web.json_response({"error": _tr("mini.not_found")}, status=404)
-    blocks = []
     messages = db.chat_messages(chat_id, limit=60)
-    for m in messages:
-        who = _tr("chat.user") if m["role"] == "user" else "ARMANI AI"
-        cls = "msg user" if m["role"] == "user" else "msg"
-        if m["role"] == "user":
-            inner = html.escape(m["content"])
-        else:
-            inner = _answer_html(m["content"])
-        inner = photos.render_photos(inner, f"/chats/{request.match_info['token']}")
-        inner = photos.render_history_labels(inner)
-        blocks.append(
-            f"<div class='{cls}'><div class='who'>{who}</div>"
-            f"<div class='txt'>{inner}</div>"
-            f"<div class='time'>{html.escape(m['time'])}</div></div>"
-        )
+    blocks = [
+        _message_html(m, f"/chats/{request.match_info['token']}")
+        for m in messages
+    ]
     body = "".join(blocks) or f"<div class='msg'><div class='txt'>{_tr('chat.empty')}</div></div>"
     last_id = max((m.get("id") or 0 for m in messages), default=0)
     return web.json_response({"html": body, "title": chat["title"], "last_id": last_id})
@@ -838,97 +999,49 @@ CHAT_PAGE = CHATS_PAGE = """<!doctype html>
 <title>ARMANI AI — __H_nav.chats__</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{color-scheme:dark;--bg:#0b0d12;--surface:#151820;--surface2:#1c202a;--line:#2a2f3a;--text:#f1f3f8;--muted:#9aa3b2;--accent:#c7b9ff;--accent2:#9bb8ff;--danger:#ff9b9b}
+:root{color-scheme:dark;--bg:#0a0a0a;--surface:#141414;--surface2:#1d1d1d;--line:#303030;--text:#f4f4f4;--muted:#a3a3a3;--accent:#f4f4f4;--accent2:#d8d8d8;--accent-text:#111;--danger:#f4f4f4}
 *{box-sizing:border-box;margin:0;padding:0}
 [hidden]{display:none!important}
-html,body{height:100%}
-body{background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:hidden;position:relative}
+html,body{height:100%;background:var(--bg)}
+body{color:var(--text);font:15px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:hidden;position:relative}
 button,input,textarea{font:inherit}
 button{cursor:pointer;-webkit-tap-highlight-color:transparent}
-button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent2);outline-offset:2px}
-button:disabled{opacity:.55;cursor:default}
+button:focus-visible,input:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid var(--accent2);outline-offset:2px}
+button:disabled{opacity:.5;cursor:default}
 svg{display:block;width:22px;height:22px;flex:0 0 auto}
-#appbar{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:calc(12px + env(safe-area-inset-top)) 14px 10px;background:var(--bg);border-bottom:1px solid var(--line);z-index:5}
-.brand{display:flex;align-items:center;gap:10px;min-width:0}
-.logo{width:38px;height:38px;border-radius:12px;background:var(--accent);color:#17131f;display:grid;place-items:center;flex:0 0 auto}
+#appbar{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:calc(10px + env(safe-area-inset-top)) 12px 9px;background:var(--bg);border-bottom:1px solid var(--line);z-index:5}
+.brand{display:flex;align-items:center;gap:9px;min-width:0}
+.logo{width:36px;height:36px;border:1px solid var(--line);border-radius:11px;background:var(--surface);color:var(--text);display:grid;place-items:center;flex:0 0 auto}
 .logo svg{width:21px;height:21px}
-.brandtext{min-width:0}
-.brandtext h1{font-size:15px;line-height:1.2;letter-spacing:.04em;white-space:nowrap}
-.brandtext span{display:block;color:var(--muted);font-size:11px;margin-top:3px;white-space:nowrap}
-.nav{display:flex;gap:7px;flex:0 0 auto}
-.navbtn{min-height:44px;min-width:48px;padding:0 11px;border:1px solid var(--line);border-radius:14px;background:var(--surface);color:var(--muted);display:inline-flex;align-items:center;justify-content:center;gap:6px;font-weight:700;font-size:12px}
-.navbtn.active{background:var(--accent);color:#17131f;border-color:var(--accent)}
-.navbtn svg{width:19px;height:19px}
-#chatview{flex:1;min-height:0;display:flex;flex-direction:column}
-.tabs{display:flex;gap:8px;overflow-x:auto;padding:10px 14px 8px;flex:0 0 auto;scrollbar-width:none}
-.tabs::-webkit-scrollbar{display:none}
-.tab{flex:0 0 auto;min-height:40px;display:inline-flex;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:0 15px;color:var(--muted);font-size:13px;font-weight:650;cursor:pointer;white-space:nowrap}
-.tab.sel{background:#2b2540;color:var(--accent);border-color:#5d4d91}
-#switchrow{padding:0 14px 8px;display:none}
-#switch{width:100%;min-height:44px;background:var(--surface2);color:var(--text);border:1px solid var(--line);border-radius:14px;padding:8px 14px;font-size:13px;font-weight:700}
-#switch:disabled{color:var(--muted)}
-#hint{font-size:12px;color:var(--muted);text-align:center;padding:0 14px 8px}
-#chatbar{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding:0 14px 10px;flex:0 0 auto}
-#chatbar button{min-height:58px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;background:var(--surface);border:1px solid var(--line);border-radius:16px;color:var(--text);font-size:11px;font-weight:700;padding:7px 3px;line-height:1.15}
-#chatbar button svg{width:21px;height:21px;color:var(--accent2)}
-#chatbar button.danger{color:var(--danger)}
-#chatbar button.danger svg{color:var(--danger)}
-#body{flex:1;min-height:0;overflow-y:auto;padding:4px 14px 16px;-webkit-overflow-scrolling:touch;scroll-behavior:smooth}
-.msg{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:13px 14px;margin-bottom:10px}
-.msg.user{background:#242033;border-color:#494060;margin-left:24px}
-.msg:not(.user){margin-right:24px}
-.who{font-size:10px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase;margin-bottom:6px}
-.txt{white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere}
-.txt p{margin:0 0 10px}
-.txt p:last-child{margin-bottom:0}
-.photo{width:100%;max-width:420px;border-radius:16px;display:block;margin:6px 0}
-.time{font-size:10px;color:var(--muted);margin-top:7px;text-align:right}
-#sendrow{flex:0 0 auto;display:flex;gap:10px;padding:10px 14px calc(12px + env(safe-area-inset-bottom));background:var(--bg);border-top:1px solid var(--line);z-index:6}
-#sendinput{flex:1;min-width:0;min-height:52px;background:var(--surface);border:1px solid var(--line);border-radius:16px;color:var(--text);padding:12px 16px;font:16px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;font-size:16px;outline:none}
-#sendinput::placeholder{color:var(--muted)}
-#sendbtn{flex:0 0 54px;width:54px;height:54px;border:0;border-radius:18px;background:var(--accent);color:#17131f;display:grid;place-items:center;padding:0}
-#sendbtn svg{width:24px;height:24px}
-#memoryview{flex:1;min-height:0;overflow-y:auto;padding:16px 14px calc(18px + env(safe-area-inset-bottom));display:block}
-.memorycard{max-width:680px;margin:0 auto;background:var(--surface);border:1px solid var(--line);border-radius:22px;padding:18px}
-.memoryhead{display:flex;align-items:flex-start;gap:12px}
-.memoryicon{width:44px;height:44px;border-radius:14px;background:#2b2540;color:var(--accent);display:grid;place-items:center;flex:0 0 auto}
-.memoryicon svg{width:24px;height:24px}
-.memorycard h2{font-size:20px;line-height:1.25;margin-bottom:5px}
-.memorycard p{color:var(--muted);font-size:13px;line-height:1.45}
-.memorylabel{display:block;color:var(--text);font-size:13px;font-weight:700;margin-top:18px;margin-bottom:8px}
-#memoryinput{width:100%;min-height:190px;resize:vertical;background:#10131a;border:1px solid var(--line);border-radius:16px;color:var(--text);padding:14px 16px;font:16px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;font-size:16px;outline:none}
-#memoryinput::placeholder{color:var(--muted)}
-.memoryactions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
-.memoryactions button{min-height:52px;border-radius:16px;border:1px solid var(--line);background:var(--surface2);color:var(--text);font-weight:700;font-size:14px;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:10px}
-.memoryactions button svg{width:19px;height:19px}
-#memorysave{background:var(--accent);color:#17131f;border-color:var(--accent)}
-#memoryclear{color:var(--danger)}
-#memorystatus{min-height:22px;margin-top:10px;font-size:13px;color:var(--muted)}
-#modal{position:absolute;inset:0;background:rgba(0,0,0,.62);z-index:20;display:flex;align-items:center;justify-content:center;padding:18px}
-#modalbox{background:var(--surface2);border:1px solid var(--line);border-radius:22px;padding:20px;width:min(92vw,420px);box-shadow:0 18px 50px rgba(0,0,0,.35)}
-#modaltitle{font-weight:750;margin-bottom:12px;font-size:17px}
-#modalinput{width:100%;min-height:50px;background:#10131a;border:1px solid var(--line);border-radius:14px;color:var(--text);padding:12px 14px;font-size:16px;outline:none}
-#modalbtns{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px}
-#modalbtns button{min-height:48px;background:var(--surface);border:1px solid var(--line);border-radius:14px;color:var(--text);font-size:14px;font-weight:700}
-#modalbtns #modalok{background:var(--accent);color:#17131f;border-color:var(--accent)}
-code{background:#20242e;border:1px solid var(--line);border-radius:8px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:#d5c9ff}
-pre{background:#10131a;border:1px solid var(--line);border-radius:14px;padding:12px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0}
-.frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}
-.frac .fn{border-bottom:1.5px solid var(--text);padding:0 5px}
-.frac .fd{padding:0 5px}
-.codebox{background:#10131a;border:1px solid var(--line);border-radius:14px;margin:8px 0;overflow:hidden}
-.codebar{display:flex;justify-content:space-between;align-items:center;background:var(--surface2);padding:7px 10px;font-size:12px;color:var(--muted)}
-.codebar button{background:var(--surface);color:var(--accent);border:1px solid var(--line);border-radius:10px;padding:6px 11px;cursor:pointer;min-height:36px}
-#toast{position:absolute;left:50%;bottom:92px;transform:translateX(-50%);background:var(--surface2);color:var(--text);padding:11px 17px;border-radius:14px;font-weight:650;font-size:13px;border:1px solid var(--line);display:none;z-index:30;max-width:90vw;text-align:center}
-@media(min-width:600px){#appbar{padding-left:22px;padding-right:22px}.tabs,#chatbar,#body,#sendrow{padding-left:22px;padding-right:22px}#memoryview{padding-left:22px;padding-right:22px}}
+.brandtext{min-width:0}.brandtext h1{font-size:14px;line-height:1.2;letter-spacing:.05em;white-space:nowrap}.brandtext span{display:block;color:var(--muted);font-size:11px;margin-top:3px;white-space:nowrap}
+.nav{display:flex;gap:5px;flex:0 0 auto}.navbtn{min-height:44px;min-width:44px;padding:0 9px;border:1px solid var(--line);border-radius:13px;background:var(--surface);color:var(--muted);display:inline-flex;align-items:center;justify-content:center;gap:6px;font-weight:700;font-size:11px}.navbtn.active{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}.navbtn svg{width:19px;height:19px}
+#chatview,#memoryview,#servicesview,#filesview{flex:1;min-height:0;display:flex;flex-direction:column}
+.tabs{display:flex;gap:7px;overflow-x:auto;padding:9px 12px 7px;flex:0 0 auto;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}.tab{flex:0 0 auto;min-height:40px;display:inline-flex;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:13px;padding:0 14px;color:var(--muted);font-size:13px;font-weight:650;cursor:pointer;white-space:nowrap}.tab.sel{background:var(--surface2);color:var(--text);border-color:var(--muted)}
+#switchrow{padding:0 12px 7px;display:none}#switch{width:100%;min-height:44px;background:var(--surface2);color:var(--text);border:1px solid var(--line);border-radius:13px;padding:8px 14px;font-size:13px;font-weight:700}#switch:disabled{color:var(--muted)}
+#hint{font-size:12px;color:var(--muted);text-align:center;padding:0 12px 7px}
+#chatbar{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;padding:0 12px 9px;flex:0 0 auto}#chatbar button{min-height:54px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;background:var(--surface);border:1px solid var(--line);border-radius:14px;color:var(--text);font-size:10px;font-weight:700;padding:6px 3px;line-height:1.15}#chatbar button svg{width:20px;height:20px;color:var(--text)}#chatbar button.danger{color:var(--muted);border-style:dashed}#chatbar button.danger svg{color:var(--muted)}
+#body{flex:1;min-height:0;overflow-y:auto;padding:4px 12px 14px;-webkit-overflow-scrolling:touch;scroll-behavior:smooth;width:min(100%,860px);margin:0 auto}
+.msg{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:12px 13px;margin-bottom:9px}.msg.user{background:var(--surface2);margin-left:22px}.msg:not(.user){margin-right:22px}.who{font-size:10px;letter-spacing:.11em;color:var(--muted);text-transform:uppercase;margin-bottom:6px}.txt{white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere}.txt p{margin:0 0 10px}.txt p:last-child{margin-bottom:0}.photo{width:100%;max-width:420px;border-radius:14px;display:block;margin:6px 0}.time{font-size:10px;color:var(--muted);margin-top:7px;text-align:right}
+.answer-copy{margin-top:9px;min-height:38px}.answer-source{display:none!important}
+#sendrow{flex:0 0 auto;display:flex;gap:9px;padding:9px 12px calc(11px + env(safe-area-inset-bottom));background:var(--bg);border-top:1px solid var(--line);z-index:6;width:min(100%,860px);margin:0 auto}#sendinput{flex:1;min-width:0;min-height:58px;background:var(--surface);border:1px solid var(--line);border-radius:15px;color:var(--text);padding:12px 15px;font:16px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;outline:none}#sendinput::placeholder{color:var(--muted)}#sendbtn{flex:0 0 58px;width:58px;height:58px;border:1px solid var(--accent);border-radius:16px;background:var(--accent);color:var(--accent-text);display:grid;place-items:center;padding:0}#sendbtn svg{width:23px;height:23px}
+#memoryview,#servicesview,#filesview{overflow-y:auto;padding:16px 12px calc(18px + env(safe-area-inset-bottom));display:block}.memorycard,.panelcard{max-width:680px;margin:0 auto;background:var(--surface);border:1px solid var(--line);border-radius:19px;padding:17px}.memoryhead,.panelhead{display:flex;align-items:flex-start;gap:12px}.memoryicon,.panelicon{width:42px;height:42px;border:1px solid var(--line);border-radius:13px;background:var(--surface2);color:var(--text);display:grid;place-items:center;flex:0 0 auto}.memoryicon svg,.panelicon svg{width:23px;height:23px}.memorycard h2,.panelcard h2{font-size:19px;line-height:1.25;margin-bottom:5px}.memorycard p,.panelcard p{color:var(--muted);font-size:13px;line-height:1.45}.memorylabel{display:block;color:var(--text);font-size:13px;font-weight:700;margin-top:18px;margin-bottom:8px}#memoryinput{width:100%;min-height:190px;resize:vertical;background:var(--bg);border:1px solid var(--line);border-radius:15px;color:var(--text);padding:13px 15px;font:16px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;outline:none}#memoryinput::placeholder{color:var(--muted)}.memoryactions{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:12px}.memoryactions button,.widebtn{min-height:52px;border-radius:14px;border:1px solid var(--line);background:var(--surface2);color:var(--text);font-weight:700;font-size:13px;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:10px}.memoryactions button svg,.widebtn svg{width:18px;height:18px}#memorysave{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}#memoryclear{color:var(--muted);border-style:dashed}#memorystatus{min-height:22px;margin-top:10px;font-size:13px;color:var(--muted)}
+.servicelist,.filelist{display:grid;gap:9px;margin-top:17px}.serviceitem,.fileitem{display:flex;align-items:center;gap:11px;min-height:62px;padding:10px 11px;background:var(--surface2);border:1px solid var(--line);border-radius:13px;color:var(--text);text-decoration:none}.serviceicon,.fileicon{width:34px;height:34px;border:1px solid var(--line);border-radius:10px;display:grid;place-items:center;flex:0 0 auto}.serviceicon svg,.fileicon svg{width:19px;height:19px}.servicetext,.filemeta{min-width:0;flex:1}.servicetext strong,.filemeta strong{display:block;font-size:14px;line-height:1.3;overflow-wrap:anywhere}.servicetext span,.filemeta span{display:block;color:var(--muted);font-size:12px;margin-top:3px}.status{color:var(--muted);font-size:12px;white-space:nowrap}.fileitem:hover{border-color:var(--muted)}.panelactions{display:grid;gap:9px;margin-top:14px}.empty{padding:20px 8px;text-align:center;color:var(--muted);font-size:14px}.loading{padding:18px 4px;color:var(--muted);font-size:13px}
+code{background:var(--surface2);border:1px solid var(--line);border-radius:8px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:var(--text)}pre{background:var(--bg);border:1px solid var(--line);border-radius:13px;padding:12px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0;tab-size:4}.frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}.frac .fn{border-bottom:1.5px solid var(--text);padding:0 5px}.frac .fd{padding:0 5px}.codebox{background:var(--bg);border:1px solid var(--line);border-radius:13px;margin:8px 0;overflow:hidden}.codebar{display:flex;justify-content:space-between;align-items:center;gap:8px;background:var(--surface2);padding:7px 9px;font-size:12px;color:var(--muted)}.codebar .copybtn{min-height:38px;padding:6px 9px}.copybtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:10px;cursor:pointer}.copybtn:active,.copybtn.done{background:var(--surface2);color:var(--muted)}.copyicon{width:16px;height:16px}
+#modal{position:absolute;inset:0;background:rgba(0,0,0,.65);z-index:20;display:flex;align-items:center;justify-content:center;padding:18px}#modalbox{background:var(--surface2);border:1px solid var(--line);border-radius:19px;padding:19px;width:min(92vw,420px);box-shadow:0 18px 50px rgba(0,0,0,.35)}#modaltitle{font-weight:750;margin-bottom:12px;font-size:17px}#modalinput{width:100%;min-height:50px;background:var(--bg);border:1px solid var(--line);border-radius:13px;color:var(--text);padding:12px 14px;font-size:16px;outline:none}#modalbtns{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:13px}#modalbtns button{min-height:48px;background:var(--surface);border:1px solid var(--line);border-radius:13px;color:var(--text);font-size:14px;font-weight:700}#modalbtns #modalok{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}
+#toast{position:absolute;left:50%;bottom:92px;transform:translateX(-50%);background:var(--surface2);color:var(--text);padding:11px 16px;border-radius:13px;font-weight:650;font-size:13px;border:1px solid var(--line);display:none;z-index:30;max-width:90vw;text-align:center}
+@media(max-width:600px){.brandtext{display:none}.nav{gap:4px}.navbtn{width:40px;min-width:40px;padding:0}.navbtn span{display:none}#appbar{padding-left:10px;padding-right:10px}.tabs,#chatbar,#body,#sendrow{padding-left:10px;padding-right:10px}#memoryview,#servicesview,#filesview{padding-left:10px;padding-right:10px}#chatbar button span{display:none}#chatbar button{min-height:48px}.msg.user{margin-left:14px}.msg:not(.user){margin-right:14px}}
+@media(min-width:700px){#appbar{padding-left:20px;padding-right:20px}.tabs,#chatbar,#body,#sendrow{padding-left:20px;padding-right:20px}#memoryview,#servicesview,#filesview{padding-left:20px;padding-right:20px}.navbtn span{display:inline}.navbtn{min-width:52px}.brandtext{display:block}}
+@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--surface2:#e9e9e9;--line:#d2d2d2;--text:#151515;--muted:#606060;--accent:#151515;--accent2:#404040;--accent-text:#fff;--danger:#151515}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
 </style></head><body>
 <div id="appbar">
-  <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="3.2"/></svg></div><div class="brandtext"><h1>ARMANI AI</h1><span>__H_mini.private_chats__</span></div></div>
+  <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg></div><div class="brandtext"><h1>ARMANI AI</h1><span>__H_mini.private_chats__</span></div></div>
   <nav class="nav" aria-label="__H_mini.sections__">
-    <button id="chatsnav" class="navbtn active" onclick="showSection('chats')" aria-label="__H_nav.chats__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H8l-4 3V5z"/><path d="M8 9h8M8 12h5"/></svg><span>__H_nav.chats__</span></button>
-    <button id="memorynav" class="navbtn" onclick="showSection('memory')" aria-label="__H_nav.memory__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4a3 3 0 0 0-3 3v1a3 3 0 0 0-1 5.8V16a3 3 0 0 0 3 3h1V4H9zM15 4a3 3 0 0 1 3 3v1a3 3 0 0 1 1 5.8V16a3 3 0 0 1-3 3h-1V4h0z"/><path d="M9 9h6M9 14h6"/></svg><span>__H_nav.memory__</span></button>
-    <button id="langurenav" class="navbtn" onclick="openLanguage()" aria-label="__H_language.mini_title__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg><span>__H_nav.language__</span></button>
+    <button id="chatsnav" data-section="chats" class="navbtn active" onclick="showSection('chats')" aria-label="__H_nav.chats__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H8l-4 3V5z"/><path d="M8 9h8M8 12h5"/></svg><span>__H_nav.chats__</span></button>
+    <button id="servicesnav" data-section="services" class="navbtn" onclick="showSection('services')" aria-label="__H_nav.services__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 14.5 14.5 9M7 17l-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0M17 7l1-1a3.5 3.5 0 0 1 5 5l-4 4a3.5 3.5 0 0 1-5 0" transform="translate(-1 -1) scale(.92)"/></svg><span>__H_nav.services__</span></button>
+    <button id="filesnav" data-section="files" class="navbtn" onclick="showSection('files')" aria-label="__H_nav.files__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h6l2 2h10v11H3z"/><path d="M3 7V5h6l2 2M8 13h8M8 16h5"/></svg><span>__H_nav.files__</span></button>
+    <button id="memorynav" data-section="memory" class="navbtn" onclick="showSection('memory')" aria-label="__H_nav.memory__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4a3 3 0 0 0-3 3v1a3 3 0 0 0-1 5.8V16a3 3 0 0 0 3 3h1V4H9zM15 4a3 3 0 0 1 3 3v1a3 3 0 0 1 1 5.8V16a3 3 0 0 1-3 3h-1V4h0z"/><path d="M9 9h6M9 14h6"/></svg><span>__H_nav.memory__</span></button>
+    <button id="langurenav" class="navbtn" onclick="openLanguage()" aria-label="__H_language.mini_title__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg><span>__H_nav.language__</span></button>
   </nav>
 </div>
 <section id="chatview">
@@ -953,6 +1066,20 @@ pre{background:#10131a;border:1px solid var(--line);border-radius:14px;padding:1
     <div id="memorystatus" role="status" aria-live="polite"></div>
   </div>
 </section>
+<section id="servicesview" hidden>
+  <div class="panelcard">
+    <div class="panelhead"><div class="panelicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 14.5 14.5 9M7 17l-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0M17 7l1-1a3.5 3.5 0 0 1 5 5l-4 4a3.5 3.5 0 0 1-5 0" transform="translate(-1 -1) scale(.92)"/></svg></div><div><h2>__H_mini.services_title__</h2><p>__H_mini.services_note__</p></div></div>
+    <div id="serviceslist" class="servicelist"><div class="loading">__H_common.loading__</div></div>
+    <div class="panelactions"><button class="widebtn" onclick="manageServices()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H8l-4 3V5z"/><path d="M8 9h8M8 12h5"/></svg><span>__H_mini.manage_bot__</span></button></div>
+  </div>
+</section>
+<section id="filesview" hidden>
+  <div class="panelcard">
+    <div class="panelhead"><div class="panelicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h6l2 2h10v11H3z"/><path d="M3 7V5h6l2 2M8 13h8M8 16h5"/></svg></div><div><h2>__H_mini.files_title__</h2><p>__H_mini.files_note__</p></div></div>
+    <div id="fileslist" class="filelist"><div class="loading">__H_common.loading__</div></div>
+    <div id="fileactions" class="panelactions" hidden><a class="widebtn" id="downloadall" href="#" download><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 20h16"/></svg><span>__H_mini.download_all__</span></a><a class="widebtn" id="opensite" href="#" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg><span>__H_mini.open_site__</span></a></div>
+  </div>
+</section>
 <div id="modal" style="display:none">
   <div id="modalbox">
     <div id="modaltitle">__H_chat.rename_title__</div>
@@ -964,6 +1091,7 @@ pre{background:#10131a;border:1px solid var(--line);border-radius:14px;padding:1
 <script>
 const I18N=__I18N__;
 const tr=(key,vars={})=>{let s=I18N[key]||key;for(const [k,v] of Object.entries(vars))s=s.split('{'+k+'}').join(v);return s};
+__COPY_JS__
 const TOKEN="__TOKEN__";function openLanguage(){location.href='/chats/'+TOKEN+'/language'}let viewId=__VIEW__,curIdNow=__CUR__,lastId=__LASTID__;
 let currentSection='chats',memoryLoaded=false,memorySaving=false;
 function fit(){
@@ -985,13 +1113,74 @@ fit();
 function toast(t){const el=document.getElementById('toast');el.textContent=t;el.style.display='block';setTimeout(()=>el.style.display='none',1800)}
 function showSection(name){
   currentSection=name;
-  const chats=name==='chats';
-  document.getElementById('chatview').hidden=!chats;
-  document.getElementById('memoryview').hidden=chats;
-  document.getElementById('chatsnav').classList.toggle('active',chats);
-  document.getElementById('memorynav').classList.toggle('active',!chats);
-  if(!chats&&!memoryLoaded)loadMemory();
-  if(chats)setTimeout(fit,0);
+  for(const section of ['chats','memory','services','files']){
+    const view=document.getElementById(section+'view');
+    if(view)view.hidden=section!==name;
+    const nav=document.getElementById(section+'nav');
+    if(nav)nav.classList.toggle('active',section===name);
+  }
+  if(name==='memory'&&!memoryLoaded)loadMemory();
+  if(name==='services')loadServices();
+  if(name==='files')loadFiles();
+  if(name==='chats')setTimeout(fit,0);
+}
+function _panelIcon(kind){
+  const paths={
+    link:'<path d="M9.5 14.5 14.5 9M7 17l-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0M17 7l1-1a3.5 3.5 0 0 1 5 5l-4 4a3.5 3.5 0 0 1-5 0"/>',
+    file:'<path d="M3 7h6l2 2h10v11H3z"/><path d="M3 7V5h6l2 2M8 13h8M8 16h5"/>'
+  };
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[kind]||paths.file}</svg>`;
+}
+async function loadServices(){
+  const box=document.getElementById('serviceslist');if(!box)return;
+  box.innerHTML=`<div class="loading">${tr('common.loading')}</div>`;
+  try{
+    const r=await fetch('/chats/'+TOKEN+'/services',{cache:'no-store'});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(d.error||tr('chat.load_error'));
+    box.replaceChildren();
+    (d.services||[]).forEach(item=>{
+      const row=document.createElement('div');row.className='serviceitem';
+      row.innerHTML=`<div class="serviceicon">${_panelIcon('link')}</div><div class="servicetext"><strong></strong><span></span></div><div class="status"></div>`;
+      row.querySelector('strong').textContent=item.title;
+      row.querySelector('.servicetext span').textContent=tr(item.linked?'services.linked_status':'services.unlinked_status');
+      row.querySelector('.status').textContent=item.linked?'✓':'—';
+      box.appendChild(row);
+    });
+    if(!(d.services||[]).length)box.innerHTML=`<div class="empty">${tr('mini.services_note')}</div>`;
+  }catch(e){box.innerHTML=`<div class="empty">${tr('chat.load_error')}</div>`}
+}
+function manageServices(){
+  try{
+    if(window.Telegram&&Telegram.WebApp&&Telegram.WebApp.sendData){
+      Telegram.WebApp.sendData('services');toast(tr('mini.manage_bot'));
+    }else toast(tr('mini.services_note'));
+  }catch(e){toast(tr('mini.services_note'))}
+}
+async function loadFiles(){
+  const box=document.getElementById('fileslist');if(!box)return;
+  box.innerHTML=`<div class="loading">${tr('common.loading')}</div>`;
+  document.getElementById('fileactions').hidden=true;
+  try{
+    const r=await fetch('/chats/'+TOKEN+'/files',{cache:'no-store'});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(d.error||tr('chat.load_error'));
+    box.replaceChildren();
+    (d.files||[]).forEach(item=>{
+      const a=document.createElement('a');a.className='fileitem';a.href=item.url;a.download=item.name;
+      a.innerHTML=`<div class="fileicon">${_panelIcon('file')}</div><div class="filemeta"><strong></strong><span></span></div>`;
+      a.querySelector('strong').textContent=item.name;
+      a.querySelector('span').textContent=tr('mini.file_size',{size:Math.max(1,Math.round(item.size/1024))});
+      box.appendChild(a);
+    });
+    if(!(d.files||[]).length)box.innerHTML=`<div class="empty">${tr('mini.empty_files')}</div>`;
+    else{
+      document.getElementById('fileactions').hidden=false;
+      document.getElementById('downloadall').href='/chats/'+TOKEN+'/files.zip';
+      if(d.site_url)document.getElementById('opensite').href=d.site_url;
+      else document.getElementById('opensite').hidden=true;
+    }
+  }catch(e){box.innerHTML=`<div class="empty">${tr('chat.load_error')}</div>`}
 }
 async function loadMemory(){
   const status=document.getElementById('memorystatus');status.textContent=tr('common.loading');
@@ -1058,13 +1247,13 @@ async function sendMsg(){
   body.lastElementChild.querySelector('.txt').textContent=text;
   const wantsImg=/нарисуй|сгенерируй|картинк|draw|generate|image|画|生成|图片/i.test(text);
   const pend=document.createElement('div');pend.className='msg';
-  pend.innerHTML=`<div class='who'>ARMANI AI</div><div class='txt'>⏳ ${wantsImg?tr('chat.drawing'):tr('chat.thinking')}</div>`;
+  pend.innerHTML=`<div class='who'>ARMANI AI</div><div class='txt'>${wantsImg?tr('chat.drawing'):tr('chat.thinking')}</div>`;
   body.appendChild(pend);body.scrollTop=body.scrollHeight;
   let d;
   try{
     const r=await fetch('/chats/'+TOKEN+'/send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:viewId,text})});
     d=await r.json();
-    if(!r.ok||d.error){pend.querySelector('.txt').textContent='⚠ '+(d.error||tr('mini.send_failed'));}
+    if(!r.ok||d.error){pend.querySelector('.txt').textContent=d.error||tr('mini.send_failed');}
     else{
       pend.outerHTML=d.answer_html;
       curIdNow=viewId;paintSwitch();
@@ -1139,34 +1328,26 @@ setInterval(async()=>{
   }catch(e){}
 },3000);
 paintSwitch();
-function copyEl(b){navigator.clipboard.writeText(b.closest('.codebox').querySelector('code').innerText);b.textContent='✓';setTimeout(()=>b.textContent=tr('chat.copy'),1200)}
 </script></body></html>"""
 
 
 SHARE_PAGE = """<!doctype html><html lang="__LANG__"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>__TITLE__</title>
 <style>
-:root{color-scheme:dark}
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:#0b0d12;color:#f1f3f8;font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif}
-#hdr{padding:16px 16px 12px;font-size:17px;font-weight:800;position:sticky;top:0;background:#0b0d12;border-bottom:1px solid #2a2f3a}
-#bd{max-width:760px;margin:0 auto;padding:16px 14px 40px}
-.msg{background:#151820;border:1px solid #2a2f3a;border-radius:14px;padding:14px;margin-bottom:12px;box-shadow:none}
-.msg.user{background:#242033;border-color:#494060}
-.who{font-size:10px;letter-spacing:.12em;color:#9aa3b2;text-transform:uppercase;margin-bottom:6px}
-.txt{white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere}
-.txt p{margin:0 0 10px}
-.photo{width:100%;max-width:420px;border-radius:14px;display:block;margin:6px 0}
-.time{font-size:10px;color:#9aa3b2;margin-top:7px;text-align:right}
-code{background:#20242e;border:1px solid #2a2f3a;border-radius:8px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:#d5c9ff}
-pre{background:#10131a;border:1px solid #2a2f3a;border-radius:14px;padding:12px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0}
-.frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}
-.frac .fn{border-bottom:1.5px solid #f1f3f8;padding:0 5px}
-.frac .fd{padding:0 5px}
+:root{color-scheme:dark;--bg:#0a0a0a;--surface:#141414;--surface2:#1d1d1d;--line:#303030;--text:#f4f4f4;--muted:#a3a3a3;--accent:#f4f4f4;--accent-text:#111}
+*{box-sizing:border-box;margin:0;padding:0}[hidden]{display:none!important}
+body{background:var(--bg);color:var(--text);font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;padding:calc(14px + env(safe-area-inset-top)) 14px calc(28px + env(safe-area-inset-bottom))}
+#hdr{max-width:760px;margin:0 auto;padding:0 0 14px;font-size:17px;font-weight:800;display:flex;align-items:center;gap:9px;border-bottom:1px solid var(--line)}
+#hdr svg{width:23px;height:23px}#bd{max-width:760px;margin:0 auto;padding:16px 0 0}
+.msg{background:var(--surface);border:1px solid var(--line);border-radius:15px;padding:13px;margin-bottom:11px}.msg.user{background:var(--surface2)}.who{font-size:10px;letter-spacing:.11em;color:var(--muted);text-transform:uppercase;margin-bottom:6px}.txt{white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere}.txt p{margin:0 0 10px}.photo{width:100%;max-width:420px;border-radius:14px;display:block;margin:6px 0}.time{font-size:10px;color:var(--muted);margin-top:7px;text-align:right}
+code{background:var(--surface2);border:1px solid var(--line);border-radius:8px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:var(--text)}pre{background:var(--bg);border:1px solid var(--line);border-radius:13px;padding:12px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0;tab-size:4}.frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}.frac .fn{border-bottom:1.5px solid var(--text);padding:0 5px}.frac .fd{padding:0 5px}
+.codebox{background:var(--bg);border:1px solid var(--line);border-radius:13px;margin:8px 0;overflow:hidden}.codebar{display:flex;justify-content:space-between;align-items:center;gap:8px;background:var(--surface2);padding:7px 9px;font-size:12px;color:var(--muted)}.copybtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:10px;cursor:pointer;min-height:38px;padding:6px 9px;font:inherit;font-size:12px}.copybtn:active,.copybtn.done{background:var(--surface2);color:var(--muted)}.copyicon{width:16px;height:16px}.answer-copy{margin-top:9px}.answer-source{display:none!important}
+@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--surface2:#e9e9e9;--line:#d2d2d2;--text:#151515;--muted:#606060;--accent:#151515;--accent-text:#fff}}
 </style></head><body>
-<div id="hdr">🗂 __TITLE__</div>
+<div id="hdr"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg><span>__TITLE__</span></div>
 <div id="bd">__BODY__</div>
+<script>const I18N=__I18N__;const tr=(key)=>I18N[key]||key;__COPY_JS__</script>
 </body></html>"""
 
 
@@ -1269,7 +1450,7 @@ async def chats_send(request: web.Request) -> web.Response:
             answer_html = (
                 "<div class='msg'><div class='who'>ARMANI AI</div><div class='txt'>"
                 f"<img class='photo' src='{_img_url}' alt='{_tr('chat.image_alt')}'>"
-                f"<div class='time'>🖼 {html.escape(model)}</div></div></div>"
+                f"<div class='time'>{html.escape(model)}</div></div></div>"
             )
             _mirror_photo(uid, img, text, label)
         else:
@@ -1279,10 +1460,9 @@ async def chats_send(request: web.Request) -> web.Response:
             )
             _u2 = db.add_history(uid, "user", text)
             _a2 = db.add_history(uid, "assistant", answer)
-            answer_html = (
-                "<div class='msg'><div class='who'>ARMANI AI</div>"
-                f"<div class='txt'>{_answer_html(answer)}</div>"
-                f"<div class='time'>{now_str}</div></div>"
+            answer_html = _message_html(
+                {"role": "assistant", "content": answer, "time": now_str},
+                f"/chats/{request.match_info['token']}",
             )
             _mirror_text(uid, text, answer, split_llm_answer, label, label_html)
     except ProviderError:
@@ -1444,16 +1624,9 @@ async def chats_poll(request: web.Request) -> web.Response:
     msgs = db.chat_messages_after(chat_id, after)
     out = []
     for m in msgs:
-        inner = html.escape(m["content"]) if m["role"] == "user" else _answer_html(m["content"])
-        inner = photos.render_photos(inner, f"/chats/{request.match_info['token']}")
-        inner = photos.render_history_labels(inner)
-        who = _tr("chat.user") if m["role"] == "user" else "ARMANI AI"
-        cls = "msg user" if m["role"] == "user" else "msg"
         out.append({
             "id": m["id"], "role": m["role"],
-            "html": (f"<div class='{cls}'><div class='who'>{who}</div>"
-                     f"<div class='txt'>{inner}</div>"
-                     f"<div class='time'>{html.escape(m['time'])}</div></div>"),
+            "html": _message_html(m, f"/chats/{request.match_info['token']}"),
         })
     return web.json_response({
         "messages": out,
@@ -1491,6 +1664,10 @@ def build_app() -> web.Application:
     app.router.add_get("/chats/{token}", chats_page)
     app.router.add_get("/chats/{token}/memory", chats_memory_get)
     app.router.add_post("/chats/{token}/memory", chats_memory_save)
+    app.router.add_get("/chats/{token}/services", chats_services)
+    app.router.add_get("/chats/{token}/files", chats_files)
+    app.router.add_get("/chats/{token}/files.zip", chats_files_zip)
+    app.router.add_get("/chats/{token}/files/{path:.*}", chats_file)
     app.router.add_get("/chats/{token}/messages", chats_messages)
     app.router.add_post("/chats/{token}/switch", chats_switch)
     app.router.add_post("/chats/{token}/send", chats_send)
