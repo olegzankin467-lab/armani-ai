@@ -1034,9 +1034,19 @@ _TRANSLATIONS.update({
         "usage Token：<b>{tokens}</b> · 请求：{requests} · 无 usage：{missing}",
     ),
     "quota.no_usage": (
-        "usage API ещё не вернул токены (запросов: {requests})",
-        "API has not returned usage tokens yet (requests: {requests})",
-        "API 尚未返回 usage Token（请求：{requests}）",
+        "usage не вернулся для записанных запросов (запросов: {requests})",
+        "API returned no usage for recorded requests (requests: {requests})",
+        "API 未返回这些记录的 usage（请求：{requests}）",
+    ),
+    "quota.no_records": (
+        "Нет записей, связанных с текущим ключом; исторические данные неизвестны",
+        "No records are linked to the current key; historical data is unknown",
+        "没有与当前密钥关联的记录；历史数据未知",
+    ),
+    "quota.history_unknown": (
+        "Учёт по ключам и моделям начат в этой версии; значения до его запуска неизвестны. Показаны только новые записи.",
+        "Usage accounting by key and model starts with this version; earlier values are unknown. Only new records are shown.",
+        "各密钥和模型的用量统计从本版本开始；此前的数值未知，仅显示新记录。",
     ),
     "quota.key_total": (
         "Итого по полученному usage: токены <b>{tokens}</b> · запросов: {requests}",

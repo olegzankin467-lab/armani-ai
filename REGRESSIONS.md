@@ -37,9 +37,11 @@ a push as successful without it.
   **pre-request tier selection**, not an error fallback. Once Carbon is selected,
   only its fixed route is used. Agent mode is separate and always uses its Terra
   route. Do not change either behavior into a provider cascade.
-- Admin `/addkey` tests the exact fixed model before saving. `/addapi` entries
-  are archive/display data only; `/apis` never exposes keys. `/setmodel` does
-  not change provider or model mapping.
+- Admin `/addkey` tests the exact fixed model before saving through the direct
+  `_test_admin_key` POST. `/addapi` performs a separate explicit admin POST for
+  an archive provider; archive entries are display data only and are not active
+  Armani routes. Neither diagnostic is invoked by `/keys`, and `/apis` never
+  exposes keys. `/setmodel` does not change provider or model mapping.
 
 ### Key/model usage accounting
 
@@ -47,15 +49,21 @@ a push as successful without it.
   administrator-only message; report-generation errors produce an honest error
   instead of a silent no-op.
 - The report has two LLM-key groups: **CheapToken** for Flash, Carbon and the
-  Terra agent, and **CheapDev** for Neon. Keys are masked; every active model,
-  including `gpt-6.1-terra`, is listed even when no usage has arrived yet.
+  Terra agent, and **CheapDev** for Neon. Keys are masked; every fixed model,
+  including `gpt-6.1-terra`, is listed even when its key is missing or no usage
+  has arrived yet. A missing key is shown as `—`, not hidden.
 - SQLite table `model_usage` stores only `key_id`, `model`, `tokens`, `requests`
   and `usage_reports`; raw API keys are never written. Aggregation is by provider
   key id and model, so Terra usage is grouped with CheapToken rather than shown
   as a third key.
 - Ordinary responses, non-SSE stream responses, SSE usage chunks and agent
-  main/final/forced-final responses use the same recorder. If usage is absent,
-  the request is marked as missing usage; per-model tokens are never invented.
+  main/final/forced-final responses use the same recorder. An interrupted
+  HTTP-200 SSE stream is recorded once in `finally`; a missing usage chunk is
+  marked, never estimated. Agent retries and finalization count each successful
+  HTTP response once, without counting failed attempts twice.
+- If usage is absent, the request is marked as missing usage; per-model tokens
+  are never invented. The report explicitly says that historical values before
+  this accounting version are unknown and shows only new ledger records.
 - Reported tokens are `usage.total_tokens`, not a guaranteed provider balance
   deduction. Model multipliers can make the balance charge different; exact
   provider balances must be checked in the provider cabinet.
@@ -165,17 +173,20 @@ a push as successful without it.
   route returns the final answer.
 - `agent_retry_uses_same_fixed_route` and
   `agent_malformed_response_forced_final` — agent retry/finalization stays on
-  the dedicated Terra route and finalization has no tools.
+  the dedicated Terra route, finalization has no tools, and usage is recorded
+  once per successful response.
 - `provider_transport_errors_are_wrapped` — invalid JSON and stream network
   failures become honest `ProviderError` instances.
 - `model_usage_storage`, `api_usage_by_key_and_model`,
-  `keys_report_by_key_and_model`, `keys_admin_feedback` and
-  `stream_usage_recording` — per-key/model usage, Terra grouping, masked keys,
-  admin feedback and SSE usage accounting stay covered.
+  `keys_report_by_key_and_model`, `keys_report_missing_key_and_history`,
+  `keys_admin_feedback`, `stream_usage_recording` and
+  `stream_interrupted_usage_recorded_once` — per-key/model usage, Terra
+  grouping, masked keys, missing-key/history labeling, admin feedback and
+  exactly-once SSE usage accounting stay covered.
 
 ## 7. Verification status
 
-The hermetic regression suite contains 90 tests and is the deployment gate.
+The hermetic regression suite contains 92 tests and is the deployment gate.
 Earlier live probes confirmed canonical CheapDev text/vision, CheapToken text,
 Carbon media reader, Flash/Neon/Carbon media executors, synthetic media
 preprocessing and Groq STT. The Carbon/Grok route, xhigh reasoning setting and
@@ -205,7 +216,10 @@ verifies basic Neon/Qwen vision only. Live Flash reader → DeepSeek executor,
 OCR accuracy, automatic retries, and real Telegram photo E2E remain unverified;
 no additional paid retry was made.
 
-The `/keys` per-key/model ledger and the `{key}` placeholder fix are covered
-only by hermetic tests so far; no live paid test was run for this feature.
+The `/keys` per-key/model ledger, the non-conflicting `masked` placeholder,
+missing-key display, historical-unknown labeling and interrupted-SSE accounting
+are covered by hermetic tests so far; no live paid test was run for this feature.
 Streaming usage is recorded when the provider returns it, and missing usage is
-explicitly marked rather than estimated per model.
+explicitly marked rather than estimated per model. The actual Telegram `/keys`
+response and production ledger rows still require an admin-only Telegram check;
+no production database contents were read during the read-only audit.

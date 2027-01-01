@@ -181,34 +181,38 @@ async def _post_chat_stream(base: str, key: str, payload: dict, timeout: int = 2
                     yield c
                 return
             usage_data = None
-            async for line in r.aiter_lines():
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if not data:
-                    continue
-                if data == "[DONE]":
-                    break
-                try:
-                    obj = json.loads(data)
-                except Exception:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                usage = obj.get("usage")
-                if isinstance(usage, dict) and usage:
-                    usage_data = usage
-                choices = obj.get("choices") or [{}]
-                ch = choices[0] if choices else {}
-                if not isinstance(ch, dict):
-                    continue
-                delta = (ch.get("delta") or {}).get("content") or (ch.get("message") or {}).get("content")
-                if delta:
-                    yield delta
-            _record_api_usage(
-                base, payload,
-                {"usage": usage_data} if usage_data is not None else {},
-            )
+            try:
+                async for line in r.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data:
+                        continue
+                    if data == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    usage = obj.get("usage")
+                    if isinstance(usage, dict) and usage:
+                        usage_data = usage
+                    choices = obj.get("choices") or [{}]
+                    ch = choices[0] if choices else {}
+                    if not isinstance(ch, dict):
+                        continue
+                    delta = (ch.get("delta") or {}).get("content") or (ch.get("message") or {}).get("content")
+                    if delta:
+                        yield delta
+            finally:
+                # Record once even when the connection is interrupted after an
+                # HTTP 200. A missing usage chunk is marked, never estimated.
+                _record_api_usage(
+                    base, payload,
+                    {"usage": usage_data} if usage_data is not None else {},
+                )
 
 
 _UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
@@ -775,13 +779,20 @@ def keys_quota_text() -> str:
 
     routes = []
     for tid, tier in config.TIERS.items():
-        for base, key, model, _label in provider_chain(tid):
-            routes.append((
-                _usage_key_id(base), base, key, model,
-                f"{tier['emoji']} {tier['label']}",
-            ))
+        # Use the fixed descriptor, not the active chain: a missing key must not
+        # make an entire provider disappear from the admin report.
+        route = fixed_route(tid)
+        if route is None or not route[0] or not route[2]:
+            continue
+        base, key, model, _label = route
+        routes.append((
+            _usage_key_id(base), base, key, model,
+            f"{tier['emoji']} {tier['label']}",
+        ))
     # Agent uses the same CheapToken key as Flash/Carbon, but has its own model.
-    for base, key, model, _label in provider_chain("agent"):
+    route = fixed_route("agent")
+    if route is not None and route[0] and route[2]:
+        base, key, model, _label = route
         routes.append((
             _usage_key_id(base), base, key, model, i18n.t("quota.agent_tier"),
         ))
@@ -825,7 +836,9 @@ def keys_quota_text() -> str:
             f"\n<b>{_h.escape(provider_name)}</b> "
             + i18n.t("quota.key", masked=_mask(group["key"]))
         )
-        rows = rows_by_key.get(key_id, {})
+        # Do not attribute old provider-level rows to a missing or replacement
+        # key. In that case the report says that no rows are linked to it.
+        rows = rows_by_key.get(key_id, {}) if group["key"] else {}
         model_names = list(dict.fromkeys([*group["models"], *rows]))
         total_tokens = total_requests = 0
         has_usage = False
@@ -842,7 +855,12 @@ def keys_quota_text() -> str:
             total_tokens += tokens
             total_requests += requests
             has_usage = has_usage or reports > 0
-            if row is None or reports == 0:
+            if row is None:
+                out.append(
+                    "   " + model_html + " — "
+                    + i18n.t("quota.no_records")
+                )
+            elif reports == 0:
                 out.append(
                     "   " + model_html + " — "
                     + i18n.t("quota.no_usage", requests=_num(requests))
@@ -871,6 +889,7 @@ def keys_quota_text() -> str:
         out.append("   " + i18n.t("common.key_missing"))
     if usage_error:
         out.append("\n" + i18n.t("quota.usage_unavailable"))
+    out.append("\n" + i18n.t("quota.history_unknown"))
     out.append("\n" + i18n.t("quota.footer"))
     return "\n".join(out)
 

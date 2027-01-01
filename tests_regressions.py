@@ -873,7 +873,7 @@ def keys_report_by_key_and_model():
     """/keys shows two provider sections, all models and masked keys."""
     import db
 
-    old_chain = qwen.provider_chain
+    old_fixed = qwen.fixed_route
     old_rows = db.model_usage_rows
     routes = {
         "flash": ("https://cheaptoken.ru/v1", "cheaptoken-secret-123", "deepseek-v4-pro", "cheaptoken"),
@@ -887,12 +887,12 @@ def keys_report_by_key_and_model():
         {"key_id": "cheaptoken", "model": "gpt-6.1-terra", "tokens": 1044, "requests": 1, "usage_reports": 1},
         {"key_id": "cheapdev", "model": "qwen4-max", "tokens": 1812, "requests": 1, "usage_reports": 1},
     ]
-    qwen.provider_chain = lambda tier: [routes[tier]] if tier in routes else []
+    qwen.fixed_route = lambda tier: routes.get(tier)
     db.model_usage_rows = lambda: rows
     try:
         text = qwen.keys_quota_text()
     finally:
-        qwen.provider_chain = old_chain
+        qwen.fixed_route = old_fixed
         db.model_usage_rows = old_rows
     assert text.count("<b>CheapToken</b>") == 1, text
     assert text.count("<b>CheapDev</b>") == 1, text
@@ -903,7 +903,40 @@ def keys_report_by_key_and_model():
     assert "cheaptoken-secret-123" not in text
     assert "cheapdev-secret-123" not in text
     assert "🤖 Агент" in text
-    assert "usage API ещё не вернул токены" in text
+    assert "usage не вернулся для записанных запросов" in text
+    assert "Учёт по ключам и моделям начат в этой версии" in text
+
+
+def keys_report_missing_key_and_history():
+    """A missing key stays visible and historical values are explicitly unknown."""
+    import db
+
+    old_fixed = qwen.fixed_route
+    old_rows = db.model_usage_rows
+    routes = {
+        "flash": ("https://cheaptoken.ru/v1", "", "deepseek-v4-pro", "cheaptoken"),
+        "carbon": ("https://cheaptoken.ru/v1", "", "grok-4.7", "cheaptoken"),
+        "neon": ("https://cheapdev.ru/v1", "cheapdev-secret-123", "qwen4-max", "cheapdev"),
+        "agent": ("https://cheaptoken.ru/v1", "", "gpt-6.1-terra", "cheaptoken-agent"),
+    }
+    qwen.fixed_route = lambda tier: routes.get(tier)
+    db.model_usage_rows = lambda: [{
+        "key_id": "cheaptoken", "model": "deepseek-v4-pro",
+        "tokens": 999, "requests": 1, "usage_reports": 1,
+    }]
+    try:
+        text = qwen.keys_quota_text()
+    finally:
+        qwen.fixed_route = old_fixed
+        db.model_usage_rows = old_rows
+
+    assert text.count("<b>CheapToken</b>") == 1, text
+    assert text.count("<b>CheapDev</b>") == 1, text
+    assert "· ключ <code>—</code>" in text, text
+    assert "Нет записей, связанных с текущим ключом; исторические данные неизвестны" in text, text
+    assert "Учёт по ключам и моделям начат в этой версии" in text, text
+    assert "cheapdev-secret-123" not in text, text
+    assert "999" not in text, "unattributed rows must not be shown under a missing key"
 
 
 def keys_admin_feedback():
@@ -1010,6 +1043,93 @@ def stream_usage_recording():
     assert chunks == ["ок"], chunks
     assert model_calls == [(17, "cheapdev", "qwen4-max", True)], model_calls
     assert global_calls == [17], global_calls
+
+
+def stream_interrupted_usage_recorded_once():
+    """Interrupted HTTP-200 SSE streams are recorded once, including missing usage."""
+    import httpx
+    from unittest.mock import patch
+
+    import db
+
+    old_model = db.record_model_usage
+    old_global = db.record_usage
+    model_calls = []
+    global_calls = []
+    db.record_model_usage = lambda tokens, key_id, model, usage_reported=True: model_calls.append(
+        (tokens, key_id, model, usage_reported)
+    )
+    db.record_usage = lambda n: global_calls.append(n)
+
+    class Response:
+        status_code = 200
+        headers = {"content-type": "text/event-stream"}
+
+        def __init__(self, usage):
+            self.usage = usage
+
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"part"}}]}'
+            if self.usage is not None:
+                yield f'data: {{"choices":[],"usage":{{"total_tokens":{self.usage}}}}}'
+            raise httpx.HTTPError("synthetic interruption")
+
+    class StreamContext:
+        def __init__(self, response):
+            self.response = response
+
+        async def __aenter__(self):
+            return self.response
+
+        async def __aexit__(self, *args):
+            return False
+
+    class Client:
+        def __init__(self, response):
+            self.response = response
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return StreamContext(self.response)
+
+    async def collect():
+        chunks = []
+        try:
+            async for chunk in qwen._post_chat_stream(
+                "https://cheapdev.ru/v1", "secret",
+                {"model": "qwen4-max", "messages": []},
+            ):
+                chunks.append(chunk)
+        except httpx.HTTPError:
+            pass
+        else:
+            raise AssertionError("interrupted stream did not propagate its error")
+        return chunks
+
+    def run(response):
+        with patch.object(
+            qwen.httpx, "AsyncClient", lambda *args, **kwargs: Client(response)
+        ):
+            return asyncio.run(collect())
+
+    try:
+        first = run(Response(23))
+        second = run(Response(None))
+    finally:
+        db.record_model_usage = old_model
+        db.record_usage = old_global
+
+    assert first == ["part"] and second == ["part"], (first, second)
+    assert model_calls == [
+        (23, "cheapdev", "qwen4-max", True),
+        (0, "cheapdev", "qwen4-max", False),
+    ], model_calls
+    assert global_calls == [23], global_calls
 
 
 def hard_tier_escalation():
@@ -2399,6 +2519,10 @@ def agent_retry_uses_same_fixed_route():
 
     terra = ("https://agent.invalid/v1", "agent-key", "gpt-6.1-terra", "cheaptoken-agent")
     calls = []
+    usage_calls = []
+
+    def record_usage(base, payload, data):
+        usage_calls.append((base, payload["model"], data.get("usage", {}).get("total_tokens")))
 
     class Response:
         def __init__(self, status, payload=None):
@@ -2424,7 +2548,10 @@ def agent_retry_uses_same_fixed_route():
             calls.append((url, json))
             if len(calls) == 1:
                 return Response(503)
-            return Response(200, {"choices": [{"message": {"content": "RETRY OK"}}]})
+            return Response(200, {
+                "choices": [{"message": {"content": "RETRY OK"}}],
+                "usage": {"total_tokens": 31},
+            })
 
     async def no_sleep(_seconds):
         return None
@@ -2438,11 +2565,13 @@ def agent_retry_uses_same_fixed_route():
     ):
         qwen._PROV_COOLDOWN.clear()
         try:
-            result, _steps = asyncio.run(agent_mod._run_agent("test", [], "agent", UID))
+            with patch.object(qwen, "_record_api_usage", record_usage):
+                result, _steps = asyncio.run(agent_mod._run_agent("test", [], "agent", UID))
         finally:
             qwen._PROV_COOLDOWN.clear()
             qwen._PROV_COOLDOWN.update(old_cooldown)
     assert result == "RETRY OK", result
+    assert usage_calls == [("https://agent.invalid/v1", "gpt-6.1-terra", 31)], usage_calls
     assert len(calls) == 2, calls
     assert all(url == "https://agent.invalid/v1/chat/completions" for url, _ in calls)
     assert all(payload["model"] == "gpt-6.1-terra" for _, payload in calls)
@@ -2456,6 +2585,10 @@ def agent_malformed_response_forced_final():
 
     terra = ("https://agent.invalid/v1", "agent-key", "gpt-6.1-terra", "cheaptoken-agent")
     calls = []
+    usage_calls = []
+
+    def record_usage(base, payload, data):
+        usage_calls.append((base, payload["model"], data.get("usage", {}).get("total_tokens")))
 
     class Response:
         def __init__(self, payload):
@@ -2480,8 +2613,11 @@ def agent_malformed_response_forced_final():
         async def post(self, url, json, headers, **kwargs):
             calls.append((url, json))
             if "tools" in json:
-                return Response({"choices": []})
-            return Response({"choices": [{"message": {"content": "FORCED OK"}}]})
+                return Response({"choices": [], "usage": {"total_tokens": 13}})
+            return Response({
+                "choices": [{"message": {"content": "FORCED OK"}}],
+                "usage": {"total_tokens": 17},
+            })
 
     async def no_sleep(_seconds):
         return None
@@ -2495,11 +2631,16 @@ def agent_malformed_response_forced_final():
     ):
         qwen._PROV_COOLDOWN.clear()
         try:
-            result, _steps = asyncio.run(agent_mod._run_agent("test", [], "agent", UID))
+            with patch.object(qwen, "_record_api_usage", record_usage):
+                result, _steps = asyncio.run(agent_mod._run_agent("test", [], "agent", UID))
         finally:
             qwen._PROV_COOLDOWN.clear()
             qwen._PROV_COOLDOWN.update(old_cooldown)
     assert result == "FORCED OK", result
+    assert usage_calls == [
+        ("https://agent.invalid/v1", "gpt-6.1-terra", 13),
+        ("https://agent.invalid/v1", "gpt-6.1-terra", 17),
+    ], usage_calls
     assert len(calls) == 2, calls
     assert "tools" in calls[0][1] and "tools" not in calls[1][1]
     assert all(payload["model"] == "gpt-6.1-terra" for _, payload in calls)
@@ -2608,8 +2749,10 @@ ALL = [
     ("учёт: persistent usage по ключу и модели", model_usage_storage),
     ("учёт: usage mapping CheapToken/CheapDev", api_usage_by_key_and_model),
     ("admin: /keys два ключа, модели и Terra", keys_report_by_key_and_model),
+    ("admin: /keys missing key + history", keys_report_missing_key_and_history),
     ("admin: /keys доступ и ошибки", keys_admin_feedback),
     ("стрим: usage по ключу и модели", stream_usage_recording),
+    ("стрим: обрыв SSE usage записан один раз", stream_interrupted_usage_recorded_once),
     ("санитайзер: \\text, \\%, ^{n}⁄_{m} (скрин IMG_2513)", sanitizer_latex_leaks),
     ("стрим: fixed route + живой on_chunk", chat_stream_fixed_route),
     ("стрим: обрыв середины → ProviderError", chat_stream_midstream_fail),
