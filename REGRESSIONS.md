@@ -171,3 +171,13 @@ a full tool-calling or real Telegram E2E. Real Telegram media, streaming, video,
 audio, and live multi-step agent retry/finalization remain unverified; do not
 claim they passed. GitHub pushes require valid authentication; deployment
 health must be checked separately.
+
+After commit `852fe7f` and deployment `0c80e690-0049-449d-81f6-24c6312f8196`,
+a guarded synthetic Neon/Qwen photo smoke was run through `railway run` with the
+production environment key. It used a generated JPEG, not the user's photo, and
+did not write to the production database. The transport allowed exactly one
+request and would block a second; `BLOCKED_ATTEMPTS=0`. The result was HTTP 200,
+model `qwen4-max`, answer `Красный`, with 1812 reported total tokens. This
+verifies basic Neon/Qwen vision only. Live Flash reader → DeepSeek executor,
+OCR accuracy, automatic retries, and real Telegram photo E2E remain unverified;
+no additional paid retry was made.
