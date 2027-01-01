@@ -830,7 +830,10 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject,
             return
     # A new personal chat gets the same pinned launcher as existing users.
     # This is best-effort and never blocks the normal /start response.
-    await ensure_miniapp_pin(bot, uid)
+    try:
+        await ensure_miniapp_pin(bot, uid)
+    except Exception as exc:
+        log.info("miniapp launcher on /start skipped for %s: %s", uid, exc)
     language = db.get_user_language(uid)
     if not i18n.is_supported(language):
         # Language is deliberately the first required step; no chat is created yet.
