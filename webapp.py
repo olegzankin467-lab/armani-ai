@@ -1257,14 +1257,19 @@ button,input,textarea{font-weight:700}
 .nav::-webkit-scrollbar{display:none}
 .navbtn{
   min-width:0;min-height:38px;padding:0 9px;gap:5px;
-  border:0;border-radius:9px;background:transparent;
-  color:var(--nav,var(--muted));font-size:11px;font-weight:650;white-space:nowrap;
+  border:1px solid transparent;border-radius:9px;background:var(--nav-soft,rgba(167,139,250,.10));
+  color:var(--nav,var(--muted));font-size:11px;font-weight:700;white-space:nowrap;
 }
 .navbtn svg{width:17px;height:17px}
 .navbtn.active{
   background:var(--nav-soft,rgba(167,139,250,.14));color:var(--nav,var(--accent2));
-  border:0;box-shadow:none;
+  border:1px solid var(--nav-line,rgba(167,139,250,.35));box-shadow:inset 0 1px 0 rgba(255,255,255,.06);
 }
+#chatsnav{--nav-soft:rgba(251,146,60,.10);--nav-line:rgba(251,146,60,.30)}
+#servicesnav{--nav-soft:rgba(251,191,36,.09);--nav-line:rgba(251,191,36,.28)}
+#filesnav{--nav-soft:rgba(244,114,182,.09);--nav-line:rgba(244,114,182,.28)}
+#memorynav{--nav-soft:rgba(251,113,133,.09);--nav-line:rgba(251,113,133,.28)}
+#langurenav{--nav-soft:rgba(250,204,21,.09);--nav-line:rgba(250,204,21,.28)}
 .tabs{gap:3px;padding:5px 12px 3px}
 .tab{
   min-height:32px;padding:0 10px;border:0;border-radius:7px;
@@ -1287,13 +1292,13 @@ button,input,textarea{font-weight:700}
 }
 #chatbar button svg{width:18px;height:18px}
 #chatbar button span{font-size:10px;line-height:1.1}
-#chatbar button:nth-child(1){background:transparent;color:#67e8f9;border:0}
-#chatbar button:nth-child(2){background:transparent;color:#c4b5fd;border:0}
-#chatbar button:nth-child(3),#chatbar button.danger{background:transparent;color:#93c5fd;border:0}
-#chatbar button:nth-child(4){background:transparent;color:#5eead4;border:0}
+#chatbar button:nth-child(1){background:rgba(34,211,238,.10);color:#67e8f9;border:0}
+#chatbar button:nth-child(2){background:rgba(167,139,250,.10);color:#c4b5fd;border:0}
+#chatbar button:nth-child(3),#chatbar button.danger{background:rgba(96,165,250,.09);color:#93c5fd;border:0}
+#chatbar button:nth-child(4){background:rgba(45,212,191,.10);color:#5eead4;border:0}
 #chatbar button:hover{background:rgba(255,255,255,.035)}
 #sendinput{min-height:50px;padding:9px 14px;border-radius:12px;background:rgba(13,15,20,.58);border-color:rgba(255,255,255,.10)}
-#sendbtn{min-width:58px;height:50px;padding:0 14px;border-radius:12px;font-size:12px;background:rgba(167,139,250,.12);border-color:rgba(167,139,250,.28)}
+#sendbtn{min-width:58px;height:50px;padding:0 14px;border-radius:12px;font-size:12px;background:rgba(167,139,250,.18);border-color:rgba(167,139,250,.42)}
 #sendbtn svg{width:20px;height:20px}
 @media(max-width:699px){
   .nav{width:100%;padding:3px}

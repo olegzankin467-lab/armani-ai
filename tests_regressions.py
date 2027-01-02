@@ -3770,6 +3770,10 @@ def miniapp_translucent_pill_ui():
     assert "box-shadow:inset 0 -1px 0 rgba(167,139,250,.65)" in page
     assert "#sendbtn{min-width:58px;height:50px" in page
     assert "background:rgba(96,165,250,.035)" in page
+    assert "background:var(--nav-soft,rgba(167,139,250,.10))" in page
+    assert "#chatsnav{--nav-soft:rgba(251,146,60,.10)" in page
+    assert "#chatbar button:nth-child(1){background:rgba(34,211,238,.10)" in page
+    assert "#chatbar button:nth-child(4){background:rgba(45,212,191,.10)" in page
     assert "rgba(18,20,26,.72)" in page
     assert "#appbar{width:100%;max-width:860px" in page
     assert "background:transparent;border:0;border-radius:0" in page
