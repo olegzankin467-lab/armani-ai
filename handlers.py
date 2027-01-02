@@ -335,7 +335,7 @@ async def ensure_miniapp_pin(bot: Bot, user_id: int, *, force: bool = False) -> 
         return False
     try:
         pinned = await bot.pin_chat_message(
-            user_id, message_id, disable_notification=True
+            user_id, message_id=message_id, disable_notification=True
         )
     except Exception as exc:
         # Sending and pinning are separate Bot API permissions.  Keep the
@@ -350,7 +350,7 @@ async def ensure_miniapp_pin(bot: Bot, user_id: int, *, force: bool = False) -> 
         old_id = getattr(previous_pin, "message_id", None) or getattr(previous_pin, "id", None)
         if old_id and old_id != message_id:
             try:
-                await bot.unpin_chat_message(user_id, old_id)
+                await bot.unpin_chat_message(user_id, message_id=old_id)
             except Exception as exc:
                 # The new pin is already active; an old-pin cleanup failure is
                 # not a reason to report the new pin as failed.
@@ -3250,10 +3250,32 @@ async def adm_addkey(message: Message):
     ))
 
 
+_SERVICE_MESSAGE_FIELDS = (
+    "web_app_data", "pinned_message", "new_chat_members", "left_chat_member",
+    "chat_owner_left", "chat_owner_changed", "new_chat_title", "new_chat_photo",
+    "delete_chat_photo", "group_chat_created", "supergroup_chat_created",
+    "channel_chat_created", "message_auto_delete_timer_changed",
+    "migrate_to_chat_id", "migrate_from_chat_id", "invoice", "successful_payment",
+    "refunded_payment", "chat_shared", "connected_website", "passport_data",
+    "chat_background_set", "video_chat_scheduled", "video_chat_started",
+    "video_chat_ended", "video_chat_participants_invited",
+    "direct_message_price_changed", "paid_message_price_changed",
+    "paid_messages_waived", "community_chat_added", "community_chat_removed",
+    "community_chat_joined",
+)
+
+
+def _is_service_message(message: Message) -> bool:
+    """Service updates must not produce a user-facing fallback answer."""
+    return any(getattr(message, field, None) for field in _SERVICE_MESSAGE_FIELDS)
+
+
 @router.message()
 async def fallback(message: Message, state: FSMContext):
     """Сюда попадают только когда бот вне ожидания промпта.
     Текстовое сообщение от юзера — отвечаем в режиме текста (не теряем диалог)."""
+    if _is_service_message(message):
+        return
     if message.photo:
         await _handle_photo_analysis(message)
         return

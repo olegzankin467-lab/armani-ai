@@ -2773,7 +2773,10 @@ def miniapp_pin_permission_and_reuse():
             )
             return True
 
-        async def unpin_chat_message(self, uid, message_id):
+        async def unpin_chat_message(
+            self, uid, business_connection_id=None, message_id=None
+        ):
+            assert business_connection_id is None
             self.unpins.append((uid, message_id))
             return True
 
@@ -2803,6 +2806,35 @@ def miniapp_pin_permission_and_reuse():
             denied = FakeBot(pin_error=True)
             assert await handlers.ensure_miniapp_pin(denied, 1002) is False
             assert denied.pins == []
+
+    asyncio.run(scenario())
+
+
+def fallback_ignores_service_messages():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    async def scenario():
+        state = SimpleNamespace(clear=AsyncMock())
+        service = SimpleNamespace(
+            photo=None,
+            text=None,
+            pinned_message=SimpleNamespace(message_id=1),
+            answer=AsyncMock(),
+        )
+        await handlers.fallback(service, state)
+        service.answer.assert_not_awaited()
+        state.clear.assert_not_awaited()
+
+        other = SimpleNamespace(
+            photo=None,
+            text=None,
+            from_user=SimpleNamespace(id=1001),
+            answer=AsyncMock(),
+        )
+        with patch.object(handlers, "_language_for", return_value="ru"):
+            await handlers.fallback(other, state)
+        assert other.answer.await_count == 1
 
     asyncio.run(scenario())
 
@@ -2932,6 +2964,7 @@ ALL = [
     ("панель: копирование ответа и блоков кода", miniapp_copy_contract),
     ("панель: Services/Files и защита токена", miniapp_secondary_panels),
     ("панель: auto-pin повторно не дублирует и respects permissions", miniapp_pin_permission_and_reuse),
+    ("панель: service updates не дают лишнего fallback", fallback_ignores_service_messages),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),
     ("фото: битые/чужие pid → 404", photo_security),
     ("БД: id реплик и chat_messages_after", db_row_ids),
