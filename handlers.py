@@ -294,23 +294,19 @@ def _is_miniapp_pin(message) -> bool:
     return str(text).startswith(MINIAPP_PIN_MARKER)
 
 
-async def ensure_miniapp_pin(bot: Bot, user_id: int, *, force: bool = False) -> bool:
-    """Create and pin a launcher in a personal chat when Telegram allows it.
+async def ensure_miniapp_pin(bot: Bot, user_id: int) -> bool:
+    """Create and pin one launcher in a personal chat when Telegram allows it.
 
-    Startup reconciliation reuses an existing ARMANI pin.  A explicit ``force``
-    (used by /start) sends a fresh launcher immediately, then removes the old
-    ARMANI pin only after the new one was pinned successfully.
+    The launcher is idempotent: an existing ARMANI pin is reused, and later
+    ``/start`` commands do not send another message.  A failed attempt is not
+    cached, so the first successful start after unblocking can still pin it.
     """
     if not config.WEBAPP_READY or not config.PUBLIC_URL:
         return False
-    previous_pin = None
     try:
         chat = await bot.get_chat(user_id)
-        candidate = getattr(chat, "pinned_message", None)
-        if _is_miniapp_pin(candidate):
-            if not force:
-                return True
-            previous_pin = candidate
+        if _is_miniapp_pin(getattr(chat, "pinned_message", None)):
+            return True
     except Exception as exc:  # Telegram may deny getChat or the chat may be blocked.
         log.info("miniapp pin inspection skipped for %s: %s", user_id, exc)
 
@@ -345,32 +341,8 @@ async def ensure_miniapp_pin(bot: Bot, user_id: int, *, force: bool = False) -> 
     if pinned is False:
         log.info("miniapp launcher pin skipped for %s: Bot API returned False", user_id)
         return False
-
-    if previous_pin is not None:
-        old_id = getattr(previous_pin, "message_id", None) or getattr(previous_pin, "id", None)
-        if old_id and old_id != message_id:
-            try:
-                await bot.unpin_chat_message(user_id, message_id=old_id)
-            except Exception as exc:
-                # The new pin is already active; an old-pin cleanup failure is
-                # not a reason to report the new pin as failed.
-                log.info("old miniapp pin cleanup skipped for %s: %s", user_id, exc)
     log.info("miniapp launcher pinned for %s: message %s", user_id, message_id)
     return True
-
-
-async def pin_miniapp_for_users(bot: Bot, user_ids) -> None:
-    """Reconcile all known personal chats without stopping bot startup on errors."""
-    for user_id in user_ids:
-        uid = int(user_id)
-        try:
-            if config.ACCESS_MODE == "private" and not (
-                uid in config.ADMIN_IDS or db.is_approved(uid)
-            ):
-                continue
-            await ensure_miniapp_pin(bot, uid)
-        except Exception as exc:
-            log.info("miniapp pin reconciliation skipped for %s: %s", user_id, exc)
 
 
 def _tier_menu_parts(tier: str) -> tuple[dict, str, str]:
@@ -852,10 +824,11 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject,
         else:
             await message.answer(i18n.PRIVATE_NOTICE)
             return
-    # A new personal chat gets the same pinned launcher as existing users.
+    # Create the launcher only if it is not pinned yet.  Repeated /start
+    # commands reuse the existing pin instead of adding more messages.
     # This is best-effort and never blocks the normal /start response.
     try:
-        await ensure_miniapp_pin(bot, uid, force=True)
+        await ensure_miniapp_pin(bot, uid)
     except Exception as exc:
         log.info("miniapp launcher on /start skipped for %s: %s", uid, exc)
     language = db.get_user_language(uid)

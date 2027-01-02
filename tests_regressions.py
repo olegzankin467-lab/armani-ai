@@ -2773,13 +2773,6 @@ def miniapp_pin_permission_and_reuse():
             )
             return True
 
-        async def unpin_chat_message(
-            self, uid, business_connection_id=None, message_id=None
-        ):
-            assert business_connection_id is None
-            self.unpins.append((uid, message_id))
-            return True
-
     async def scenario():
         with (
             patch.object(handlers.config, "WEBAPP_READY", True),
@@ -2795,17 +2788,48 @@ def miniapp_pin_permission_and_reuse():
             assert await handlers.ensure_miniapp_pin(bot, 1001) is True
             assert len(bot.sent) == 1
 
-            # /start is different: it must create and pin a fresh launcher,
-            # then clean up the previous ARMANI pin after success.
-            forced = FakeBot()
-            assert await handlers.ensure_miniapp_pin(forced, 1003, force=True) is True
-            assert await handlers.ensure_miniapp_pin(forced, 1003, force=True) is True
-            assert len(forced.sent) == 2 and len(forced.pins) == 2
-            assert forced.unpins == [(1003, 99)]
+            # Every later /start uses the existing pin; it never sends another
+            # launcher or changes the pin.
+            assert await handlers.ensure_miniapp_pin(bot, 1001) is True
+            assert len(bot.sent) == 1 and len(bot.pins) == 1
+
+            # If the first attempt was blocked, the first start after
+            # unblocking retries and pins the launcher successfully.
+            class BlockedBot(FakeBot):
+                def __init__(self):
+                    super().__init__()
+                    self.blocked = True
+
+                async def get_chat(self, uid):
+                    if self.blocked:
+                        raise RuntimeError("bot is blocked")
+                    return await super().get_chat(uid)
+
+                async def send_message(self, uid, text, **kwargs):
+                    if self.blocked:
+                        raise RuntimeError("bot is blocked")
+                    return await super().send_message(uid, text, **kwargs)
+
+            blocked = BlockedBot()
+            assert await handlers.ensure_miniapp_pin(blocked, 1004) is False
+            blocked.blocked = False
+            assert await handlers.ensure_miniapp_pin(blocked, 1004) is True
+            assert await handlers.ensure_miniapp_pin(blocked, 1004) is True
+            assert len(blocked.sent) == 1 and len(blocked.pins) == 1
 
             denied = FakeBot(pin_error=True)
             assert await handlers.ensure_miniapp_pin(denied, 1002) is False
             assert denied.pins == []
+
+            # /start and bot startup must not request a fresh launcher.
+            handler_src = open("handlers.py", encoding="utf-8").read()
+            start_src = handler_src[
+                handler_src.find("async def cmd_start"):
+                handler_src.find("async def cmd_new")
+            ]
+            assert "ensure_miniapp_pin(bot, uid)" in start_src
+            assert "force=True" not in start_src
+            assert "pin_miniapp_for_users" not in open("bot.py", encoding="utf-8").read()
 
     asyncio.run(scenario())
 
@@ -2963,7 +2987,7 @@ ALL = [
     ("панель: плоский redesign + вкладка памяти", miniapp_redesign),
     ("панель: копирование ответа и блоков кода", miniapp_copy_contract),
     ("панель: Services/Files и защита токена", miniapp_secondary_panels),
-    ("панель: auto-pin повторно не дублирует и respects permissions", miniapp_pin_permission_and_reuse),
+    ("панель: pin только при первом старте, повтор не дублирует", miniapp_pin_permission_and_reuse),
     ("панель: service updates не дают лишнего fallback", fallback_ignores_service_messages),
     ("share-страница: фото, без плейсхолдеров", share_page_ok),
     ("фото: битые/чужие pid → 404", photo_security),

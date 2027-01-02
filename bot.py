@@ -12,7 +12,7 @@ import config
 import db
 import webapp
 import commands as command_menu
-from handlers import AccessGate, pin_miniapp_for_users, router
+from handlers import AccessGate, router
 
 
 async def main():
@@ -64,9 +64,8 @@ async def main():
         site = web.TCPSite(runner, "0.0.0.0", config.WEB_PORT)
         await site.start()
         logging.info("Мини-ап: %s/app/<id> на порту %s", config.PUBLIC_URL, config.WEB_PORT)
-        # Pin a fresh launcher in every eligible personal chat.  The helper
-        # reuses an existing ARMANI pin and tolerates denied Bot API permissions.
-        await pin_miniapp_for_users(bot, db.all_user_ids())
+        # The launcher is created and pinned only by the user's first
+        # successful /start, never by a bot restart or for all users at once.
 
     try:
         await bot.delete_webhook(drop_pending_updates=True)
