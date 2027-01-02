@@ -325,8 +325,12 @@ async def ensure_miniapp_pin(bot: Bot, user_id: int) -> bool:
     except Exception as exc:
         log.info("miniapp launcher send skipped for %s: %s", user_id, exc)
         return False
+    message_id = getattr(sent, "message_id", None) or getattr(sent, "id", None)
+    if message_id is None:
+        log.info("miniapp launcher pin skipped for %s: sent message has no id", user_id)
+        return False
     try:
-        await bot.pin_chat_message(user_id, sent.id)
+        await bot.pin_chat_message(user_id, message_id)
     except Exception as exc:
         # Sending and pinning are separate Bot API permissions.  Keep the
         # launcher usable, but do not claim that it was pinned.

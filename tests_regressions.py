@@ -2761,7 +2761,7 @@ def miniapp_pin_permission_and_reuse():
 
         async def send_message(self, uid, text, **kwargs):
             self.sent.append((uid, text, kwargs))
-            return SimpleNamespace(id=99)
+            return SimpleNamespace(message_id=99)
 
         async def pin_chat_message(self, uid, message_id):
             if self.pin_error:
