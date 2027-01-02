@@ -1247,14 +1247,16 @@ button,input,textarea{font-weight:700}
   #sendbtn{min-width:60px;height:60px;padding:0 13px}
   #sendbtn span{font-size:12px}
 }
-/* Scroll-aware navigation: the brand remains as a permanent Dynamic Island. */
+/* Scroll-aware navigation: smooth collapse, permanent Dynamic Island brand. */
 #body{overflow-anchor:none}
-#appbar.header-collapsed .nav{display:none}
+#appbar{transition:gap .28s cubic-bezier(.2,.8,.2,1)}
+.nav{max-height:80px;overflow-x:auto;overflow-y:hidden;opacity:1;transform:translateY(0);transition:max-height .28s cubic-bezier(.2,.8,.2,1),opacity .18s ease,transform .28s cubic-bezier(.2,.8,.2,1),padding-bottom .28s cubic-bezier(.2,.8,.2,1)}
+#appbar.header-collapsed{gap:0}
+#appbar.header-collapsed .nav{max-height:0;opacity:0;transform:translateY(-10px);padding-bottom:0;pointer-events:none}
 #appbar.header-collapsed .brand{margin:0 auto}
-#appbar.header-collapsed ~ #chatview .tabs,
-#appbar.header-collapsed ~ #chatview #switchrow,
-#appbar.header-collapsed ~ #chatview #hint,
-#appbar.header-collapsed ~ #chatview #chatbar{display:none}
+#chatcontrols{display:grid;grid-template-rows:1fr;flex:0 0 auto;min-height:0;opacity:1;transform:translateY(0);transition:grid-template-rows .30s cubic-bezier(.2,.8,.2,1),opacity .20s ease,transform .30s cubic-bezier(.2,.8,.2,1)}
+.chatcontrols-inner{min-height:0;overflow:hidden}
+#appbar.header-collapsed ~ #chatview #chatcontrols{grid-template-rows:0fr;opacity:0;transform:translateY(-12px);pointer-events:none}
 </style></head><body>
 <div id="appbar">
   <div class="brand dynamic-island"><div class="logo">__ARMANI_LOGO__</div><div class="brandtext"><h1>ARMANI AI</h1><span>__H_mini.private_chats__</span></div></div>
@@ -1267,6 +1269,7 @@ button,input,textarea{font-weight:700}
   </nav>
 </div>
 <section id="chatview">
+  <div id="chatcontrols"><div class="chatcontrols-inner">
   <div class="tabs" id="tabs">__TABS__</div>
   <div id="switchrow"><button id="switch" onclick="makeCurrent()"></button></div>
   <div id="hint">__H_chat.choose__</div>
@@ -1276,6 +1279,7 @@ button,input,textarea{font-weight:700}
     <button type="button" class="danger" onclick="delChat()" aria-label="__H_chat.delete__" title="__H_chat.delete__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg><span>__H_chat.delete__</span></button>
     <button type="button" onclick="shareChat()" aria-label="__H_chat.share__" title="__H_chat.share__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.2 10.8 7.6-4.5M8.2 13.2l7.6 4.5"/></svg><span>__H_chat.share__</span></button>
   </div>
+  </div></div>
   <div id="body">__BODY__</div>
   <div id="sendrow"><input id="sendinput" placeholder="__H_chat.message__" maxlength="2000" aria-label="__H_chat.message__"><button id="sendbtn" onclick="sendMsg()" aria-label="__H_chat.send__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 17 8-17 8 3-8-3-8zM7 12h14"/></svg><span>__H_chat.send__</span></button></div>
 </section>
