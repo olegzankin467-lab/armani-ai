@@ -1249,12 +1249,12 @@ button,input,textarea{font-weight:700}
 }
 /* Scroll-aware navigation: smooth collapse, permanent Dynamic Island brand. */
 #body{overflow-anchor:none}
-#appbar{transition:gap .28s cubic-bezier(.2,.8,.2,1)}
-.nav{max-height:80px;overflow-x:auto;overflow-y:hidden;opacity:1;transform:translateY(0);transition:max-height .28s cubic-bezier(.2,.8,.2,1),opacity .18s ease,transform .28s cubic-bezier(.2,.8,.2,1),padding-bottom .28s cubic-bezier(.2,.8,.2,1)}
+#appbar{transition:gap .50s cubic-bezier(.4,0,.2,1)}
+.nav{max-height:80px;overflow-x:auto;overflow-y:hidden;opacity:1;transform:translateY(0);transition:max-height .50s cubic-bezier(.4,0,.2,1),opacity .34s cubic-bezier(.4,0,.2,1),transform .50s cubic-bezier(.4,0,.2,1),padding-bottom .50s cubic-bezier(.4,0,.2,1)}
 #appbar.header-collapsed{gap:0}
 #appbar.header-collapsed .nav{max-height:0;opacity:0;transform:translateY(-10px);padding-bottom:0;pointer-events:none}
 #appbar.header-collapsed .brand{margin:0 auto}
-#chatcontrols{display:grid;grid-template-rows:1fr;flex:0 0 auto;min-height:0;opacity:1;transform:translateY(0);transition:grid-template-rows .30s cubic-bezier(.2,.8,.2,1),opacity .20s ease,transform .30s cubic-bezier(.2,.8,.2,1)}
+#chatcontrols{display:grid;grid-template-rows:1fr;flex:0 0 auto;min-height:0;opacity:1;transform:translateY(0);transition:grid-template-rows .55s cubic-bezier(.4,0,.2,1),opacity .36s cubic-bezier(.4,0,.2,1),transform .55s cubic-bezier(.4,0,.2,1)}
 .chatcontrols-inner{min-height:0;overflow:hidden}
 #appbar.header-collapsed ~ #chatview #chatcontrols{grid-template-rows:0fr;opacity:0;transform:translateY(-12px);pointer-events:none}
 </style></head><body>

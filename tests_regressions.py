@@ -3779,8 +3779,9 @@ def miniapp_scroll_header():
     assert "#appbar.header-collapsed .brand{margin:0 auto}" in page
     assert 'id="chatcontrols"' in page
     assert "#appbar.header-collapsed ~ #chatview #chatcontrols{grid-template-rows:0fr" in page
-    assert "transition:grid-template-rows .30s" in page
-    assert "opacity .20s ease" in page
+    assert "transition:grid-template-rows .55s cubic-bezier(.4,0,.2,1)" in page
+    assert "opacity .36s cubic-bezier(.4,0,.2,1)" in page
+    assert "transition:max-height .50s cubic-bezier(.4,0,.2,1)" in page
     assert "#appbar.header-collapsed .nav{display:none}" not in page
     assert "_scrollBody.addEventListener('scroll'" in page
     assert "delta>0&&top>64" in page and "delta<0" in page

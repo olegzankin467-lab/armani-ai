@@ -165,8 +165,8 @@ a push as successful without it.
   saturated fills. The upper navigation uses a warm palette; the lower chat-action
   bar uses a distinct cool palette. Scrolling down smoothly collapses the
   navigation, chat tabs, hint and chat-action bar with height, opacity and
-  transform transitions while the ARMANI Dynamic Island brand and message input
-  stay visible; scrolling up smoothly restores the controls.
+  transform transitions (0.50–0.55 s with gentle easing) while the ARMANI Dynamic
+  Island brand and message input stay visible; scrolling up smoothly restores the controls.
   Chat requests are right-aligned violet bubbles, while ARMANI answers are
   left-aligned with an avatar and a distinct surface, including optimistic
   messages while sending.
