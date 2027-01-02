@@ -1131,13 +1131,15 @@ body{background-image:radial-gradient(900px 420px at 12% -10%,rgba(96,165,250,.1
 #toast{background:#1b1d26;border-color:rgba(167,139,250,.35)}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
 /* Compact translucent mini-app controls: labels stay visible on small screens. */
-#appbar{background:rgba(8,9,12,.58);border:1px solid rgba(255,255,255,.10);border-radius:28px;margin:8px 10px 0;padding:8px 10px;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
+/* The island is the only header surface: no nested black container. */
+#appbar{width:100%;max-width:860px;margin:0 auto;padding:calc(8px + env(safe-area-inset-top)) 10px 7px;background:transparent;border:0;border-radius:0;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}
 #sendrow{background:rgba(8,9,12,.62);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
-.brand.dynamic-island{width:max-content;max-width:100%;padding:4px 11px 4px 4px;border:1px solid rgba(167,139,250,.28);border-radius:999px;background:rgba(18,20,26,.62);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
-.dynamic-island .logo{width:32px;height:32px;border:0;border-radius:0;background:transparent;color:var(--violet)}
-.dynamic-island .logo svg{width:30px;height:auto}
-.dynamic-island .brandtext h1{font-size:13px}
-.dynamic-island .brandtext span{font-size:10px;margin-top:1px}
+.brand.dynamic-island{position:relative;width:max-content;max-width:100%;min-height:48px;padding:5px 18px 5px 6px;gap:10px;border:1px solid rgba(196,181,253,.24);border-radius:999px;background:linear-gradient(135deg,rgba(35,31,48,.94),rgba(15,17,24,.90));box-shadow:0 8px 24px rgba(0,0,0,.26),0 0 26px rgba(167,139,250,.075),inset 0 1px 0 rgba(255,255,255,.06);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px)}
+.brand.dynamic-island::before{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;background:linear-gradient(180deg,rgba(255,255,255,.035),transparent 58%)}
+.dynamic-island .logo{width:36px;height:36px;border:1px solid rgba(167,139,250,.18);border-radius:12px;background:linear-gradient(145deg,rgba(167,139,250,.17),rgba(167,139,250,.055));color:#b9a3fb;box-shadow:inset 0 1px 0 rgba(255,255,255,.055)}
+.dynamic-island .logo svg{width:27px;height:27px;filter:drop-shadow(0 0 5px rgba(167,139,250,.16))}
+.dynamic-island .brandtext h1{font-size:13px;font-weight:750;letter-spacing:.12em;color:#f3efff}
+.dynamic-island .brandtext span{font-size:10px;margin-top:1px;letter-spacing:.02em}
 .brandtext{display:block}
 .navbtn span{display:inline}
 #chatbar button span{display:block}
@@ -1146,7 +1148,7 @@ body{background-image:radial-gradient(900px 420px at 12% -10%,rgba(96,165,250,.1
 #sendbtn{flex:0 0 auto;width:auto;min-width:58px;height:58px;padding:0 16px;display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:999px}
 #sendbtn span{display:inline;font-size:12px;font-weight:750}
 @media(max-width:699px){
-  #appbar{flex-wrap:wrap;gap:7px;margin:7px 8px 0;padding:7px 8px;border-radius:24px}
+  #appbar{flex-wrap:wrap;gap:8px;margin:0 auto;padding:calc(8px + env(safe-area-inset-top)) 10px 7px;border-radius:0}
   .brand.dynamic-island{width:max-content;max-width:100%;margin:0 auto}
   .dynamic-island .brandtext span{display:none}
   .nav{width:100%;overflow-x:auto;justify-content:flex-start;scrollbar-width:none;padding-bottom:2px}

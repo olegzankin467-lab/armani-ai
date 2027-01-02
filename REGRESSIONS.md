@@ -157,7 +157,8 @@ a push as successful without it.
   chat, Agent, optional GitHub, mini-app and commands. It does not create a chat.
 - Mini-app mobile CSS must not hide brand, navigation or chat-action labels.
   The send button has a visible label; controls use pill radii and translucent
-  surfaces; the brand uses the compact Dynamic Island treatment. The mark is
+  surfaces; the brand uses one compact Dynamic Island surface without a nested
+  outer header container, with a subtle gradient border and soft shadow. The mark is
   only a serif **A** between vertical side bars — no triangle or separate AI
   caption — while the ARMANI AI label stays in the Dynamic Island. Controls are
   larger and heavier, and colored buttons use translucent fills rather than solid

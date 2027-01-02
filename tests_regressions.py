@@ -3764,6 +3764,10 @@ def miniapp_translucent_pill_ui():
     assert "<span>Отправить</span>" in page
     assert "border-radius:999px" in page
     assert "rgba(18,20,26,.72)" in page
+    assert "#appbar{width:100%;max-width:860px" in page
+    assert "background:transparent;border:0;border-radius:0" in page
+    assert "linear-gradient(135deg,rgba(35,31,48,.94)" in page
+    assert "box-shadow:0 8px 24px" in page
     assert page.rfind(".brandtext{display:block}") > page.rfind(".brandtext{display:none}")
     assert page.rfind("#chatbar button span{display:block}") > page.rfind("#chatbar button span{display:none}")
 
