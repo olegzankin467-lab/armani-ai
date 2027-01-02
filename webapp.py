@@ -1245,6 +1245,10 @@ button,input,textarea{font-weight:700}
   #sendbtn{min-width:60px;height:60px;padding:0 13px}
   #sendbtn span{font-size:12px}
 }
+/* Scroll-aware navigation: the brand remains as a permanent Dynamic Island. */
+#body{overflow-anchor:none}
+#appbar.header-collapsed .nav{display:none}
+#appbar.header-collapsed .brand{margin:0 auto}
 </style></head><body>
 <div id="appbar">
   <div class="brand dynamic-island"><div class="logo">__ARMANI_LOGO__</div><div class="brandtext"><h1>ARMANI AI</h1><span>__H_mini.private_chats__</span></div></div>
@@ -1325,9 +1329,27 @@ if(window.visualViewport){visualViewport.addEventListener('resize',fit);visualVi
 window.addEventListener('resize',fit);
 try{Telegram.WebApp.onEvent('viewportChanged',fit);Telegram.WebApp.expand()}catch(e){}
 fit();
+const _scrollBody=document.getElementById('body');
+const _appbar=document.getElementById('appbar');
+let _lastBodyScroll=_scrollBody?_scrollBody.scrollTop:0;
+function _setHeaderCollapsed(collapsed){
+  if(_appbar)_appbar.classList.toggle('header-collapsed',collapsed);
+}
+if(_scrollBody){
+  _scrollBody.addEventListener('scroll',()=>{
+    const top=_scrollBody.scrollTop;
+    const delta=top-_lastBodyScroll;
+    _lastBodyScroll=top;
+    if(top<=0){_setHeaderCollapsed(false);return}
+    if(Math.abs(delta)<8)return;
+    if(delta>0&&top>64)_setHeaderCollapsed(true);
+    else if(delta<0)_setHeaderCollapsed(false);
+  },{passive:true});
+}
 function toast(t){const el=document.getElementById('toast');el.textContent=t;el.style.display='block';setTimeout(()=>el.style.display='none',1800)}
 function showSection(name){
   currentSection=name;
+  _setHeaderCollapsed(false);
   for(const section of ['chats','memory','services','files']){
     const view=document.getElementById(section+'view');
     if(view)view.hidden=section!==name;

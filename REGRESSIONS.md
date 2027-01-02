@@ -162,7 +162,8 @@ a push as successful without it.
   caption — while the ARMANI AI label stays in the Dynamic Island. Controls are
   larger and heavier, and colored buttons use translucent fills rather than solid
   saturated fills. The upper navigation uses a warm palette; the lower chat-action
-  bar uses a distinct cool palette.
+  bar uses a distinct cool palette. Scrolling down collapses the navigation
+  while the ARMANI Dynamic Island brand stays visible; scrolling up restores it.
   Chat requests are right-aligned violet bubbles, while ARMANI answers are
   left-aligned with an avatar and a distinct surface, including optimistic
   messages while sending.
@@ -248,7 +249,7 @@ a push as successful without it.
 
 ## 7. Verification status
 
-The hermetic regression suite contains **112 tests** and is the deployment gate.
+The hermetic regression suite contains **113 tests** and is the deployment gate.
 Earlier live probes confirmed canonical CheapDev text/vision, CheapToken text,
 Carbon media reader and synthetic media preprocessing. The Carbon/Grok route,
 xhigh reasoning setting and eight-message history cap are covered synthetically.

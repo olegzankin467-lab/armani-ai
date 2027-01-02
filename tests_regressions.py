@@ -3768,6 +3768,16 @@ def miniapp_translucent_pill_ui():
     assert page.rfind("#chatbar button span{display:block}") > page.rfind("#chatbar button span{display:none}")
 
 
+def miniapp_scroll_header():
+    """Scroll down hides navigation; scroll up restores it, brand stays put."""
+    page = asyncio.run(_page())
+    assert "#appbar.header-collapsed .nav{display:none}" in page
+    assert "#appbar.header-collapsed .brand{margin:0 auto}" in page
+    assert "_scrollBody.addEventListener('scroll'" in page
+    assert "delta>0&&top>64" in page and "delta<0" in page
+    assert "_setHeaderCollapsed(false)" in page
+
+
 def miniapp_chat_bubbles():
     """User requests and ARMANI answers keep distinct bubble identities."""
     user = webapp._message_html({"role": "user", "content": "Вопрос", "time": "12:00"})
@@ -3906,6 +3916,7 @@ ALL = [
     ("команды: /help и инструкция пользователя", help_command_guide),
     ("панель: прозрачность, pill-кнопки и Dynamic Island", miniapp_translucent_pill_ui),
     ("мини-ап: отдельные пузыри запросов и ответов ARMANI", miniapp_chat_bubbles),
+    ("мини-ап: скрытие навигации при скролле, бренд остаётся", miniapp_scroll_header),
 ]
 
 
