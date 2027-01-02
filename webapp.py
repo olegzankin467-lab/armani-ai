@@ -1248,64 +1248,65 @@ button,input,textarea{font-weight:700}
   #sendbtn{min-width:60px;height:60px;padding:0 13px}
   #sendbtn span{font-size:12px}
 }
-/* Refined compact control system: quiet surfaces, clear hierarchy. */
+/* Quiet minimal control system: neutral surfaces, color as accent. */
 .nav{
   width:auto;max-width:100%;gap:2px;padding:3px;
-  background:rgba(18,20,26,.58);border:1px solid rgba(255,255,255,.08);
-  border-radius:14px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
+  background:rgba(18,20,26,.42);border:1px solid rgba(255,255,255,.055);
+  border-radius:12px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
 }
 .nav::-webkit-scrollbar{display:none}
 .navbtn{
   min-width:0;min-height:38px;padding:0 9px;gap:5px;
-  border:1px solid transparent;border-radius:10px;background:transparent;
-  color:var(--nav,var(--muted));font-size:11px;font-weight:700;white-space:nowrap;
+  border:0;border-radius:9px;background:transparent;
+  color:var(--nav,var(--muted));font-size:11px;font-weight:650;white-space:nowrap;
 }
 .navbtn svg{width:17px;height:17px}
 .navbtn.active{
   background:var(--nav-soft,rgba(167,139,250,.14));color:var(--nav,var(--accent2));
-  border-color:var(--nav-line,rgba(167,139,250,.35));
+  border:0;box-shadow:none;
 }
-.tabs{gap:3px;padding:7px 12px 5px}
+.tabs{gap:3px;padding:5px 12px 3px}
 .tab{
-  min-height:34px;padding:0 10px;border:0;border-radius:8px;
-  background:transparent;color:var(--muted);font-size:12px;font-weight:650;
+  min-height:32px;padding:0 10px;border:0;border-radius:7px;
+  background:transparent;color:var(--muted);font-size:12px;font-weight:600;
 }
-.tab:hover{background:rgba(255,255,255,.035);color:var(--text)}
+.tab:hover{background:transparent;color:var(--text)}
 .tab.sel{
   background:transparent;color:#e9e2ff;border:0;
-  box-shadow:inset 0 -2px 0 rgba(167,139,250,.78);
+  box-shadow:inset 0 -1px 0 rgba(167,139,250,.65);
 }
 #switch{min-height:38px;padding:7px 12px;border-radius:10px;font-size:12px}
-#hint{font-size:11px;padding:0 12px 6px;opacity:.82}
+#hint{font-size:11px;padding:0 12px 5px;opacity:.72}
 #chatbar{
-  grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;margin:0 12px 8px;padding:4px;
-  background:rgba(18,20,26,.58);border:1px solid rgba(255,255,255,.08);border-radius:16px;
+  grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;margin:0 12px 6px;padding:4px;
+  background:rgba(96,165,250,.035);border:1px solid rgba(96,165,250,.10);border-radius:14px;
 }
 #chatbar button{
-  min-height:48px;padding:5px 2px;gap:2px;border:0;border-radius:12px;
-  background:rgba(96,165,250,.04);color:var(--text);font-size:10px;font-weight:700;line-height:1.1;
+  min-height:46px;padding:5px 2px;gap:2px;border:0;border-radius:10px;
+  background:transparent;color:var(--text);font-size:10px;font-weight:650;line-height:1.1;
 }
 #chatbar button svg{width:18px;height:18px}
 #chatbar button span{font-size:10px;line-height:1.1}
-#chatbar button:nth-child(1){background:rgba(34,211,238,.08);color:#67e8f9;border-color:transparent}
-#chatbar button:nth-child(2){background:rgba(167,139,250,.08);color:#c4b5fd;border-color:transparent}
-#chatbar button:nth-child(3),#chatbar button.danger{background:rgba(96,165,250,.08);color:#93c5fd;border-style:solid;border-color:transparent}
-#chatbar button:nth-child(4){background:rgba(45,212,191,.08);color:#5eead4;border-color:transparent}
-#sendinput{min-height:52px;padding:10px 14px;border-radius:14px}
-#sendbtn{min-width:58px;height:52px;padding:0 14px;border-radius:14px;font-size:12px}
+#chatbar button:nth-child(1){background:transparent;color:#67e8f9;border:0}
+#chatbar button:nth-child(2){background:transparent;color:#c4b5fd;border:0}
+#chatbar button:nth-child(3),#chatbar button.danger{background:transparent;color:#93c5fd;border:0}
+#chatbar button:nth-child(4){background:transparent;color:#5eead4;border:0}
+#chatbar button:hover{background:rgba(255,255,255,.035)}
+#sendinput{min-height:50px;padding:9px 14px;border-radius:12px;background:rgba(13,15,20,.58);border-color:rgba(255,255,255,.10)}
+#sendbtn{min-width:58px;height:50px;padding:0 14px;border-radius:12px;font-size:12px;background:rgba(167,139,250,.12);border-color:rgba(167,139,250,.28)}
 #sendbtn svg{width:20px;height:20px}
 @media(max-width:699px){
   .nav{width:100%;padding:3px}
-  .navbtn{min-height:38px;padding:0 8px;font-size:10px;border-radius:10px}
+  .navbtn{min-height:38px;padding:0 8px;font-size:10px;border-radius:9px}
   .navbtn svg{width:16px;height:16px}
   .tabs{padding-left:10px;padding-right:10px}
-  .tab{min-height:34px;padding:0 9px;font-size:12px}
+  .tab{min-height:32px;padding:0 9px;font-size:12px}
   #hint{padding-left:10px;padding-right:10px}
-  #chatbar{margin-left:10px;margin-right:10px;margin-bottom:8px;padding:4px}
-  #chatbar button{min-height:48px;padding:5px 2px;border-radius:12px}
+  #chatbar{margin-left:10px;margin-right:10px;margin-bottom:6px;padding:4px}
+  #chatbar button{min-height:46px;padding:5px 2px;border-radius:10px}
   #chatbar button span{font-size:10px}
-  #sendinput{min-height:52px;padding:10px 14px;border-radius:14px}
-  #sendbtn{min-width:54px;height:52px;padding:0 12px;border-radius:14px}
+  #sendinput{min-height:50px;padding:9px 14px;border-radius:12px}
+  #sendbtn{min-width:54px;height:50px;padding:0 12px;border-radius:12px}
   #sendbtn span{font-size:11px}
 }
 /* Scroll-aware navigation: smooth collapse, permanent Dynamic Island brand. */
