@@ -3765,7 +3765,10 @@ def miniapp_translucent_pill_ui():
     assert "border-radius:999px" in page
     assert ".navbtn,.tab,#switch,#chatbar button" in page
     assert "border-radius:14px" in page
-    assert "#chatbar button{min-height:54px" in page
+    assert "#chatbar button{min-height:48px" in page
+    assert "grid-template-columns:repeat(4,minmax(0,1fr));gap:2px" in page
+    assert "box-shadow:inset 0 -2px 0 rgba(167,139,250,.78)" in page
+    assert "#sendbtn{min-width:58px;height:52px" in page
     assert "rgba(18,20,26,.72)" in page
     assert "#appbar{width:100%;max-width:860px" in page
     assert "background:transparent;border:0;border-radius:0" in page
@@ -3808,7 +3811,7 @@ def miniapp_chat_bubbles():
     assert "M12 3 3 20h18L12 3Z" not in page
     assert "M8 6v36M40 6v36" in page
     assert "#body .msg.user" in page and "#body .msg.assistant" in page
-    assert "#chatbar button{min-height:54px" in page
+    assert "#chatbar button{min-height:48px" in page
     assert "#chatsnav{--nav:#fb923c" in page
     assert "rgba(34,211,238,.16)" in page and "rgba(167,139,250,.20)" in page
     assert "border-bottom-right-radius:7px" in page
