@@ -261,12 +261,10 @@ def return_kb(language: str | None = None) -> InlineKeyboardMarkup:
 
 
 def main_menu(language: str | None = None) -> InlineKeyboardMarkup:
-    """Compact mode menu; secondary controls live in the mini-app."""
+    """One automatic chat for text/code/images; agent stays a separate action."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=_tr("menu.text", language), callback_data="mode:text")],
-            [InlineKeyboardButton(text=_tr("menu.code", language), callback_data="mode:code")],
-            [InlineKeyboardButton(text=_tr("menu.image", language), callback_data="mode:image")],
+            [InlineKeyboardButton(text=_tr("menu.chat", language), callback_data="mode:auto")],
             [InlineKeyboardButton(text=_tr("menu.agent", language), callback_data="mode:agent")],
             [InlineKeyboardButton(text=_tr("menu.model", language), callback_data="models")],
             [InlineKeyboardButton(text=_tr("menu.new_chat", language), callback_data="menu:new")],
@@ -394,6 +392,18 @@ _IMAGE_INTENT_RE = re.compile(
 )
 
 
+_CODE_INTENT_RE = re.compile(
+    r"(напиши|сделай|создай|исправь|отладь|распиши|помоги|напишите|сделайте|создайте|исправьте|отладьте)"
+    r"[^.\n]{0,100}?"
+    r"(код|програм|скрипт|функци|бот|сайт|приложени|парсер|ошибк|html|css|javascript|typescript|python|sql|react|docker|api)"
+    r"|\b(write|debug|fix|create|make|build|implement)\b[^.\n]{0,100}?"
+    r"\b(code|script|function|program|app|application|website|site|python|javascript|typescript|sql|html|css|react|docker|api)\b"
+    r"|\b(debug|debugging)\b"
+    r"|```|^\s*(?:def|function|const|let|var|import|from|#include|class|SELECT|INSERT|UPDATE|DELETE)\b",
+    re.I,
+)
+
+
 _SEARCH_INTENT_RE = re.compile(
     r"(погугли|поищи|поиск(ом|ать)?\s|"
     r"найди[^.\n]{0,30}(инете|интернет|стать|ссылк|информ|новост|цен|источник|где\s+купить)|"
@@ -431,7 +441,7 @@ async def _bot_avatar_bytes(bot) -> bytes | None:
 
 
 # Values are catalog keys; the text itself is always rendered through _tr().
-MODE_INFO = {mode: f"mode.{mode}" for mode in ("text", "code", "image", "agent")}
+MODE_INFO = {mode: f"mode.{mode}" for mode in ("auto", "text", "code", "image", "agent")}
 
 # ---------------------------------------------------------------- формат ответов
 
@@ -709,7 +719,7 @@ async def _send_html(message: Message, html_text: str):
         return await message.answer(_strip_tags(html_text)[:4000], parse_mode=None)
 
 
-MODE_EMOJI = {"text": "💬", "code": "💻", "image": "🎨", "agent": "🤖"}
+MODE_EMOJI = {"auto": "💬", "text": "💬", "code": "💻", "image": "🎨", "agent": "🤖"}
 def status_line(user_row, language: str | None = None) -> str:
     tier = norm_tier(user_row["model"])
     t = config.TIERS[tier]
@@ -724,7 +734,7 @@ def status_line(user_row, language: str | None = None) -> str:
         mode = user_row["mode"] if "mode" in user_row.keys() else "text"
     except Exception:
         mode = "text"
-    mode_key = mode if mode in ("text", "code", "image", "agent") else "text"
+    mode_key = mode if mode in ("auto", "text", "code", "image", "agent") else "text"
     return (
         f"{t['label']} {t['emoji']} · {chat_str} 📜"
         f" · {_tr('status.' + mode_key, language)} {MODE_EMOJI.get(mode, '💬')}"
@@ -855,10 +865,10 @@ async def cmd_new(message: Message, state: FSMContext):
     _ART_LAST.pop(message.from_user.id, None)
     _ART_PHOTO.pop(message.from_user.id, None)  # /new = новый лист: ожидающее фото умирает (баг 27.12:
     # без очистки /new+Текст съедал вопрос как инструкцию правки старого фото)
-    db.set_mode(message.from_user.id, "text")
+    db.set_mode(message.from_user.id, "auto")
     await state.clear()
     await state.set_state(Wait.prompt)
-    await state.update_data(mode="text")
+    await state.update_data(mode="auto")
     language = db.get_user_language(message.from_user.id)
     await message.answer(
         _tr("new.created", language, title=html.escape(chat["title"])),
@@ -1116,10 +1126,10 @@ async def cb_menu_new(cb: CallbackQuery, state: FSMContext):
     chat = db.get_chat(cid)
     _ART_LAST.pop(cb.from_user.id, None)
     _ART_PHOTO.pop(cb.from_user.id, None)
-    db.set_mode(cb.from_user.id, "text")
+    db.set_mode(cb.from_user.id, "auto")
     await state.clear()
     await state.set_state(Wait.prompt)
-    await state.update_data(mode="text")
+    await state.update_data(mode="auto")
     language = _language_for(cb.from_user.id)
     await cb.answer()
     text = _tr("new.created", language, title=html.escape(chat["title"]))
@@ -1148,7 +1158,7 @@ async def cb_follow_stay(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await state.set_state(Wait.prompt)
     if "mode" not in data:
-        await state.update_data(mode="text")
+        await state.update_data(mode="auto")
     await cb.answer(_tr("follow.continue"))
     try:
         await cb.message.delete()  # убираем выбор, чтобы не мусорить
@@ -1161,10 +1171,10 @@ async def cb_follow_new(cb: CallbackQuery, state: FSMContext):
     cid = db.create_chat(cb.from_user.id)
     _ART_LAST.pop(cb.from_user.id, None)
     _ART_PHOTO.pop(cb.from_user.id, None)
-    db.set_mode(cb.from_user.id, "text")
+    db.set_mode(cb.from_user.id, "auto")
     await state.clear()
     await state.set_state(Wait.prompt)
-    await state.update_data(mode="text")
+    await state.update_data(mode="auto")
     language = db.get_user_language(cb.from_user.id)
     await cb.answer(_tr("follow.created", language))
     try:
@@ -1300,9 +1310,9 @@ async def cb_chatnew(cb: CallbackQuery, state: FSMContext):
     chat = db.get_chat(cid)
     _ART_LAST.pop(cb.from_user.id, None)
     _ART_PHOTO.pop(cb.from_user.id, None)
-    db.set_mode(cb.from_user.id, "text")
+    db.set_mode(cb.from_user.id, "auto")
     await state.set_state(Wait.prompt)
-    await state.update_data(mode="text")
+    await state.update_data(mode="auto")
     language = _language_for(cb.from_user.id)
     await cb.answer(_tr("history.created", language))
     try:
@@ -1322,9 +1332,9 @@ async def cb_chatopen(cb: CallbackQuery, state: FSMContext):
         await cb.answer(_tr("history.not_found", language), show_alert=True)
         return
     db.set_current_chat(cb.from_user.id, chat_id)
-    db.set_mode(cb.from_user.id, "text")
+    db.set_mode(cb.from_user.id, "auto")
     await state.set_state(Wait.prompt)
-    await state.update_data(mode="text")
+    await state.update_data(mode="auto")
     await cb.answer(_tr("history.opened", language, title=chat["title"]))
     try:
         await cb.message.edit_text(
@@ -1400,11 +1410,13 @@ async def cb_chatshare(cb: CallbackQuery, bot: Bot):
 
 @router.callback_query(F.data.startswith("mode:"))
 async def cb_mode(cb: CallbackQuery, state: FSMContext):
-    mode = cb.data.split(":", 1)[1]
+    requested_mode = cb.data.split(":", 1)[1]
     language = _language_for(cb.from_user.id)
-    if mode not in MODE_INFO:
+    if requested_mode not in MODE_INFO:
         await cb.answer(_tr("mode.unknown", language), show_alert=True)
         return
+    # Old Text/Code/Image keyboards now lead to the same unified chat.
+    mode = "auto" if requested_mode in ("text", "code", "image") else requested_mode
     if mode != "image":
         _ART_LAST.pop(cb.from_user.id, None)  # смена режима = контекст правки закрыт
         _ART_PHOTO.pop(cb.from_user.id, None)
@@ -1723,6 +1735,19 @@ _EDIT_CMD_RE = re.compile(
     r"(встав|замени|перерис|перенес|поменя|исправ|убери|убрал|удал|добав|налож|"
     r"улучш|сдела|отредактир|обои|сочнее|четче|ярче)", re.IGNORECASE)
 
+
+def _auto_mode(prompt: str, *, photo: bool = False, image_context: bool = False) -> str:
+    """Choose the concrete pipeline for one prompt without locking the chat mode."""
+    text = (prompt or "").strip()
+    if _IMAGE_INTENT_RE.search(text):
+        return "image"
+    if _CODE_INTENT_RE.search(text):
+        return "code"
+    if (photo or image_context) and _EDIT_CMD_RE.search(text):
+        return "image"
+    return "text"
+
+
 def _tool_kb(language: str | None = None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=_tr("photo.enhance", language), callback_data="imgtool:up"),
@@ -1813,6 +1838,8 @@ async def _album_flush(key: str, bot: Bot, state: FSMContext) -> None:
         await _run_photo_tool(rep_msg, uid, kind, photos[_pick_insert_photo(caption, photos)])
         return
 
+    if mode in ("auto", "text"):
+        mode = _auto_mode(caption, photo=True)
     if mode == "image":
         await _handle_photo_edit(rep_msg, bot, state, photos=photos, instr=caption)
     else:
@@ -2080,7 +2107,9 @@ async def on_voice(message: Message, state: FSMContext, bot: Bot, media=None):
         msg2 = message.model_copy(update={"text": txt, "voice": None, "audio": None, "document": None})
         await state.set_state(Wait.prompt)
         prev_mode = (await state.get_data()).get("mode") or (row["mode"] if "mode" in row.keys() else "text")
-        if _IMAGE_INTENT_RE.search(txt):
+        if prev_mode in ("auto", "text"):
+            vmode = "auto"       # unified chat routes each transcribed prompt
+        elif _IMAGE_INTENT_RE.search(txt):
             vmode = "image"      # голосом попросил картинку → рисуем
         elif prev_mode in ("image", "agent", "code"):
             vmode = prev_mode    # выбранный режим уважаем
@@ -2102,7 +2131,7 @@ async def on_voice(message: Message, state: FSMContext, bot: Bot, media=None):
 @router.message(Wait.prompt, ~F.text.startswith("/"))
 async def on_prompt(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
-    mode = data.get("mode", "text")
+    mode = data.get("mode") or "auto"
     row = db.ensure_user(message.from_user.id)
     tier = norm_tier(row["model"])
     language = _language_for(message.from_user.id)
@@ -2124,6 +2153,8 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
     if message.photo:
         if await _try_photo_tool(message, bot, mode):
             return
+        if mode in ("auto", "text"):
+            mode = _auto_mode(source_text, photo=True)
         if mode == "image":
             await _handle_photo_edit(message, bot, state)
         else:
@@ -2149,8 +2180,14 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
         await message.answer(_tr("prompt.empty", language))
         return
 
-    # «сгенерируй картинку…» из текста или голоса — молча едем в режим Картинка
-    if mode == "text" and _IMAGE_INTENT_RE.search(prompt):
+    # The unified chat chooses a concrete pipeline for this message only.
+    # Keep ``auto`` in state/db so the next prompt is routed independently.
+    if mode == "auto":
+        last = _ART_LAST.get(message.from_user.id)
+        image_context = bool(last and time.monotonic() - last[1] <= 1800)
+        mode = _auto_mode(prompt, image_context=image_context)
+    elif mode == "text" and _IMAGE_INTENT_RE.search(prompt):
+        # Backward compatibility for old inline "Text" keyboards.
         mode = "image"
         await state.update_data(mode="image")
         db.set_mode(message.from_user.id, "image")
@@ -2249,6 +2286,8 @@ async def on_photo(message: Message, state: FSMContext, bot: Bot):
         return
     if await _try_photo_tool(message, bot, mode):
         return
+    if mode in ("auto", "text"):
+        mode = _auto_mode(source_text, photo=True)
     if mode == "image":
         # слияние Фото→Арт: в режиме Картинка фото с подписью перерисовывается
         await _handle_photo_edit(message, bot, state)
@@ -3253,10 +3292,10 @@ async def fallback(message: Message, state: FSMContext):
         await _handle_photo_analysis(message)
         return
     if message.text and not message.text.startswith("/"):
-        # держим диалог без явного выбора режима
+        # The unified chat is the default; no mode button is required.
         await state.set_state(Wait.prompt)
-        await state.update_data(mode="text")
-        db.set_mode(message.from_user.id, "text")
+        await state.update_data(mode="auto")
+        db.set_mode(message.from_user.id, "auto")
         await on_prompt(message, state, None)
         return
     await state.clear()

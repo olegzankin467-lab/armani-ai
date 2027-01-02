@@ -400,7 +400,9 @@ def model_menu_labels_and_shape():
     assert not any("×2" in label or "×9" in label for label in labels), labels
     menu = handlers.main_menu()
     assert all(len(row) == 1 for row in menu.inline_keyboard), "кнопки снова стали узкими/квадратными"
-    assert any(button.text == "🎨 Картинка" for row in menu.inline_keyboard for button in row)
+    menu_labels = [button.text for row in menu.inline_keyboard for button in row]
+    assert "💬 Чат" in menu_labels and "🤖 Агент" in menu_labels
+    assert "🎨 Картинка" not in menu_labels and "💻 Код" not in menu_labels
 
 
 def carbon_password_flow():
@@ -1948,17 +1950,16 @@ def localization_catalog_and_menus():
 
     i18n.validate_catalog()
     expected = {
-        "ru": "🎨 Картинка",
-        "en": "🎨 Image",
-        "zh": "🎨 图像",
+        "ru": "💬 Чат",
+        "en": "💬 Chat",
+        "zh": "💬 聊天",
     }
     for language, label in expected.items():
         labels = [b.text for row in handlers.main_menu(language).inline_keyboard for b in row]
         assert label in labels, (language, labels)
         callbacks = [b.callback_data for row in handlers.main_menu(language).inline_keyboard for b in row]
         assert callbacks == [
-            "mode:text", "mode:code", "mode:image", "mode:agent", "models",
-            "menu:new", "menu:cancel",
+            "mode:auto", "mode:agent", "models", "menu:new", "menu:cancel",
         ], callbacks
         assert not {"language", "history", "filesui", "svcopen"}.intersection(callbacks)
     keyboard = handlers.language_keyboard()
@@ -2737,16 +2738,78 @@ def minimal_menu_and_commands():
 
     menu = handlers.main_menu("en")
     buttons = [b for row in menu.inline_keyboard for b in row]
-    assert len(buttons) == 7, [b.text for b in buttons]
+    assert len(buttons) == 5, [b.text for b in buttons]
     assert [b.callback_data for b in buttons] == [
-        "mode:text", "mode:code", "mode:image", "mode:agent", "models",
-        "menu:new", "menu:cancel",
+        "mode:auto", "mode:agent", "models", "menu:new", "menu:cancel",
     ]
     names = [c.command for c in commands.make_commands("en")]
     assert "cancel" not in names and "new" in names and "language" in names
     assert "services" in names
     admin_names = [c.command for c in commands.make_commands("en", admin=True)]
     assert admin_names.count("services") == 1
+
+
+def unified_chat_auto_routing():
+    cases = {
+        "Привет, как дела?": "text",
+        "Напиши стих": "text",
+        "Напиши Python-функцию для сложения": "code",
+        "Сделай сайт-визитку": "code",
+        "Напиши код на Python": "code",
+        "Debug this function": "code",
+        "Нарисуй кота": "image",
+        "Сгенерируй логотип": "image",
+    }
+    for prompt, expected in cases.items():
+        assert handlers._auto_mode(prompt) == expected, prompt
+    assert handlers._auto_mode("перерисуй это фото", photo=True) == "image"
+    assert handlers._auto_mode("что на этом фото?", photo=True) == "text"
+    assert handlers._auto_mode("сделай четче", image_context=True) == "image"
+    assert handlers._auto_mode("сделай четче") == "text"
+    assert handlers._auto_mode("исправь ошибку в Python", image_context=True) == "code"
+
+    src = open("handlers.py", encoding="utf-8").read()
+    assert 'mode = data.get("mode") or "auto"' in src
+    assert "mode = _auto_mode(prompt, image_context=image_context)" in src
+    assert 'mode = "auto" if requested_mode in ("text", "code", "image") else requested_mode' in src
+    fallback = src[src.find("async def fallback"):]
+    assert 'await state.update_data(mode="auto")' in fallback
+    assert 'db.set_mode(message.from_user.id, "auto")' in fallback
+
+    async def scenario():
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+
+        uid = 987654
+        state = SimpleNamespace(
+            get_data=AsyncMock(return_value={"mode": "auto"}),
+            update_data=AsyncMock(),
+        )
+        status = SimpleNamespace(edit_text=AsyncMock())
+        message = SimpleNamespace(
+            text="", photo=None, caption=None,
+            from_user=SimpleNamespace(id=uid),
+            answer=AsyncMock(return_value=status),
+        )
+        row = {"model": "flash", "memory": "", "user_id": uid}
+        with (
+            patch.dict(handlers._ART_LAST, {}, clear=True),
+            patch.object(handlers.db, "ensure_user", return_value=row),
+            patch.object(handlers.db, "set_mode", new=Mock()),
+            patch.object(handlers, "_language_for", return_value="ru"),
+            patch.object(handlers, "_auto_profile", return_value=[]),
+            patch.object(handlers, "_run_text_task", new=AsyncMock()) as run_text,
+        ):
+            for prompt, expected in (("Привет", "text"), ("Напиши код на Python", "code")):
+                message.text = prompt
+                run_text.reset_mock()
+                await handlers.on_prompt(message, state, None)
+                assert run_text.await_count == 1
+                assert run_text.await_args.args[3] == expected
+            state.update_data.assert_not_awaited()
+            handlers.db.set_mode.assert_not_called()
+
+    asyncio.run(scenario())
 
 
 def miniapp_copy_contract():
@@ -2958,7 +3021,8 @@ ALL = [
     ("agent: no fallback + tool-free finalization", agent_fixed_route_finalization),
     ("media: executor получает текст без image_url", media_executor_has_no_image_payload),
     ("меню: Flash/Neon/Carbon + широкие кнопки", model_menu_labels_and_shape),
-    ("меню: семь действий и только cancel убран из команд", minimal_menu_and_commands),
+    ("меню: единый чат с авто-режимом и отдельным агентом", minimal_menu_and_commands),
+    ("чат: авто-выбор текста, кода и картинки", unified_chat_auto_routing),
     ("TG: память удалена, управление только в мини-апе", telegram_memory_removed),
     ("профили: username/имя/ID и постраничный запрос", profile_storage_and_users_query),
     ("middleware: сохранение Telegram-профиля", profile_capture_middleware),
