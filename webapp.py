@@ -1,6 +1,6 @@
 """ARMANI AI Telegram mini-app: chats, memory, services, files, and copying.
 
-The interface uses original inline vector icons, a monochrome responsive layout,
+The interface uses original inline vector icons, a colourful dark responsive layout,
 and token-protected workspace endpoints. Photo upload is intentionally not part
 of this UI; existing photo rendering remains available for generated history.
 """
@@ -305,7 +305,7 @@ PAGE = """<!doctype html><html lang="__LANG__"><head><meta charset="utf-8">
 <title>ARMANI AI — __H_answer.answer__</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{color-scheme:dark;--bg:#121316;--surface:#1b1d21;--surface2:#25272c;--line:#35383e;--text:#f1f1f2;--muted:#a8aab0;--accent:#e7e7e9;--accent-text:#17181a}
+:root{color-scheme:dark;--bg:#08090c;--surface:#12141a;--surface2:#191c24;--line:#2b303b;--text:#f5f5f7;--muted:#a7adba;--accent:#a78bfa;--accent-text:#171020;--blue:#60a5fa;--blue-text:#07182c;--blue-soft:rgba(96,165,250,.13);--green:#34d399;--green-text:#052b1d;--violet:#a78bfa;--violet-text:#1b1030;--violet-soft:rgba(167,139,250,.14)}
 *{box-sizing:border-box;margin:0;padding:0}
 [hidden]{display:none!important}
 html{background:var(--bg)}
@@ -347,7 +347,14 @@ pre{padding:13px;overflow-x:auto;font:12.5px/1.5 ui-monospace,Menlo,Consolas,mon
 .answer-source{display:none!important}
 @media(max-width:520px){body{padding-left:11px;padding-right:11px}.card{padding:12px;border-radius:14px}#answer h2{font-size:18px}.codebar{align-items:flex-start}.copybtn{min-height:44px}}
 @media(min-width:700px){body{padding-left:24px;padding-right:24px}.card{padding:18px}}
-@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f5f5f6;--surface:#ffffff;--surface2:#eeeeef;--line:#dcdde1;--text:#222326;--muted:#686b72;--accent:#27292d;--accent-text:#ffffff}}
+/* Keep the full-answer view in the same colourful dark theme. */
+body{background-image:radial-gradient(700px 360px at 100% 0%,rgba(167,139,250,.08),transparent 70%)}
+.backbtn{color:var(--blue);background:var(--blue-soft);border-color:rgba(96,165,250,.30)}
+.logo{color:var(--violet);background:var(--violet-soft);border-color:rgba(167,139,250,.32)}
+.copybtn{color:var(--blue);background:var(--blue-soft);border-color:rgba(96,165,250,.30)}
+.copybtn:active,.copybtn.done{color:var(--green-text);background:var(--green);border-color:var(--green)}
+.big{background:var(--violet);color:var(--violet-text);border-color:var(--violet)}
+.big:active{background:var(--violet);color:var(--violet-text)}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
 </style></head><body><main class="page">
 <div class="hdr"><button type="button" class="backbtn" onclick="goBack()" aria-label="__H_nav.back__">__BACK_SVG__<span>__H_nav.back__</span></button><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg></div><div class="brand">ARMANI AI</div></div>
@@ -714,8 +721,15 @@ LANGUAGE_PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>ARMANI AI — __H_language.mini_title__</title>
 <style>
-:root{color-scheme:dark;--bg:#121316;--surface:#1b1d21;--surface2:#25272c;--line:#35383e;--text:#f1f1f2;--muted:#a8aab0;--accent:#e7e7e9;--accent-text:#17181a}
-*{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font:16px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;min-height:100vh;min-height:100dvh;padding:calc(24px + env(safe-area-inset-top)) 18px calc(24px + env(safe-area-inset-bottom));display:flex;align-items:center;justify-content:center}.card{width:min(100%,520px);background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:22px}h1{font-size:23px;margin-bottom:8px}p{color:var(--muted);margin-bottom:18px}.intro{white-space:pre-line;margin-bottom:18px;color:var(--muted);font-size:14px}.langbtn{display:flex;align-items:center;justify-content:flex-start;gap:12px;min-height:56px;margin:9px 0;border-radius:14px;background:var(--surface2);color:var(--text);border:1px solid var(--line);text-decoration:none;font-size:16px;font-weight:700;padding:10px 14px}.langbtn:active{background:var(--accent);color:var(--accent-text)}.langcode{display:grid;place-items:center;width:38px;height:30px;border:1px solid var(--line);border-radius:8px;font-size:11px;letter-spacing:.08em}.note{font-size:13px;margin:16px 0 0}.back{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:13px;margin-top:17px;text-decoration:none}.back svg{width:18px;height:18px}.back:active{color:var(--text)}@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f5f5f6;--surface:#ffffff;--surface2:#eeeeef;--line:#dcdde1;--text:#222326;--muted:#686b72;--accent:#27292d;--accent-text:#ffffff}}
+:root{color-scheme:dark;--bg:#08090c;--surface:#12141a;--surface2:#191c24;--line:#2b303b;--text:#f5f5f7;--muted:#a7adba;--accent:#a78bfa;--accent-text:#171020;--blue:#60a5fa;--blue-text:#07182c;--green:#34d399;--green-text:#052b1d;--violet:#a78bfa;--violet-text:#1b1030}
+*{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font:16px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;min-height:100vh;min-height:100dvh;padding:calc(24px + env(safe-area-inset-top)) 18px calc(24px + env(safe-area-inset-bottom));display:flex;align-items:center;justify-content:center}.card{width:min(100%,520px);background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:22px}h1{font-size:23px;margin-bottom:8px}p{color:var(--muted);margin-bottom:18px}.intro{white-space:pre-line;margin-bottom:18px;color:var(--muted);font-size:14px}.langbtn{display:flex;align-items:center;justify-content:flex-start;gap:12px;min-height:56px;margin:9px 0;border-radius:14px;background:var(--surface2);color:var(--text);border:1px solid var(--line);text-decoration:none;font-size:16px;font-weight:700;padding:10px 14px}.langbtn:active{background:var(--accent);color:var(--accent-text)}.langcode{display:grid;place-items:center;width:38px;height:30px;border:1px solid var(--line);border-radius:8px;font-size:11px;letter-spacing:.08em}.note{font-size:13px;margin:16px 0 0}.back{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:13px;margin-top:17px;text-decoration:none}.back svg{width:18px;height:18px}.back:active{color:var(--text)}body{background-image:radial-gradient(650px 360px at 100% 0%,rgba(167,139,250,.09),transparent 70%)}
+.card{box-shadow:0 12px 30px rgba(0,0,0,.16);border-color:rgba(167,139,250,.25)}
+.langbtn[href$="/ru"]{background:var(--green);color:var(--green-text);border-color:var(--green)}
+.langbtn[href$="/en"]{background:var(--blue);color:var(--blue-text);border-color:var(--blue)}
+.langbtn[href$="/zh"]{background:var(--violet);color:var(--violet-text);border-color:var(--violet)}
+.langcode{border-color:currentColor}
+.langbtn:active{filter:brightness(1.06)}
+.back{color:var(--blue)}
 </style></head><body><main class="card">
 <h1>__H_language.mini_title__</h1><p>__H_language.subtitle__</p>
 <div class="intro">__INTRO__</div>
@@ -1010,7 +1024,7 @@ CHAT_PAGE = CHATS_PAGE = """<!doctype html>
 <title>ARMANI AI — __H_nav.chats__</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{color-scheme:dark;--bg:#121316;--surface:#1b1d21;--surface2:#25272c;--line:#35383e;--text:#f1f1f2;--muted:#a8aab0;--accent:#e7e7e9;--accent2:#c9cbd0;--accent-text:#17181a;--danger:#d8d8db}
+:root{color-scheme:dark;--bg:#08090c;--surface:#12141a;--surface2:#191c24;--line:#2b303b;--text:#f5f5f7;--muted:#a7adba;--accent:#a78bfa;--accent2:#c4b5fd;--accent-text:#171020;--danger:#fb7185;--blue:#60a5fa;--blue-text:#07182c;--blue-soft:rgba(96,165,250,.13);--green:#34d399;--green-text:#052b1d;--green-soft:rgba(52,211,153,.13);--yellow:#fbbf24;--yellow-text:#2a1b02;--yellow-soft:rgba(251,191,36,.13);--orange:#fb923c;--orange-text:#2b1303;--orange-soft:rgba(251,146,60,.13);--violet:#a78bfa;--violet-text:#1b1030;--violet-soft:rgba(167,139,250,.14)}
 *{box-sizing:border-box;margin:0;padding:0}
 [hidden]{display:none!important}
 html,body{height:100%;background:var(--bg)}
@@ -1044,7 +1058,55 @@ code{background:var(--surface2);border:1px solid var(--line);border-radius:8px;p
 .logo,.navbtn,.tab,#switch,#chatbar button,#sendinput,#sendbtn,.memoryicon,.panelicon,#memoryinput,.memoryactions button,.widebtn,.serviceitem,.fileitem,pre,.codebox,.copybtn,#modalinput,#modalbtns button,#toast{border-radius:16px}.msg,.memorycard,.panelcard,#modalbox{border-radius:20px}
 @media(max-width:699px){.brandtext{display:none}.nav{gap:4px}.navbtn{width:40px;min-width:40px;padding:0}.navbtn span{display:none}#appbar{padding-left:10px;padding-right:10px}.tabs,#chatbar,#body,#sendrow{padding-left:10px;padding-right:10px}#memoryview,#servicesview,#filesview{padding-left:10px;padding-right:10px}#chatbar button span{display:none}#chatbar button{min-height:48px}.msg.user{margin-left:14px}.msg:not(.user){margin-right:14px}}
 @media(min-width:700px){#appbar{padding-left:20px;padding-right:20px}.tabs,#chatbar,#body,#sendrow{padding-left:20px;padding-right:20px}#memoryview,#servicesview,#filesview{padding-left:20px;padding-right:20px}.navbtn span{display:inline}.navbtn{min-width:52px}.brandtext{display:block}}
-@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f5f5f6;--surface:#ffffff;--surface2:#eeeeef;--line:#dcdde1;--text:#222326;--muted:#686b72;--accent:#27292d;--accent2:#46494f;--accent-text:#ffffff;--danger:#27292d}}
+/* Colourful dark theme: saturated accents, calm black surfaces. */
+html,body{background:var(--bg)}
+body{background-image:radial-gradient(900px 420px at 12% -10%,rgba(96,165,250,.10),transparent 65%),radial-gradient(700px 380px at 100% 0%,rgba(167,139,250,.09),transparent 70%),radial-gradient(700px 400px at 50% 115%,rgba(52,211,153,.055),transparent 70%);background-attachment:fixed}
+#appbar,#sendrow{background:rgba(8,9,12,.94);backdrop-filter:blur(16px)}
+.logo{color:var(--violet);background:var(--violet-soft);border-color:rgba(167,139,250,.35)}
+.navbtn{color:var(--nav,var(--muted));background:var(--nav-soft,var(--surface));border-color:var(--nav-line,var(--line));transition:transform .16s ease,background .16s ease,color .16s ease}
+#chatsnav{--nav:var(--blue);--nav-text:var(--blue-text);--nav-soft:var(--blue-soft);--nav-line:rgba(96,165,250,.32)}
+#servicesnav{--nav:var(--orange);--nav-text:var(--orange-text);--nav-soft:var(--orange-soft);--nav-line:rgba(251,146,60,.32)}
+#filesnav{--nav:var(--green);--nav-text:var(--green-text);--nav-soft:var(--green-soft);--nav-line:rgba(52,211,153,.32)}
+#memorynav{--nav:var(--violet);--nav-text:var(--violet-text);--nav-soft:var(--violet-soft);--nav-line:rgba(167,139,250,.32)}
+#langurenav{--nav:var(--yellow);--nav-text:var(--yellow-text);--nav-soft:var(--yellow-soft);--nav-line:rgba(251,191,36,.32)}
+.navbtn.active{background:var(--nav);color:var(--nav-text);border-color:var(--nav)}
+.navbtn:active,.tab:active,#chatbar button:active,.widebtn:active{transform:translateY(1px)}
+.panelback{color:var(--blue);background:var(--blue-soft);border-color:rgba(96,165,250,.30)}
+.tab.sel{background:var(--violet-soft);color:#ddd3ff;border-color:rgba(167,139,250,.55)}
+#switch{color:var(--blue);background:var(--blue-soft);border-color:rgba(96,165,250,.30)}
+#chatbar button{transition:transform .16s ease,filter .16s ease}
+#chatbar button:nth-child(1){background:var(--green);color:var(--green-text);border-color:var(--green)}
+#chatbar button:nth-child(2){background:var(--yellow);color:var(--yellow-text);border-color:var(--yellow)}
+#chatbar button:nth-child(3),#chatbar button.danger{background:var(--orange);color:var(--orange-text);border-color:var(--orange);border-style:solid}
+#chatbar button:nth-child(4){background:var(--blue);color:var(--blue-text);border-color:var(--blue)}
+#chatbar button svg{color:inherit}
+#chatbar button.danger svg{color:var(--orange-text)}
+#chatbar button:hover{filter:brightness(1.06)}
+.msg{box-shadow:0 5px 16px rgba(0,0,0,.10)}
+.msg.user{background:linear-gradient(135deg,rgba(96,165,250,.12),rgba(167,139,250,.06)),var(--surface2);border-color:rgba(96,165,250,.25)}
+#sendinput,#memoryinput,#modalinput{background:#0d0f14;border-color:#343a47}
+#sendinput:focus,#memoryinput:focus,#modalinput:focus{border-color:var(--violet);box-shadow:0 0 0 3px rgba(167,139,250,.10)}
+#sendbtn{background:var(--violet);color:var(--violet-text);border-color:var(--violet)}
+#sendbtn:hover{filter:brightness(1.07)}
+.memorycard,.panelcard{box-shadow:0 12px 30px rgba(0,0,0,.16)}
+#memoryview .memorycard{border-color:rgba(167,139,250,.28)}
+#servicesview .panelcard{border-color:rgba(251,146,60,.25)}
+#filesview .panelcard{border-color:rgba(52,211,153,.25)}
+.memoryicon{color:var(--violet);background:var(--violet-soft);border-color:rgba(167,139,250,.32)}
+#servicesview .panelicon{color:var(--orange);background:var(--orange-soft);border-color:rgba(251,146,60,.32)}
+#filesview .panelicon{color:var(--green);background:var(--green-soft);border-color:rgba(52,211,153,.32)}
+#memorysave{background:var(--green);color:var(--green-text);border-color:var(--green)}
+#memoryclear{color:var(--orange);background:var(--orange-soft);border-color:rgba(251,146,60,.38);border-style:dashed}
+.widebtn{background:var(--blue);color:var(--blue-text);border-color:var(--blue)}
+#downloadall{background:var(--green);color:var(--green-text);border-color:var(--green)}
+#opensite{background:var(--violet);color:var(--violet-text);border-color:var(--violet)}
+.serviceicon{color:var(--orange);background:var(--orange-soft);border-color:rgba(251,146,60,.28)}
+.fileicon{color:var(--green);background:var(--green-soft);border-color:rgba(52,211,153,.28)}
+.serviceitem:hover,.fileitem:hover{border-color:rgba(96,165,250,.45)}
+.copybtn{color:var(--blue);background:var(--blue-soft);border-color:rgba(96,165,250,.30)}
+.copybtn:active,.copybtn.done{color:var(--green-text);background:var(--green);border-color:var(--green)}
+#modalbtns #modalok{background:var(--blue);color:var(--blue-text);border-color:var(--blue)}
+#toast{background:#1b1d26;border-color:rgba(167,139,250,.35)}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
 </style></head><body>
 <div id="appbar">

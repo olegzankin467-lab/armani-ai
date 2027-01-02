@@ -1836,7 +1836,12 @@ def miniapp_soft_navigation():
     assert page.count('class="panelback"') == 3, "back buttons missing from panels"
     assert 'aria-label="Назад к чатам"' in page
     assert "<button type='button' class='tab" in page, "chat tabs are not keyboard accessible"
-    assert "--bg:#121316" in page and "border-radius:20px" in page
+    assert "--bg:#08090c" in page and "border-radius:20px" in page
+    assert "--violet:#a78bfa" in page and "--green:#34d399" in page
+    assert "#chatbar button:nth-child(4)" in page
+    assert "@media(prefers-color-scheme:light)" not in webapp.CHATS_PAGE
+    assert "@media(prefers-color-scheme:light)" not in webapp.PAGE
+    assert "@media(prefers-color-scheme:light)" not in webapp.LANGUAGE_PAGE
     assert "document.addEventListener('keydown'" in page
 
     full = webapp._render_i18n(
