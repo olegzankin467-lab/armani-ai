@@ -121,6 +121,8 @@ _TRANSLATIONS: dict[str, tuple[str, str, str]] = {
     "language.changed": ("✅ Язык изменён: {language}", "✅ Language changed: {language}", "✅ 已切换语言：{language}"),
     "language.current": ("Текущий язык: {language}", "Current language: {language}", "当前语言：{language}"),
     "nav.chats": ("Чаты", "Chats", "聊天"),
+    "nav.back": ("Назад", "Back", "返回"),
+    "nav.back_chats": ("Назад к чатам", "Back to chats", "返回聊天"),
     "nav.memory": ("Память", "Memory", "记忆"),
     "nav.language": ("Язык", "Language", "语言"),
     "nav.services": ("Сервисы", "Services", "服务"),

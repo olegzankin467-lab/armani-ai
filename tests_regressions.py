@@ -1829,6 +1829,26 @@ async def _page():
     return t
 
 
+def miniapp_soft_navigation():
+    page = asyncio.run(_page())
+    assert page.count('class="panelback"') == 3, "back buttons missing from panels"
+    assert 'aria-label="Назад к чатам"' in page
+    assert "<button type='button' class='tab" in page, "chat tabs are not keyboard accessible"
+    assert "--bg:#121316" in page and "border-radius:20px" in page
+    assert "document.addEventListener('keydown'" in page
+
+    full = webapp._render_i18n(
+        webapp.PAGE, "ru", REQUEST="question", ANSWER="answer", ANSWER_SOURCE=""
+    )
+    assert 'class="backbtn"' in full and "goBack()" in full
+    assert "__BACK_SVG__" not in full and "__H_nav.back__" not in full
+
+    language = webapp._render_i18n(
+        webapp.LANGUAGE_PAGE, "en", TOKEN="token", INTRO="", current="en"
+    )
+    assert "Back to chats" in language and "__BACK_SVG__" not in language
+
+
 def page_zoom_fix():
     t = __import__("asyncio").run(_page())
     assert "maximum-scale=1,user-scalable=no" in t, "нет запрета iOS-зума (баг «съедается половина»)"
@@ -2985,6 +3005,7 @@ ALL = [
     ("панель: запрет iOS-зума + flex-лейаут", page_zoom_fix),
     ("панель: крупные кнопки, SVG, flex и poll", page_features),
     ("панель: плоский redesign + вкладка памяти", miniapp_redesign),
+    ("панель: мягкий интерфейс и стрелки назад", miniapp_soft_navigation),
     ("панель: копирование ответа и блоков кода", miniapp_copy_contract),
     ("панель: Services/Files и защита токена", miniapp_secondary_panels),
     ("панель: pin только при первом старте, повтор не дублирует", miniapp_pin_permission_and_reuse),

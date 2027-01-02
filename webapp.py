@@ -40,6 +40,11 @@ COPY_SVG = (
     '<rect x="8" y="8" width="11" height="12" rx="2"/>'
     '<path d="M5 16V5a2 2 0 0 1 2-2h9"/></svg>'
 )
+BACK_SVG = (
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+    'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" '
+    'aria-hidden="true" focusable="false"><path d="m15 18-6-6 6-6"/></svg>'
+)
 
 
 # Shared by the full-answer, chat, and public-reading pages.  Keeping the raw
@@ -112,6 +117,7 @@ def _render_i18n(template: str, language: str | None = None, **values) -> str:
     rendered = rendered.replace("__I18N__", catalog)
     rendered = rendered.replace("__COPY_JS__", COPY_JS)
     rendered = rendered.replace("__COPY_SVG__", COPY_SVG)
+    rendered = rendered.replace("__BACK_SVG__", BACK_SVG)
     for key, value in values.items():
         rendered = rendered.replace("__" + key + "__", str(value))
     return rendered
@@ -299,7 +305,7 @@ PAGE = """<!doctype html><html lang="__LANG__"><head><meta charset="utf-8">
 <title>ARMANI AI — __H_answer.answer__</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{color-scheme:dark;--bg:#0a0a0a;--surface:#151515;--surface2:#1e1e1e;--line:#303030;--text:#f4f4f4;--muted:#a3a3a3;--accent:#f4f4f4;--accent-text:#111}
+:root{color-scheme:dark;--bg:#121316;--surface:#1b1d21;--surface2:#25272c;--line:#35383e;--text:#f1f1f2;--muted:#a8aab0;--accent:#e7e7e9;--accent-text:#17181a}
 *{box-sizing:border-box;margin:0;padding:0}
 [hidden]{display:none!important}
 html{background:var(--bg)}
@@ -308,6 +314,7 @@ button{font:inherit;cursor:pointer;-webkit-tap-highlight-color:transparent}
 button:focus-visible,a:focus-visible{outline:2px solid var(--text);outline-offset:3px}
 .page{width:min(100%,820px);margin:0 auto}
 .hdr{display:flex;align-items:center;gap:10px;margin-bottom:18px}
+.backbtn{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:8px 10px;border:1px solid var(--line);border-radius:16px;background:var(--surface);color:var(--muted);font-size:13px;font-weight:700}.backbtn svg{width:19px;height:19px}.backbtn:active{background:var(--surface2);color:var(--text)}
 .logo{width:34px;height:34px;border:1px solid var(--line);border-radius:10px;display:grid;place-items:center;color:var(--text);background:var(--surface)}
 .logo svg{width:21px;height:21px}
 .brand{font-weight:750;font-size:14px;letter-spacing:.14em}
@@ -340,10 +347,10 @@ pre{padding:13px;overflow-x:auto;font:12.5px/1.5 ui-monospace,Menlo,Consolas,mon
 .answer-source{display:none!important}
 @media(max-width:520px){body{padding-left:11px;padding-right:11px}.card{padding:12px;border-radius:14px}#answer h2{font-size:18px}.codebar{align-items:flex-start}.copybtn{min-height:44px}}
 @media(min-width:700px){body{padding-left:24px;padding-right:24px}.card{padding:18px}}
-@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--surface2:#e9e9e9;--line:#d2d2d2;--text:#151515;--muted:#606060;--accent:#151515;--accent-text:#fff}}
+@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f5f5f6;--surface:#ffffff;--surface2:#eeeeef;--line:#dcdde1;--text:#222326;--muted:#686b72;--accent:#27292d;--accent-text:#ffffff}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
 </style></head><body><main class="page">
-<div class="hdr"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg></div><div class="brand">ARMANI AI</div></div>
+<div class="hdr"><button type="button" class="backbtn" onclick="goBack()" aria-label="__H_nav.back__">__BACK_SVG__<span>__H_nav.back__</span></button><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg></div><div class="brand">ARMANI AI</div></div>
 <div class="card"><div class="lbl">__H_answer.request__</div><div class="txt">__REQUEST__</div></div>
 <div class="lbl">__H_answer.answer__</div>
 <div id="answer">__ANSWER__</div>
@@ -357,6 +364,10 @@ __COPY_JS__
 function copyAll(btn){
   const source=document.getElementById('answer-source');
   copyText(source?source.value:document.getElementById('answer').innerText,btn);
+}
+function goBack(){
+  try{if(window.Telegram&&Telegram.WebApp&&Telegram.WebApp.close){Telegram.WebApp.close();return}}catch(e){}
+  if(window.history.length>1)window.history.back();else window.close();
 }
 </script></body></html>"""
 
@@ -587,7 +598,7 @@ def _tabs_html(uid: int, view_id: int) -> str:
     for c in chats:
         t = html.escape(str(c["title"])[:22])
         sel = " sel" if c["id"] == view_id else ""
-        tabs.append(f"<div class='tab{sel}' data-id='{c['id']}' onclick='openChat(this)'>{t}</div>")
+        tabs.append(f"<button type='button' class='tab{sel}' data-id='{c['id']}' onclick='openChat(this)'>{t}</button>")
     return "".join(tabs)
 
 
@@ -602,7 +613,7 @@ def _chats_body(uid: int, view_id: int | None = None, token: str = "") -> tuple[
     for c in chats:
         t = html.escape(str(c["title"])[:22])
         sel = " sel" if c["id"] == view_id else ""
-        tabs.append(f"<div class='tab{sel}' data-id='{c['id']}' onclick='openChat(this)'>{t}</div>")
+        tabs.append(f"<button type='button' class='tab{sel}' data-id='{c['id']}' onclick='openChat(this)'>{t}</button>")
     msgs = db.chat_messages(view_id, limit=60)
     blocks = [
         _message_html(m, f"/chats/{token}" if token else "")
@@ -674,7 +685,7 @@ LAUNCHER = """<!doctype html>
 <title>ARMANI AI — __H_nav.chats__</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{color-scheme:dark;--bg:#0a0a0a;--surface:#151515;--line:#303030;--text:#f4f4f4;--muted:#a3a3a3}
+:root{color-scheme:dark;--bg:#121316;--surface:#1b1d21;--line:#35383e;--text:#f1f1f2;--muted:#a8aab0}
 *{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font:15px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;min-height:100dvh;padding:calc(24px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom))}.loader{text-align:center;max-width:360px;width:100%}.logo{width:58px;height:58px;border:1px solid var(--line);border-radius:17px;background:var(--surface);color:var(--text);display:grid;place-items:center;margin:0 auto 18px}.logo svg{width:31px;height:31px}h1{font-size:21px;margin-bottom:8px;letter-spacing:.08em}#st{color:var(--muted);line-height:1.5}.sub{color:var(--muted);font-size:12px;margin-top:14px;opacity:.75}@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--line:#d2d2d2;--text:#151515;--muted:#606060}}
 </style></head><body><main class="loader">
 <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg></div>
@@ -703,8 +714,8 @@ LANGUAGE_PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>ARMANI AI — __H_language.mini_title__</title>
 <style>
-:root{color-scheme:dark;--bg:#0a0a0a;--surface:#151515;--surface2:#1d1d1d;--line:#303030;--text:#f4f4f4;--muted:#a3a3a3;--accent:#f4f4f4;--accent-text:#111}
-*{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font:16px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;min-height:100vh;min-height:100dvh;padding:calc(24px + env(safe-area-inset-top)) 18px calc(24px + env(safe-area-inset-bottom));display:flex;align-items:center;justify-content:center}.card{width:min(100%,520px);background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:22px}h1{font-size:23px;margin-bottom:8px}p{color:var(--muted);margin-bottom:18px}.intro{white-space:pre-line;margin-bottom:18px;color:var(--muted);font-size:14px}.langbtn{display:flex;align-items:center;justify-content:flex-start;gap:12px;min-height:56px;margin:9px 0;border-radius:14px;background:var(--surface2);color:var(--text);border:1px solid var(--line);text-decoration:none;font-size:16px;font-weight:700;padding:10px 14px}.langbtn:active{background:var(--accent);color:var(--accent-text)}.langcode{display:grid;place-items:center;width:38px;height:30px;border:1px solid var(--line);border-radius:8px;font-size:11px;letter-spacing:.08em}.note{font-size:13px;margin:16px 0 0}.back{display:inline-block;color:var(--muted);font-size:13px;margin-top:17px;text-decoration:underline;text-underline-offset:3px}@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--surface2:#e9e9e9;--line:#d2d2d2;--text:#151515;--muted:#606060;--accent:#151515;--accent-text:#fff}}
+:root{color-scheme:dark;--bg:#121316;--surface:#1b1d21;--surface2:#25272c;--line:#35383e;--text:#f1f1f2;--muted:#a8aab0;--accent:#e7e7e9;--accent-text:#17181a}
+*{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font:16px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;min-height:100vh;min-height:100dvh;padding:calc(24px + env(safe-area-inset-top)) 18px calc(24px + env(safe-area-inset-bottom));display:flex;align-items:center;justify-content:center}.card{width:min(100%,520px);background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:22px}h1{font-size:23px;margin-bottom:8px}p{color:var(--muted);margin-bottom:18px}.intro{white-space:pre-line;margin-bottom:18px;color:var(--muted);font-size:14px}.langbtn{display:flex;align-items:center;justify-content:flex-start;gap:12px;min-height:56px;margin:9px 0;border-radius:14px;background:var(--surface2);color:var(--text);border:1px solid var(--line);text-decoration:none;font-size:16px;font-weight:700;padding:10px 14px}.langbtn:active{background:var(--accent);color:var(--accent-text)}.langcode{display:grid;place-items:center;width:38px;height:30px;border:1px solid var(--line);border-radius:8px;font-size:11px;letter-spacing:.08em}.note{font-size:13px;margin:16px 0 0}.back{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:13px;margin-top:17px;text-decoration:none}.back svg{width:18px;height:18px}.back:active{color:var(--text)}@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f5f5f6;--surface:#ffffff;--surface2:#eeeeef;--line:#dcdde1;--text:#222326;--muted:#686b72;--accent:#27292d;--accent-text:#ffffff}}
 </style></head><body><main class="card">
 <h1>__H_language.mini_title__</h1><p>__H_language.subtitle__</p>
 <div class="intro">__INTRO__</div>
@@ -712,7 +723,7 @@ LANGUAGE_PAGE = """<!doctype html>
 <a class="langbtn" href="/chats/__TOKEN__/language/en"><span class="langcode">EN</span><span>English</span></a>
 <a class="langbtn" href="/chats/__TOKEN__/language/zh"><span class="langcode">ZH</span><span>中文</span></a>
 <p class="note">__H_language.mini_description__</p>
-<a class="back" href="/chats/__TOKEN__">__H_nav.chats__</a>
+<a class="back" href="/chats/__TOKEN__">__BACK_SVG__<span>__H_nav.back_chats__</span></a>
 </main></body></html>"""
 
 
@@ -999,7 +1010,7 @@ CHAT_PAGE = CHATS_PAGE = """<!doctype html>
 <title>ARMANI AI — __H_nav.chats__</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{color-scheme:dark;--bg:#0a0a0a;--surface:#141414;--surface2:#1d1d1d;--line:#303030;--text:#f4f4f4;--muted:#a3a3a3;--accent:#f4f4f4;--accent2:#d8d8d8;--accent-text:#111;--danger:#f4f4f4}
+:root{color-scheme:dark;--bg:#121316;--surface:#1b1d21;--surface2:#25272c;--line:#35383e;--text:#f1f1f2;--muted:#a8aab0;--accent:#e7e7e9;--accent2:#c9cbd0;--accent-text:#17181a;--danger:#d8d8db}
 *{box-sizing:border-box;margin:0;padding:0}
 [hidden]{display:none!important}
 html,body{height:100%;background:var(--bg)}
@@ -1015,6 +1026,7 @@ svg{display:block;width:22px;height:22px;flex:0 0 auto}
 .logo svg{width:21px;height:21px}
 .brandtext{min-width:0}.brandtext h1{font-size:14px;line-height:1.2;letter-spacing:.05em;white-space:nowrap}.brandtext span{display:block;color:var(--muted);font-size:11px;margin-top:3px;white-space:nowrap}
 .nav{display:flex;gap:5px;flex:0 0 auto}.navbtn{min-height:44px;min-width:44px;padding:0 9px;border:1px solid var(--line);border-radius:13px;background:var(--surface);color:var(--muted);display:inline-flex;align-items:center;justify-content:center;gap:6px;font-weight:700;font-size:11px}.navbtn.active{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}.navbtn svg{width:19px;height:19px}
+.panelback{display:flex;align-items:center;gap:7px;width:max-content;max-width:100%;min-height:44px;margin:0 auto 12px;padding:8px 12px;border:1px solid var(--line);border-radius:16px;background:var(--surface);color:var(--muted);font-size:13px;font-weight:700}.panelback svg{width:19px;height:19px}.panelback:active{background:var(--surface2);color:var(--text)}
 #chatview,#memoryview,#servicesview,#filesview{flex:1;min-height:0;display:flex;flex-direction:column}
 .tabs{display:flex;gap:7px;overflow-x:auto;padding:9px 12px 7px;flex:0 0 auto;scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}.tab{flex:0 0 auto;min-height:40px;display:inline-flex;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:13px;padding:0 14px;color:var(--muted);font-size:13px;font-weight:650;cursor:pointer;white-space:nowrap}.tab.sel{background:var(--surface2);color:var(--text);border-color:var(--muted)}
 #switchrow{padding:0 12px 7px;display:none}#switch{width:100%;min-height:44px;background:var(--surface2);color:var(--text);border:1px solid var(--line);border-radius:13px;padding:8px 14px;font-size:13px;font-weight:700}#switch:disabled{color:var(--muted)}
@@ -1027,11 +1039,12 @@ svg{display:block;width:22px;height:22px;flex:0 0 auto}
 #memoryview,#servicesview,#filesview{overflow-y:auto;padding:16px 12px calc(18px + env(safe-area-inset-bottom));display:block}.memorycard,.panelcard{max-width:680px;margin:0 auto;background:var(--surface);border:1px solid var(--line);border-radius:19px;padding:17px}.memoryhead,.panelhead{display:flex;align-items:flex-start;gap:12px}.memoryicon,.panelicon{width:42px;height:42px;border:1px solid var(--line);border-radius:13px;background:var(--surface2);color:var(--text);display:grid;place-items:center;flex:0 0 auto}.memoryicon svg,.panelicon svg{width:23px;height:23px}.memorycard h2,.panelcard h2{font-size:19px;line-height:1.25;margin-bottom:5px}.memorycard p,.panelcard p{color:var(--muted);font-size:13px;line-height:1.45}.memorylabel{display:block;color:var(--text);font-size:13px;font-weight:700;margin-top:18px;margin-bottom:8px}#memoryinput{width:100%;min-height:190px;resize:vertical;background:var(--bg);border:1px solid var(--line);border-radius:15px;color:var(--text);padding:13px 15px;font:16px/1.5 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;outline:none}#memoryinput::placeholder{color:var(--muted)}.memoryactions{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:12px}.memoryactions button,.widebtn{min-height:52px;border-radius:14px;border:1px solid var(--line);background:var(--surface2);color:var(--text);font-weight:700;font-size:13px;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:10px}.memoryactions button svg,.widebtn svg{width:18px;height:18px}#memorysave{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}#memoryclear{color:var(--muted);border-style:dashed}#memorystatus{min-height:22px;margin-top:10px;font-size:13px;color:var(--muted)}
 .servicelist,.filelist{display:grid;gap:9px;margin-top:17px}.serviceitem,.fileitem{display:flex;align-items:center;gap:11px;min-height:62px;padding:10px 11px;background:var(--surface2);border:1px solid var(--line);border-radius:13px;color:var(--text);text-decoration:none}.serviceicon,.fileicon{width:34px;height:34px;border:1px solid var(--line);border-radius:10px;display:grid;place-items:center;flex:0 0 auto}.serviceicon svg,.fileicon svg{width:19px;height:19px}.servicetext,.filemeta{min-width:0;flex:1}.servicetext strong,.filemeta strong{display:block;font-size:14px;line-height:1.3;overflow-wrap:anywhere}.servicetext span,.filemeta span{display:block;color:var(--muted);font-size:12px;margin-top:3px}.status{color:var(--muted);font-size:12px;white-space:nowrap}.fileitem:hover{border-color:var(--muted)}.panelactions{display:grid;gap:9px;margin-top:14px}.empty{padding:20px 8px;text-align:center;color:var(--muted);font-size:14px}.loading{padding:18px 4px;color:var(--muted);font-size:13px}
 code{background:var(--surface2);border:1px solid var(--line);border-radius:8px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:var(--text)}pre{background:var(--bg);border:1px solid var(--line);border-radius:13px;padding:12px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0;tab-size:4}.frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}.frac .fn{border-bottom:1.5px solid var(--text);padding:0 5px}.frac .fd{padding:0 5px}.codebox{background:var(--bg);border:1px solid var(--line);border-radius:13px;margin:8px 0;overflow:hidden}.codebar{display:flex;justify-content:space-between;align-items:center;gap:8px;background:var(--surface2);padding:7px 9px;font-size:12px;color:var(--muted)}.codebar .copybtn{min-height:38px;padding:6px 9px}.copybtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:10px;cursor:pointer}.copybtn:active,.copybtn.done{background:var(--surface2);color:var(--muted)}.copyicon{width:16px;height:16px}
-#modal{position:absolute;inset:0;background:rgba(0,0,0,.65);z-index:20;display:flex;align-items:center;justify-content:center;padding:18px}#modalbox{background:var(--surface2);border:1px solid var(--line);border-radius:19px;padding:19px;width:min(92vw,420px);box-shadow:0 18px 50px rgba(0,0,0,.35)}#modaltitle{font-weight:750;margin-bottom:12px;font-size:17px}#modalinput{width:100%;min-height:50px;background:var(--bg);border:1px solid var(--line);border-radius:13px;color:var(--text);padding:12px 14px;font-size:16px;outline:none}#modalbtns{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:13px}#modalbtns button{min-height:48px;background:var(--surface);border:1px solid var(--line);border-radius:13px;color:var(--text);font-size:14px;font-weight:700}#modalbtns #modalok{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}
+#modal{position:absolute;inset:0;background:rgba(0,0,0,.45);z-index:20;display:flex;align-items:center;justify-content:center;padding:18px}#modalbox{background:var(--surface2);border:1px solid var(--line);border-radius:19px;padding:19px;width:min(92vw,420px);box-shadow:0 12px 32px rgba(0,0,0,.22)}#modaltitle{font-weight:750;margin-bottom:12px;font-size:17px}#modalinput{width:100%;min-height:50px;background:var(--bg);border:1px solid var(--line);border-radius:13px;color:var(--text);padding:12px 14px;font-size:16px;outline:none}#modalbtns{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:13px}#modalbtns button{min-height:48px;background:var(--surface);border:1px solid var(--line);border-radius:13px;color:var(--text);font-size:14px;font-weight:700}#modalbtns #modalok{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}
 #toast{position:absolute;left:50%;bottom:92px;transform:translateX(-50%);background:var(--surface2);color:var(--text);padding:11px 16px;border-radius:13px;font-weight:650;font-size:13px;border:1px solid var(--line);display:none;z-index:30;max-width:90vw;text-align:center}
+.logo,.navbtn,.tab,#switch,#chatbar button,#sendinput,#sendbtn,.memoryicon,.panelicon,#memoryinput,.memoryactions button,.widebtn,.serviceitem,.fileitem,pre,.codebox,.copybtn,#modalinput,#modalbtns button,#toast{border-radius:16px}.msg,.memorycard,.panelcard,#modalbox{border-radius:20px}
 @media(max-width:699px){.brandtext{display:none}.nav{gap:4px}.navbtn{width:40px;min-width:40px;padding:0}.navbtn span{display:none}#appbar{padding-left:10px;padding-right:10px}.tabs,#chatbar,#body,#sendrow{padding-left:10px;padding-right:10px}#memoryview,#servicesview,#filesview{padding-left:10px;padding-right:10px}#chatbar button span{display:none}#chatbar button{min-height:48px}.msg.user{margin-left:14px}.msg:not(.user){margin-right:14px}}
 @media(min-width:700px){#appbar{padding-left:20px;padding-right:20px}.tabs,#chatbar,#body,#sendrow{padding-left:20px;padding-right:20px}#memoryview,#servicesview,#filesview{padding-left:20px;padding-right:20px}.navbtn span{display:inline}.navbtn{min-width:52px}.brandtext{display:block}}
-@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--surface2:#e9e9e9;--line:#d2d2d2;--text:#151515;--muted:#606060;--accent:#151515;--accent2:#404040;--accent-text:#fff;--danger:#151515}}
+@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f5f5f6;--surface:#ffffff;--surface2:#eeeeef;--line:#dcdde1;--text:#222326;--muted:#686b72;--accent:#27292d;--accent2:#46494f;--accent-text:#ffffff;--danger:#27292d}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
 </style></head><body>
 <div id="appbar">
@@ -1049,15 +1062,16 @@ code{background:var(--surface2);border:1px solid var(--line);border-radius:8px;p
   <div id="switchrow"><button id="switch" onclick="makeCurrent()"></button></div>
   <div id="hint">__H_chat.choose__</div>
   <div id="chatbar">
-    <button onclick="newChat()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>__H_chat.new__</span></button>
-    <button onclick="renStart()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4"/></svg><span>__H_chat.edit__</span></button>
-    <button class="danger" onclick="delChat()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg><span>__H_chat.delete__</span></button>
-    <button onclick="shareChat()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.2 10.8 7.6-4.5M8.2 13.2l7.6 4.5"/></svg><span>__H_chat.share__</span></button>
+    <button type="button" onclick="newChat()" aria-label="__H_chat.new__" title="__H_chat.new__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>__H_chat.new__</span></button>
+    <button type="button" onclick="renStart()" aria-label="__H_chat.edit__" title="__H_chat.edit__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4"/></svg><span>__H_chat.edit__</span></button>
+    <button type="button" class="danger" onclick="delChat()" aria-label="__H_chat.delete__" title="__H_chat.delete__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg><span>__H_chat.delete__</span></button>
+    <button type="button" onclick="shareChat()" aria-label="__H_chat.share__" title="__H_chat.share__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.2 10.8 7.6-4.5M8.2 13.2l7.6 4.5"/></svg><span>__H_chat.share__</span></button>
   </div>
   <div id="body">__BODY__</div>
   <div id="sendrow"><input id="sendinput" placeholder="__H_chat.message__" maxlength="2000" aria-label="__H_chat.message__"><button id="sendbtn" onclick="sendMsg()" aria-label="__H_chat.send__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 17 8-17 8 3-8-3-8zM7 12h14"/></svg></button></div>
 </section>
 <section id="memoryview" hidden>
+  <button type="button" class="panelback" onclick="showSection('chats')" aria-label="__H_nav.back_chats__">__BACK_SVG__<span>__H_nav.back_chats__</span></button>
   <div class="memorycard">
     <div class="memoryhead"><div class="memoryicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4a3 3 0 0 0-3 3v1a3 3 0 0 0-1 5.8V16a3 3 0 0 0 3 3h1V4H9zM15 4a3 3 0 0 1 3 3v1a3 3 0 0 1 1 5.8V16a3 3 0 0 1-3 3h-1V4h0z"/><path d="M9 9h6M9 14h6"/></svg></div><div><h2>__H_memory.title__</h2><p>__H_memory.description__</p></div></div>
     <label class="memorylabel" for="memoryinput">__H_memory.label__</label>
@@ -1067,6 +1081,7 @@ code{background:var(--surface2);border:1px solid var(--line);border-radius:8px;p
   </div>
 </section>
 <section id="servicesview" hidden>
+  <button type="button" class="panelback" onclick="showSection('chats')" aria-label="__H_nav.back_chats__">__BACK_SVG__<span>__H_nav.back_chats__</span></button>
   <div class="panelcard">
     <div class="panelhead"><div class="panelicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 14.5 14.5 9M7 17l-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0M17 7l1-1a3.5 3.5 0 0 1 5 5l-4 4a3.5 3.5 0 0 1-5 0" transform="translate(-1 -1) scale(.92)"/></svg></div><div><h2>__H_mini.services_title__</h2><p>__H_mini.services_note__</p></div></div>
     <div id="serviceslist" class="servicelist"><div class="loading">__H_common.loading__</div></div>
@@ -1074,6 +1089,7 @@ code{background:var(--surface2);border:1px solid var(--line);border-radius:8px;p
   </div>
 </section>
 <section id="filesview" hidden>
+  <button type="button" class="panelback" onclick="showSection('chats')" aria-label="__H_nav.back_chats__">__BACK_SVG__<span>__H_nav.back_chats__</span></button>
   <div class="panelcard">
     <div class="panelhead"><div class="panelicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h6l2 2h10v11H3z"/><path d="M3 7V5h6l2 2M8 13h8M8 16h5"/></svg></div><div><h2>__H_mini.files_title__</h2><p>__H_mini.files_note__</p></div></div>
     <div id="fileslist" class="filelist"><div class="loading">__H_common.loading__</div></div>
@@ -1269,6 +1285,7 @@ document.getElementById('sendinput').addEventListener('keydown',e=>{if(e.key==='
 let renId=null;
 function modalOpen(title,val){document.getElementById('modaltitle').textContent=title;const i=document.getElementById('modalinput');i.value=val||'';document.getElementById('modal').style.display='flex';setTimeout(()=>i.focus(),50)}
 function modalClose(){document.getElementById('modal').style.display='none'}
+document.addEventListener('keydown',e=>{if(e.key==='Escape')modalClose()});
 async function post(path,payload){
   const r=await fetch('/chats/'+TOKEN+'/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
   const d=await r.json().catch(()=>({}));
@@ -1281,7 +1298,7 @@ async function newChat(){
   toast(tr('chat.created',{title:d.title}));
   const tabs=document.getElementById('tabs');
   document.querySelectorAll('.tab').forEach(t=>t.classList.remove('sel'));
-  const tab=document.createElement('div');tab.className='tab sel';tab.dataset.id=d.id;tab.textContent=d.title;tab.onclick=()=>openChat(tab);tabs.appendChild(tab);
+  const tab=document.createElement('button');tab.type='button';tab.className='tab sel';tab.dataset.id=d.id;tab.textContent=d.title;tab.onclick=()=>openChat(tab);tabs.appendChild(tab);
   viewId=d.id;curIdNow=d.id;
   document.getElementById('body').innerHTML=`<div class='msg'><div class='txt'>${tr('chat.empty')}</div></div>`;
   paintSwitch();
@@ -1335,7 +1352,7 @@ SHARE_PAGE = """<!doctype html><html lang="__LANG__"><head><meta charset="utf-8"
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>__TITLE__</title>
 <style>
-:root{color-scheme:dark;--bg:#0a0a0a;--surface:#141414;--surface2:#1d1d1d;--line:#303030;--text:#f4f4f4;--muted:#a3a3a3;--accent:#f4f4f4;--accent-text:#111}
+:root{color-scheme:dark;--bg:#121316;--surface:#1b1d21;--surface2:#25272c;--line:#35383e;--text:#f1f1f2;--muted:#a8aab0;--accent:#e7e7e9;--accent-text:#17181a}
 *{box-sizing:border-box;margin:0;padding:0}[hidden]{display:none!important}
 body{background:var(--bg);color:var(--text);font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;padding:calc(14px + env(safe-area-inset-top)) 14px calc(28px + env(safe-area-inset-bottom))}
 #hdr{max-width:760px;margin:0 auto;padding:0 0 14px;font-size:17px;font-weight:800;display:flex;align-items:center;gap:9px;border-bottom:1px solid var(--line)}
@@ -1343,7 +1360,7 @@ body{background:var(--bg);color:var(--text);font:15px/1.55 -apple-system,'Segoe 
 .msg{background:var(--surface);border:1px solid var(--line);border-radius:15px;padding:13px;margin-bottom:11px}.msg.user{background:var(--surface2)}.who{font-size:10px;letter-spacing:.11em;color:var(--muted);text-transform:uppercase;margin-bottom:6px}.txt{white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere}.txt p{margin:0 0 10px}.photo{width:100%;max-width:420px;border-radius:14px;display:block;margin:6px 0}.time{font-size:10px;color:var(--muted);margin-top:7px;text-align:right}
 code{background:var(--surface2);border:1px solid var(--line);border-radius:8px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:var(--text)}pre{background:var(--bg);border:1px solid var(--line);border-radius:13px;padding:12px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0;tab-size:4}.frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}.frac .fn{border-bottom:1.5px solid var(--text);padding:0 5px}.frac .fd{padding:0 5px}
 .codebox{background:var(--bg);border:1px solid var(--line);border-radius:13px;margin:8px 0;overflow:hidden}.codebar{display:flex;justify-content:space-between;align-items:center;gap:8px;background:var(--surface2);padding:7px 9px;font-size:12px;color:var(--muted)}.copybtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:10px;cursor:pointer;min-height:38px;padding:6px 9px;font:inherit;font-size:12px}.copybtn:active,.copybtn.done{background:var(--surface2);color:var(--muted)}.copyicon{width:16px;height:16px}.answer-copy{margin-top:9px}.answer-source{display:none!important}
-@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--surface2:#e9e9e9;--line:#d2d2d2;--text:#151515;--muted:#606060;--accent:#151515;--accent-text:#fff}}
+@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f5f5f6;--surface:#ffffff;--surface2:#eeeeef;--line:#dcdde1;--text:#222326;--muted:#686b72;--accent:#27292d;--accent-text:#ffffff}}
 </style></head><body>
 <div id="hdr"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg><span>__TITLE__</span></div>
 <div id="bd">__BODY__</div>
