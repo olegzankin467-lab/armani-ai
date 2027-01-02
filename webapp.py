@@ -1500,6 +1500,7 @@ async def chats_send(request: web.Request) -> web.Response:
     )
     from providers.qwen import ProviderError, chat as qchat
 
+    tier = norm_tier(row["model"])
     is_image = bool(_IMAGE_INTENT_RE.search(text))
     now_str = time.strftime("%H:%M")
     user_html = (
@@ -1521,7 +1522,7 @@ async def chats_send(request: web.Request) -> web.Response:
                           "recognizable core, unless the user asks for a completely "
                           "different style." if _ref else ""),
             )
-            img, model = await create_image(full_prompt, ref_image=_ref)
+            img, model = await create_image(full_prompt, ref_image=_ref, tier=tier)
             _gpid = photos.save_photo(uid, img)
             _u1 = db.add_history(uid, "user", text)
             _a1 = db.add_history(uid, "assistant", f"[картинка:{_gpid}] {text}")
@@ -1535,7 +1536,7 @@ async def chats_send(request: web.Request) -> web.Response:
         else:
             answer = await qchat(
                 text, mode="text", memory=memory, history=history,
-                tier=norm_tier(row["model"]),
+                tier=tier,
             )
             _u2 = db.add_history(uid, "user", text)
             _a2 = db.add_history(uid, "assistant", answer)

@@ -1,7 +1,8 @@
 """Провайдеры нейросетей для ARMANI AI.
 
 Текст/код/фото-анализ: OpenAI-совместимый API (дешёвый ключ реселлера или прямой Alibaba).
-Картинки: Flux через Pollinations (бесплатно, без ключа) или прямой qwen-image.
+Картинки: CheapToken Nano Banana 3 как основной генератор; Cloudflare, Alibaba
+и Pollinations остаются только legacy fallback.
 Видео: прямой Alibaba (включается позже переменной VIDEO_ENABLED).
 """
 
@@ -98,6 +99,41 @@ def _record_api_usage(
             db.record_usage(global_used)
         except Exception:
             pass
+
+
+def _record_image_usage(base: str, payload: dict, data: dict) -> None:
+    """Record CheapToken's image billing without corrupting the text-token estimate.
+
+    CheapToken returns image charges as ``billing.images`` in millions of key
+    units (or as ``billing.chargedUsd``). The cabinet multiplies those values by
+    1e6/1e9 respectively. Image units are not interchangeable with the legacy
+    global text-token counter, so only the per-key/per-model ledger is updated.
+    """
+    billing = data.get("billing") if isinstance(data, dict) else None
+    if not isinstance(billing, dict):
+        return
+    charged = None
+    try:
+        if billing.get("chargedUsd") is not None:
+            charged = int(round(float(billing["chargedUsd"]) * 1_000_000_000))
+        elif billing.get("images") is not None:
+            charged = int(round(float(billing["images"]) * 1_000_000))
+        elif billing.get("chargedTokens") is not None:
+            charged = int(billing["chargedTokens"])
+    except (TypeError, ValueError, OverflowError):
+        return
+    model = str((payload or {}).get("model") or "").strip()
+    if charged is None or charged < 0 or not model:
+        return
+    try:
+        import db
+
+        db.record_model_usage(
+            charged, _usage_key_id(base), model, usage_reported=True,
+        )
+    except Exception:
+        # Accounting must never discard an otherwise valid generated image.
+        pass
 
 
 async def _post_chat(base: str, key: str, payload: dict, timeout: int = 240, retries: int = 1) -> dict:
@@ -522,6 +558,10 @@ def _save_extra_providers(items: list[dict]) -> None:
 
 CARBON_HISTORY_LIMIT = 8
 GROK_REASONING_EFFORT = "xhigh"
+# A direct Flash vision request needs an explicit reasoning/output budget. The
+# ordinary Flash text route intentionally keeps its existing payload unchanged.
+FLASH_VISION_REASONING_EFFORT = "low"
+FLASH_VISION_MAX_TOKENS = 1024
 
 
 def _bounded_history(tier: str, history: list[dict] | None) -> list[dict] | None:
@@ -1027,6 +1067,11 @@ async def _vision(
         messages.extend(history)
     messages.append({"role": "user", "content": parts})
     payload = _request_payload(model, messages)
+    if model == "deepseek-v4.1-flash-1214":
+        # Direct Flash vision must receive the image and return an answer in the
+        # same request. Keep ordinary Flash chat payloads unchanged.
+        payload["reasoning_effort"] = FLASH_VISION_REASONING_EFFORT
+        payload["max_tokens"] = FLASH_VISION_MAX_TOKENS
     url = f"{base}/chat/completions"
     data = await _post_chat(base, key, payload, timeout=timeout, retries=0)
     try:
@@ -1212,9 +1257,10 @@ async def _media_read_then_execute(
 ) -> str:
     """Read media on ``reader_tier``; the selected fixed tier answers.
 
-    Video keeps the default Carbon reader. Flash photos explicitly select Neon
-    (Qwen) as their reader. ``solve`` uses verbatim OCR and the existing solve
-    prompt, but the final text executor remains the selected tier.
+    This two-stage helper remains for video and legacy non-fixed media routes.
+    Flash photos no longer use it: they are handled by direct Flash vision in
+    ``analyze_photo``. ``solve`` uses verbatim OCR and the existing solve prompt
+    when a two-stage route is explicitly required.
     """
     if not provider_chain(reader_tier) or not provider_chain(tier):
         raise ProviderNotConfigured()
@@ -1251,10 +1297,11 @@ async def analyze_photo(
 ) -> str:
     """Analyze photos using the user-selected fixed-tier media route.
 
-    Flash photos are read by Neon/Qwen and answered by Flash/DeepSeek. Neon
-    photos are read and answered by Qwen in one vision request. Carbon keeps
-    its existing direct vision and OCR/solver behavior. Video is unchanged and
-    still uses the Carbon reader through ``_media_read_then_execute``.
+    Flash photos are read, analyzed and answered by DeepSeek V4.1 Flash 1214
+    itself in one vision request; Qwen is not involved. Neon photos remain one
+    direct Qwen vision request. Carbon keeps its existing direct vision and
+    OCR/solver behavior. Video is unchanged and still uses the Carbon reader
+    through ``_media_read_then_execute``.
     """
     import i18n
 
@@ -1281,7 +1328,7 @@ async def analyze_photo(
         if not provider_chain("neon"):
             raise ProviderNotConfigured()
     elif tier == "flash":
-        if not provider_chain("neon") or not provider_chain("flash"):
+        if not provider_chain("flash"):
             raise ProviderNotConfigured()
     elif not provider_chain("carbon") or not provider_chain(tier):
         raise ProviderNotConfigured()
@@ -1292,15 +1339,13 @@ async def analyze_photo(
         q = i18n.t("provider.album_question", count=len(images), question=q)
 
     first_image = images[0] if images else image_bytes
-    if tier == "carbon":
+    if tier in ("carbon", "neon", "flash"):
+        # All three fixed photo routes are direct vision: the selected model
+        # receives image_url parts and produces the final answer itself. In
+        # particular, Flash no longer calls Neon/Qwen or a text-only executor.
         if images is None:
-            return await _vision_pool(first_image, q, memory, "carbon", history)
-        return await _vision_pool(first_image, q, memory, "carbon", history, images=images)
-
-    if tier == "neon":
-        if images is None:
-            return await _vision_pool(first_image, q, memory, "neon", history)
-        return await _vision_pool(first_image, q, memory, "neon", history, images=images)
+            return await _vision_pool(first_image, q, memory, tier, history)
+        return await _vision_pool(first_image, q, memory, tier, history, images=images)
 
     reader_prompt = i18n.t(
         "provider.media_reader_prompt",
@@ -1453,7 +1498,7 @@ def _extract_urls(data: dict) -> list[str]:
 
 
 # -------------------------------------------------------------------- картинка
-# Каскад как на сайте armani-ai.pages.dev:
+# Primary: CheapToken Nano Banana 3. Legacy fallback only:
 #   1) Cloudflare Workers AI (FLUX.2 klein -> dev; image-to-image через input_image_0)
 #   2) прямой ключ Alibaba (qwen-image), если задан IMAGE_API_KEY
 #   3) Pollinations Flux — бесплатный резерв (только text2image)
@@ -1471,8 +1516,120 @@ def _shrink(image_bytes: bytes, max_side: int = 512) -> bytes:
     return buf.getvalue()
 
 
+def _image_data_url(image_bytes: bytes) -> str:
+    """Encode a reference image for CheapToken's images/edits endpoint."""
+    if image_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        mime = "image/png"
+    elif image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        mime = "image/webp"
+    else:
+        mime = "image/jpeg"
+    return f"data:{mime};base64,{base64.b64encode(image_bytes).decode()}"
+
+
+def _image_model_label(model: str) -> str:
+    return {
+        "nano-banana-3": "Nano Banana 3",
+        "nano-banana-pro": "Nano Banana Pro",
+    }.get(model, model)
+
+
+async def _cheaptoken_image(
+    prompt: str,
+    ref_image: bytes | None = None,
+    ref_url: str | None = None,
+    tier: str = "flash",
+) -> bytes:
+    """Generate/edit one image through the existing CheapToken key.
+
+    The public CheapToken chat client uses ``images/generations`` with
+    ``{model, prompt, n}`` and ``images/edits`` with an ``images`` list. This
+    implementation follows that schema and accepts both b64_json and URL
+    responses. ``tier`` is only a caller/statistics label: it never changes a
+    text tier or switches to a different provider key.
+    """
+    key = effective_cheaptoken_key()
+    model = config.CHEAPTOKEN_IMAGE_MODEL
+    if not key or not model or not config.CHEAPTOKEN_BASE_URL:
+        raise ProviderNotConfigured()
+    is_edit = ref_image is not None or bool(ref_url)
+    endpoint = "images/edits" if is_edit else "images/generations"
+    payload: dict = {"model": model, "prompt": prompt[:4000], "n": 1}
+    if is_edit:
+        if ref_image is not None:
+            payload["images"] = [_image_data_url(ref_image)]
+        else:
+            payload["images"] = [ref_url]
+    label = f"cheaptoken-image-{tier}"
+    url = f"{config.CHEAPTOKEN_BASE_URL}/{endpoint}"
+    try:
+        async with httpx.AsyncClient(timeout=180, follow_redirects=True) as client:
+            try:
+                response = await client.post(
+                    url,
+                    json=payload,
+                    headers=_headers(key, {"x-title": "ARMANI AI image generation"}),
+                )
+            except httpx.HTTPError as e:
+                raise ProviderError(
+                    i18n.t("provider.network", error=type(e).__name__)
+                ) from e
+            note_ratelimit(dict(response.headers))
+            if response.status_code != 200:
+                raise ProviderError(
+                    f"HTTP {response.status_code}: {response.text[:300]}"
+                )
+            try:
+                data = response.json()
+            except (ValueError, TypeError) as e:
+                raise ProviderError(
+                    i18n.t("provider.bad_response", error="invalid JSON")
+                ) from e
+            if not isinstance(data, dict):
+                raise ProviderError(i18n.t("provider.bad_response", error="invalid response"))
+            _record_image_usage(url, payload, data)
+            for item in data.get("data") or []:
+                if not isinstance(item, dict):
+                    continue
+                encoded = item.get("b64_json")
+                if encoded:
+                    try:
+                        raw = str(encoded)
+                        if raw.startswith("data:"):
+                            raw = raw.split(",", 1)[1]
+                        image = base64.b64decode(raw)
+                        if image:
+                            prov_ok(label)
+                            prov_track(label, model, ok=True)
+                            return image
+                    except (ValueError, TypeError) as e:
+                        raise ProviderError("CheapToken returned invalid image data") from e
+                image_url = item.get("url")
+                if isinstance(image_url, str) and image_url.startswith(("https://", "http://")):
+                    try:
+                        image_response = await client.get(image_url)
+                        image_response.raise_for_status()
+                        if image_response.content:
+                            prov_ok(label)
+                            prov_track(label, model, ok=True)
+                            return image_response.content
+                    except httpx.HTTPError as e:
+                        raise ProviderError(
+                            f"CheapToken image download failed: {type(e).__name__}"
+                        ) from e
+            raise ProviderError(i18n.t("provider.image_missing"))
+    except ProviderError:
+        prov_fail(label)
+        prov_track(label, model, ok=False, err="image request failed")
+        raise
+    except Exception as e:
+        prov_fail(label)
+        prov_track(label, model, ok=False, err=str(e)[:200])
+        raise ProviderError(f"CheapToken image request failed: {type(e).__name__}") from e
+
+
 async def _cf_image(prompt: str, width: int, height: int, ref_image: bytes | None = None) -> bytes:
-    """Генерация через свой Cloudflare Worker (FLUX.2). Возвращает байты JPEG."""
+    """Legacy fallback: Cloudflare Worker (FLUX.2). Returns JPEG bytes."""
     if not config.CF_READY:
         return b""
     payload: dict = {"prompt": prompt[:2000], "width": width, "height": height}
@@ -1644,42 +1801,54 @@ async def refine_image_prompt(prompt: str, history: list[dict], memory: str = ""
 
 
 async def create_image(prompt: str, ref_image: bytes | None = None,
-                       ref_url: str | None = None) -> tuple[bytes, str]:
-    """Генерация картинки с каскадом (как на сайте).
+                       ref_url: str | None = None, tier: str = "flash") -> tuple[bytes, str]:
+    """Generate an image with Nano Banana 3 first, legacy generators only as fallback.
 
-    Возвращает (байты JPEG, название модели).
-    ref_image — фото для редактирования (image-to-image, Cloudflare и резерв
-    Pollinations через ref_url — публичную ссылку на это же фото).
+    ``tier`` identifies Flash, Neon, Carbon or Agent at the call site. All four
+    use the same existing CheapToken key and image model; it does not alter the
+    fixed text routes. ``ref_image`` enables image editing, while ``ref_url`` is
+    retained for the legacy Pollinations image-to-image fallback.
     """
     errors: list[str] = []
 
-    # 1) Cloudflare Workers AI — FLUX.2 (основной канал сайта)
+    # 1) Primary: CheapToken Nano Banana 3 (text-to-image and image editing).
+    try:
+        image = await _cheaptoken_image(
+            prompt, ref_image=ref_image, ref_url=ref_url, tier=tier,
+        )
+        if image:
+            return image, _image_model_label(config.CHEAPTOKEN_IMAGE_MODEL)
+    except Exception as e:
+        errors.append(f"CheapToken: {e}")
+        logging.warning("CheapToken Nano Banana 3 упал (tier=%s): %s", tier, e)
+
+    # 2) Legacy fallback: Cloudflare Workers AI — FLUX.2.
     if config.CF_READY:
         try:
             return await _cf_image(prompt, 1024, 1024, ref_image), "FLUX.2"
         except ProviderError as e:
             errors.append(f"CF: {e}")
-            logging.warning("канал картинок CF упал: %s", e)
+            logging.warning("reserve image channel CF failed: %s", e)
 
-    # 2) Прямой ключ Alibaba — qwen-image (только text2image)
+    # 3) Legacy fallback: direct Alibaba qwen-image (text-to-image only).
     if ref_image is None:
         try:
-            b = await _alibaba_image(prompt)
-            if b:
-                return b, "qwen-image"
+            image = await _alibaba_image(prompt)
+            if image:
+                return image, "qwen-image"
         except ProviderError as e:
             errors.append(f"Alibaba: {e}")
-            logging.warning("канал картинок Alibaba упал: %s", e)
+            logging.warning("reserve image channel Alibaba failed: %s", e)
 
-    # 3) Бесплатный резерв: Pollinations Flux — С референсом по публичной ссылке,
-    #    если она есть; промпт от vision-режиссёра уже описывает фото.
+    # 4) Legacy free fallback: Pollinations Flux, preserving img2img when a
+    #    public reference URL is available.
     if ref_url:
-        logging.warning("каскад картинок: резервы %s → Pollinations img2img", errors or "нет")
-        b = await download_image(_pollinations_url(prompt, image_url=ref_url))
-        return b, "Flux"
-    logging.warning("каскад картинок: резервы %s → Pollinations t2i (без референса)", errors or "нет")
-    b = await download_image(_pollinations_url(prompt))
-    return b, "Flux"
+        logging.warning("image fallbacks %s → Pollinations img2img", errors or "none")
+        image = await download_image(_pollinations_url(prompt, image_url=ref_url))
+        return image, "Flux"
+    logging.warning("image fallbacks %s → Pollinations t2i (no reference)", errors or "none")
+    image = await download_image(_pollinations_url(prompt))
+    return image, "Flux"
 
 
 # ----------------------------------------------------------------------- видео

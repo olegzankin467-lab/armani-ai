@@ -17,6 +17,7 @@ a push as successful without it.
 | Neon | cheapdev | `qwen4-max` | `https://cheapdev.ru/v1` |
 | Carbon | CheapToken | `grok-4.7` | `https://cheaptoken.ru/v1` |
 | Agent (orchestrator only) | CheapToken | `gpt-6.1-terra` | `https://cheaptoken.ru/v1` |
+| Images (Flash/Neon/Carbon + Agent `draw_image`) | CheapToken | `nano-banana-3` | same existing key/base URL |
 
 - Carbon uses `grok-4.7` with `reasoning_effort="xhigh"` and at most eight
   previous messages in text, streaming, vision and image-direction requests.
@@ -26,13 +27,17 @@ a push as successful without it.
   independent eight-message history cap. It never selects Flash, Neon, Carbon,
   Grok or Claude and has no fallback to another model or provider. Tool-free
   finalization stays on that same Terra route.
-- `provider_chain(tier)` returns exactly one configured route or an empty list.
-  A missing key/model/base never selects another provider or model.
+- `provider_chain(tier)` returns exactly one configured text/vision route or an
+  empty list. Image generation has a separate explicit primary route for all
+  caller tiers and Agent; its legacy cascade is fallback only, not a hidden
+  text-provider fallback. A missing key/model/base never silently selects a
+  different text provider or model.
 - `healthy_chain` may retry the **same** fixed route after a cooldown. It must
   never turn a failure into a hidden provider/model failover.
 - Empty output, malformed output, blind vision output and transport failures
-  are errors, not successful answers. Do not restore the old cascades from
-  lessons 10–12, 15, 25 or 27.
+  are errors, not successful answers. Do not restore the old text/vision
+  cascades from lessons 10–12, 15, 25 or 27. The explicitly retained legacy
+  image-only fallback is described in section 1.
 - Existing hard-task escalation for ordinary text/chat is a deliberate
   **pre-request tier selection**, not an error fallback. Once Carbon is selected,
   only its fixed route is used. Agent mode is separate and always uses its Terra
@@ -66,19 +71,30 @@ a push as successful without it.
   this accounting version are unknown and shows only new ledger records.
 - Reported tokens are `usage.total_tokens`, not a guaranteed provider balance
   deduction. Model multipliers can make the balance charge different; exact
-  provider balances must be checked in the provider cabinet.
+  provider balances must be checked in the provider cabinet. Image responses
+  additionally record CheapToken `billing` in the per-key/per-model ledger;
+  image units are not mixed into the legacy global text-token estimate.
+- Nano Banana 3 is the primary image model for Flash, Neon, Carbon and Agent
+  `draw_image`. Cloudflare, Alibaba and Pollinations remain legacy fallback.
+  A verified default generation returned `billing.images=1.33` and the key
+  ledger recorded `c=1,330,000`, `rate=1.33`; resolution and reference inputs
+  can change the charge. No cheaper-model quality equivalence is assumed.
 
 ## 2. Media architecture and limits
 
-- Flash photos: **Neon/Qwen reader → Flash/DeepSeek text executor**. For
-  “solve this” photos, Qwen performs verbatim OCR and DeepSeek solves from the
-  transcript. The Flash executor receives text, never an `image_url`.
+- Flash photos: **one direct DeepSeek V4.1 Flash 1214 vision request** reads the
+  image, analyzes it and answers without Qwen or a second text-only executor.
+  The request includes `image_url`, `reasoning_effort="low"` and
+  `max_tokens=1024`; ordinary Flash text payloads remain unchanged. “Solve this”
+  uses the same direct route, with no ОГЭ/ЕГЭ or контрольная performance
+  guarantee inferred from a probe.
 - Neon photos: **one Qwen vision request** reads the image and answers directly;
   there is no Carbon reader or second text-executor stage.
 - Carbon mode keeps direct Carbon vision and Carbon OCR transcription followed
   by a Carbon text solver for “solve this” tasks; it is not a provider fallback.
 - Reader and executor have separate system prompts where a two-stage pipeline
-  is used. Reusing the full chat prompt caused refusals and must not be restored.
+  is explicitly used (video/legacy routes). Do not restore the removed Flash
+  Qwen-reader pipeline.
 - Video remains **Carbon vision reader → selected-tier text executor**: at most
   50 MB and 300 seconds; up to four chronological JPEG frames; optional mono
   16 kHz WAV audio. `imageio-ffmpeg` is the supported ffmpeg source; system
@@ -138,7 +154,7 @@ a push as successful without it.
 | 10–12 | Old multi-provider vision cascades are superseded. Current code detects blind/empty vision answers, shares timeout budget, retries only the fixed route and detects MIME by signature. |
 | 13 | Real streaming and mid-stream failure handling remain covered; no fake typing animation. |
 | 14 | Carbon-mode “solve photo” remains Carbon OCR → Carbon solver; Flash/Neon photo routes are defined in section 2. |
-| 15 | Hard-task escalation may select Carbon before the request, but old paid-provider cascades and free failover are deleted. |
+| 15 | Hard-task escalation may select Carbon before the request, but old text/vision paid-provider cascades and free failover are deleted; the explicit image-only fallback is separate. |
 | 16 | Arrow, nested-brace fraction and stream-preview sanitizer cases remain covered. |
 | 17–19 | Photo edit routing, verbatim text in img2img prompts and iterative edit context remain covered. |
 | 20 | Markdown links and deterministic direct-search URL rules remain covered; never invent product URLs. |
@@ -146,7 +162,7 @@ a push as successful without it.
 | 22 | Current date and recency rules prevent confident hallucination about new versions; no maximum-version claims. |
 | 23 | Album buffering, ordered multi-photo composition and selected-photo references remain covered. |
 | 24 | `/new` clears pending photo context; questions are not consumed as edit instructions; OS recency escalation uses fixed Carbon. |
-| 25 | The old Flash/Neon/Carbon cascades are explicitly superseded by lesson 33 and the table above. |
+| 25 | The old Flash/Neon/Carbon text/vision cascades are explicitly superseded by lesson 33 and the table above; the image-only legacy fallback remains intentional. |
 | 26 | Wide model buttons and the manual Carbon password flow remain; do not restore old model multipliers or cascades. |
 | 27 | Removed `qwen3.8-*` IDs stay out of active requests; old provider/model lists are historical only. |
 | 28 | Memory UI and automatic-memory restrictions remain as described above. |
@@ -154,7 +170,7 @@ a push as successful without it.
 | 30 | Admin user listing, profile storage and access controls remain covered. |
 | 31 | Russian fallback, per-user localization and case-insensitive commands remain covered. |
 | 32 | Auto-memory is available to the current turn through a row reread. |
-| 33 | Fixed user tiers, tier-specific photo readers/executors, the dedicated Terra agent and tool-free agent finalization are the binding architecture. |
+| 33 | Fixed user tiers, direct per-tier photo vision (Flash no longer uses Qwen), the dedicated Terra agent and tool-free agent finalization are the binding architecture. |
 
 ## 6. New audit fixes and their regressions
 
@@ -164,7 +180,12 @@ a push as successful without it.
 - `answer_split_limits` — long prose/code/entities and truncation stay bounded.
 - `panel_messages_plain_and_cursor` — plain user text and per-chat poll cursor.
 - `share_page_ok` — share rendering has no aurora/glass UI or raw placeholders.
-- `media_executor_has_no_image_payload` — Flash executor gets text only; Neon direct vision remains one request.
+- `flash_photo_direct_vision`, `flash_vision_payload_controls` and
+  `media_reader_routing` — Flash receives `image_url` and answers directly on
+  DeepSeek; Neon and Carbon routes remain explicit.
+- `cheaptoken_image_request_schema` and `image_primary_tiers_and_fallback` —
+  generations/edits schema, image billing ledger, Nano Banana 3 primary routing
+  for all tiers/Agent and legacy fallback are covered hermetically.
 - `chat_empty_answer_is_error`, `vision_blind_is_error`,
   `vision_two_pass` — no hidden fallback; retry only the same fixed route.
 - `answer_format_contract_all_languages` — one disciplined format contract in
@@ -186,15 +207,24 @@ a push as successful without it.
 
 ## 7. Verification status
 
-The hermetic regression suite contains 92 tests and is the deployment gate.
+The hermetic regression suite contains **103 tests** and is the deployment gate.
 Earlier live probes confirmed canonical CheapDev text/vision, CheapToken text,
-Carbon media reader, Flash/Neon/Carbon media executors, synthetic media
-preprocessing and Groq STT. The Carbon/Grok route, xhigh reasoning setting and
-eight-message history cap are covered synthetically. The earlier one-off
-fixed-route compatibility check was run with `low`, with retries disabled: text
-returned `CARBON_GROK_TEXT_OK` (232 reported total tokens), and a generated
-photo returned `PHOTO OK 42` (569 reported total tokens). Those results do not
-verify live `xhigh` behavior.
+Carbon media reader and synthetic media preprocessing. The Carbon/Grok route,
+xhigh reasoning setting and eight-message history cap are covered synthetically.
+The earlier one-off fixed-route compatibility check was run with `low`, with
+retries disabled: text returned `CARBON_GROK_TEXT_OK` (232 reported total
+tokens), and a generated photo returned `PHOTO OK 42` (569 reported total
+tokens). Those results do not verify live `xhigh` behavior.
+
+The current image work added one explicit CheapToken `nano-banana-3` generation
+probe: HTTP 200, an image payload and `billing.images=1.33`; the key's read-only
+`/api/me` history recorded `c=1,330,000`, `rate=1.33`. This verifies endpoint
+availability and billing for that request, **not** visual quality equivalence or
+the complete Telegram pipeline. The new direct Flash photo route is covered by
+hermetic tests; its full real-Telegram/photo E2E and edit-endpoint behavior still
+require an authorized live check. A subsequent direct Flash `_vision_pool` probe
+with a synthetic digit image returned `7` and reported `total_tokens=2157`; this
+validates the new vision payload, not the complete Telegram pipeline.
 
 The dedicated Terra agent route is CheapToken / `gpt-6.1-terra`. After the
 CheapDev env key returned HTTP 403, a controlled live smoke test using the env
@@ -212,8 +242,9 @@ production environment key. It used a generated JPEG, not the user's photo, and
 did not write to the production database. The transport allowed exactly one
 request and would block a second; `BLOCKED_ATTEMPTS=0`. The result was HTTP 200,
 model `qwen4-max`, answer `Красный`, with 1812 reported total tokens. This
-verifies basic Neon/Qwen vision only. Live Flash reader → DeepSeek executor,
-OCR accuracy, automatic retries, and real Telegram photo E2E remain unverified;
+verifies basic Neon/Qwen vision only. The historical Flash Qwen-reader →
+DeepSeek-executor pipeline has been superseded by direct Flash vision; OCR
+accuracy, automatic retries, and real Telegram photo E2E remain unverified;
 no additional paid retry was made.
 
 The `/keys` per-key/model ledger, the non-conflicting `masked` placeholder,

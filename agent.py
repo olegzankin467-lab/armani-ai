@@ -660,7 +660,7 @@ def _t_docs(args: dict) -> str:
 
 
 def _t_draw_image(args: dict) -> str:
-    """Генерация картинки агентом (через CF-воркер) прямо в рабочую папку."""
+    """Agent image tool: Nano Banana 3 first, legacy generator only as fallback."""
     prompt = (args.get("prompt") or "").strip()[:600]
     name = (args.get("name") or "image.jpg").strip()
     if not prompt:
@@ -670,8 +670,8 @@ def _t_draw_image(args: dict) -> str:
     from providers.qwen import create_image
 
     try:
-        fut = asyncio.run_coroutine_threadsafe(create_image(prompt), _loop)
-        img_bytes, model = fut.result(timeout=90)
+        fut = asyncio.run_coroutine_threadsafe(create_image(prompt, tier="agent"), _loop)
+        img_bytes, model = fut.result(timeout=180)
         rel = f"img/{name}"
         target = _ws_path(_agent_user, rel)
         target.parent.mkdir(parents=True, exist_ok=True)

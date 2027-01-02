@@ -381,8 +381,8 @@ def admin_addkey_fixed_keys():
         handlers._test_admin_key = old["test"]
 
 
-def media_executor_has_no_image_payload():
-    """Flash uses Neon/Qwen as reader; DeepSeek executor receives text only."""
+def flash_photo_direct_vision():
+    """Flash photos are read and answered by DeepSeek in one vision request."""
     routes = {
         "neon": ("https://neon.invalid", "neon-key", "qwen4-max", "cheapdev"),
         "flash": ("https://flash.invalid", "flash-key", "deepseek-v4.1-flash-1214", "cheaptoken"),
@@ -397,11 +397,11 @@ def media_executor_has_no_image_payload():
 
     async def fake_pool(image, instruction, memory="", tier="flash", history=None, **kwargs):
         vision_calls.append((tier, kwargs.get("system_override")))
-        return "objective reader description"
+        return "direct DeepSeek vision answer"
 
     async def fake_post(base, key, payload, timeout=240, retries=1):
         chat_payloads.append(payload)
-        return {"choices": [{"message": {"content": "executor answer"}}]}
+        return {"choices": [{"message": {"content": "unexpected executor"}}]}
 
     qwen.provider_chain = lambda tier: [routes[tier]] if tier in routes else []
     qwen.healthy_chain = lambda tier: [routes[tier]] if tier in routes else []
@@ -416,14 +416,37 @@ def media_executor_has_no_image_payload():
         ) = originals[:4]
         qwen._PROV_COOLDOWN.clear()
         qwen._PROV_COOLDOWN.update(originals[4])
-    assert out == "executor answer"
-    assert vision_calls == [("neon", qwen._MEDIA_READER_SYSTEM)], vision_calls
-    assert len(chat_payloads) == 1
-    payload = chat_payloads[0]
+    assert out == "direct DeepSeek vision answer"
+    assert vision_calls == [("flash", None)], vision_calls
+    assert chat_payloads == [], "Flash photo must not call a second text-only executor"
+
+
+def flash_vision_payload_controls():
+    """Direct Flash vision sends image_url with the verified low-reasoning budget."""
+    original_post = qwen._post_chat
+    calls = []
+
+    async def fake_post(base, key, payload, timeout=240, retries=1):
+        calls.append((base, key, payload))
+        return {"choices": [{"message": {"content": "7"}}]}
+
+    qwen._post_chat = fake_post
+    try:
+        out = asyncio.run(qwen._vision(
+            ("https://flash.invalid", "flash-key", "deepseek-v4.1-flash-1214"),
+            "What number is shown?", b"\x89PNG\r\n\x1a\n",
+        ))
+    finally:
+        qwen._post_chat = original_post
+    assert out == "7"
+    assert len(calls) == 1
+    _base, _key, payload = calls[0]
     assert payload["model"] == "deepseek-v4.1-flash-1214"
-    assert isinstance(payload["messages"][-1]["content"], str)
-    assert "image_url" not in str(payload)
-    assert "objective reader description" in payload["messages"][-1]["content"]
+    assert payload["reasoning_effort"] == "low"
+    assert payload["max_tokens"] == 1024
+    assert "image_url" in str(payload["messages"])
+
+
 def model_menu_labels_and_shape():
     kb = handlers.models_keyboard("flash")
     labels = [
@@ -694,7 +717,7 @@ def media_pipeline():
 
 
 def media_reader_routing():
-    """Flash: Qwen reader → DeepSeek; Neon: Qwen direct; Carbon unchanged."""
+    """Flash: direct DeepSeek; Neon: Qwen direct; Carbon unchanged."""
     original_pool, original_chat = qwen._vision_pool, qwen.chat
     calls = []
 
@@ -712,11 +735,8 @@ def media_reader_routing():
             calls.clear()
             result = asyncio.run(qwen.analyze_photo(b"img", "кто это?", tier=tier))
             if tier == "flash":
-                assert result == "executor answer"
-                assert calls == [
-                    ("vision", "neon", qwen._MEDIA_READER_SYSTEM),
-                    ("chat", "flash", qwen._media_executor_system()),
-                ], calls
+                assert result == "objective description"
+                assert calls == [("vision", "flash", None)], calls
             elif tier == "neon":
                 assert result == "objective description"
                 assert calls == [("vision", "neon", None)], calls
@@ -795,13 +815,13 @@ def photo_solve_intent_re():
         assert not qwen._SOLVE_INTENT_RE.search(q.lower()), f"ложный интент: {q}"
 
 
-def photo_solve_two_stage():
-    """Flash solve uses Qwen OCR → DeepSeek; Carbon and Neon stay explicit."""
+def photo_solve_routes():
+    """Flash solves directly; Carbon keeps OCR→solver and Neon stays direct."""
     orig_vp, orig_chat = qwen._vision_pool, qwen.chat
     calls: list = []
     transcript = "2. Расположите в порядке уменьшения: 1) азот 2) кислород 3) углерод 4) бор"
 
-    async def fake_vp(img, instr, memory="", tier="flash", history=None, system_override=None):
+    async def fake_vp(img, instr, memory="", tier="flash", history=None, system_override=None, **kwargs):
         calls.append(("vision", instr, tier, system_override))
         return transcript
 
@@ -812,14 +832,11 @@ def photo_solve_two_stage():
     qwen._vision_pool, qwen.chat = fake_vp, fake_chat
     try:
         out = asyncio.run(qwen.analyze_photo(b"img", "Реши быстро и правильно", tier="flash"))
-        assert out == "Ответ: 2134"
-        assert [c[0] for c in calls] == ["vision", "chat"], calls
-        assert calls[0][2] == "neon", "Flash photo OCR reader must be Qwen/Neon"
-        assert calls[0][3] == qwen._OCR_SYSTEM
-        assert calls[1][2] == "flash", "Flash photo answer must be DeepSeek/Flash"
-        solver_prompt = calls[1][1]
-        assert "углерод" in solver_prompt, "транскрипт не попал в промпт солвера целиком"
-        assert "Реши быстро" in solver_prompt, "запрос юзера не попал в промпт солвера"
+        assert out == transcript
+        assert [c[0] for c in calls] == ["vision"], calls
+        assert calls[0][2] == "flash", "Flash must read and solve the photo itself"
+        assert calls[0][3] is None, "Flash direct vision must not use Qwen OCR system"
+        assert "Реши быстро" in calls[0][1]
 
         calls.clear()
         out_carbon = asyncio.run(qwen.analyze_photo(b"img", "Реши быстро и правильно", tier="carbon"))
@@ -827,6 +844,9 @@ def photo_solve_two_stage():
         assert [c[0] for c in calls] == ["vision", "chat"], calls
         assert calls[0][2] == "carbon" and calls[0][3] == qwen._OCR_SYSTEM, calls
         assert calls[1][2] == "carbon", "Carbon solve route must remain Carbon"
+        solver_prompt = calls[1][1]
+        assert "углерод" in solver_prompt, "транскрипт не попал в промпт солвера целиком"
+        assert "Реши быстро" in solver_prompt, "запрос юзера не попал в промпт солвера"
 
         calls.clear()
         out_neon = asyncio.run(qwen.analyze_photo(b"img", "Реши быстро и правильно", tier="neon"))
@@ -1241,7 +1261,7 @@ def img2img_fallback():
     assert "CRITICAL: if any photo contains text" in src, \
         "режиссёр не требует дословного переноса надписей"
     assert "image_url" in src and "&image=" in src, "Pollinations img2img по URL потерян"
-    assert "ref_url" in src and "Pollinations t2i (без референса)" in src, \
+    assert "ref_url" in src and "Pollinations t2i (no reference)" in src, \
         "create_image не различает img2img-резерв и t2i"
     assert "def get_current_chat_token" in open("db.py", encoding="utf-8").read()
     hsrc = open("handlers.py", encoding="utf-8").read()
@@ -1249,21 +1269,138 @@ def img2img_fallback():
         "публичная ссылка на референс не собирается"
 
     orig = qwen.download_image
+    orig_primary = qwen._cheaptoken_image
     seen: list = []
 
     async def fake_dl(url: str) -> bytes:
         seen.append(url)
         return b"img"
 
+    async def fail_primary(*args, **kwargs):
+        raise qwen.ProviderError("synthetic primary failure")
+
     qwen.download_image = fake_dl
+    qwen._cheaptoken_image = fail_primary
     try:
         b, model = asyncio.run(qwen.create_image("тест", ref_url="https://x/p.jpg"))
     finally:
         qwen.download_image = orig
+        qwen._cheaptoken_image = orig_primary
     assert model == "Flux" and b == b"img"
     assert "image=https%3A%2F%2Fx%2Fp.jpg" in seen[0], f"URL референса не попал: {seen[0][:120]}"
     url2 = qwen._pollinations_url("тест")
     assert "image=" not in url2, "t2i-путь получил лишний параметр image"
+
+
+def cheaptoken_image_request_schema():
+    """CheapToken image schema, b64 response and billing ledger are preserved."""
+    import base64
+    from unittest.mock import patch
+
+    import db
+
+    calls = []
+    usage = []
+
+    class Response:
+        status_code = 200
+        text = ""
+        headers = {}
+
+        def json(self):
+            return {
+                "data": [{"b64_json": base64.b64encode(b"image-bytes").decode()}],
+                "billing": {"images": 1.33},
+            }
+
+    class Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json, headers):
+            calls.append((url, json, headers))
+            return Response()
+
+    original_record = db.record_model_usage
+    db.record_model_usage = lambda tokens, key_id, model, usage_reported=True: usage.append(
+        (tokens, key_id, model, usage_reported)
+    )
+    try:
+        with patch.object(qwen.httpx, "AsyncClient", Client):
+            generated = asyncio.run(qwen._cheaptoken_image("кот", tier="carbon"))
+            edited = asyncio.run(qwen._cheaptoken_image(
+                "измени", ref_image=b"\xff\xd8\xff", tier="agent",
+            ))
+    finally:
+        db.record_model_usage = original_record
+    assert generated == edited == b"image-bytes"
+    assert calls[0][0] == "https://cheaptoken.ru/v1/images/generations"
+    assert calls[0][1]["model"] == "nano-banana-3"
+    assert calls[0][1]["prompt"] == "кот" and calls[0][1]["n"] == 1
+    assert "images" not in calls[0][1]
+    assert calls[1][0] == "https://cheaptoken.ru/v1/images/edits"
+    assert calls[1][1]["images"][0].startswith("data:image/jpeg;base64,")
+    assert usage == [
+        (1_330_000, "cheaptoken", "nano-banana-3", True),
+        (1_330_000, "cheaptoken", "nano-banana-3", True),
+    ], usage
+
+
+def image_primary_tiers_and_fallback():
+    """All caller tiers use Nano Banana 3 first; legacy CF is only fallback."""
+    originals = (
+        qwen._cheaptoken_image, qwen._cf_image, qwen.download_image,
+        qwen.config.CF_READY,
+    )
+    tiers = []
+
+    async def primary(prompt, ref_image=None, ref_url=None, tier="flash"):
+        tiers.append(tier)
+        return b"nano-banana"
+
+    async def unexpected_legacy(*args, **kwargs):
+        raise AssertionError("legacy generator ran despite primary success")
+
+    qwen._cheaptoken_image = primary
+    qwen._cf_image = unexpected_legacy
+    qwen.download_image = unexpected_legacy
+    qwen.config.CF_READY = False
+    try:
+        for tier in ("flash", "neon", "carbon", "agent"):
+            image, model = asyncio.run(qwen.create_image("test", tier=tier))
+            assert image == b"nano-banana" and model == "Nano Banana 3"
+        assert tiers == ["flash", "neon", "carbon", "agent"], tiers
+
+        async def failed_primary(*args, **kwargs):
+            raise qwen.ProviderError("synthetic primary failure")
+
+        async def legacy_cf(prompt, width, height, ref_image=None):
+            return b"legacy-cf"
+
+        qwen._cheaptoken_image = failed_primary
+        qwen._cf_image = legacy_cf
+        qwen.config.CF_READY = True
+        image, model = asyncio.run(qwen.create_image("test", tier="neon"))
+        assert image == b"legacy-cf" and model == "FLUX.2"
+    finally:
+        (
+            qwen._cheaptoken_image, qwen._cf_image, qwen.download_image,
+            qwen.config.CF_READY,
+        ) = originals
+
+    handlers_source = open("handlers.py", encoding="utf-8").read()
+    webapp_source = open("webapp.py", encoding="utf-8").read()
+    agent_source = open("agent.py", encoding="utf-8").read()
+    assert "create_image(full_prompt, ref_image=ref, tier=tier)" in handlers_source
+    assert "create_image(art_prompt, ref_image=ref_bytes, ref_url=ref_url, tier=tier)" in handlers_source
+    assert "create_image(full_prompt, ref_image=_ref, tier=tier)" in webapp_source
+    assert 'create_image(prompt, tier="agent")' in agent_source
 
 
 def image_edit_continuity():
@@ -3061,7 +3198,8 @@ ALL = [
     ("agent: dedicated Terra route, user tiers unchanged", agent_mode_uses_terra),
     ("agent: Terra tool call and final answer", agent_terra_tool_cycle),
     ("agent: no fallback + tool-free finalization", agent_fixed_route_finalization),
-    ("media: executor получает текст без image_url", media_executor_has_no_image_payload),
+    ("media: Flash фото прямо через DeepSeek vision", flash_photo_direct_vision),
+    ("vision: Flash image_url + low reasoning budget", flash_vision_payload_controls),
     ("меню: Flash/Neon/Carbon + широкие кнопки", model_menu_labels_and_shape),
     ("меню: единый чат с авто-режимом и отдельным агентом", minimal_menu_and_commands),
     ("чат: авто-выбор текста, кода и картинки", unified_chat_auto_routing),
@@ -3081,7 +3219,7 @@ ALL = [
     ("vision: 2 прохода при общем падении", vision_retries_same_route),
     ("vision: сжатие фото ≤1280px", vision_shrink),
     ("media: видео → кадры + audio + fixed vision", media_pipeline),
-    ("media: Qwen/DeepSeek photo routes + Neon direct + Carbon", media_reader_routing),
+    ("media: direct Flash/Neon/Carbon photo routes", media_reader_routing),
     ("учёт: persistent usage по ключу и модели", model_usage_storage),
     ("учёт: usage mapping CheapToken/CheapDev", api_usage_by_key_and_model),
     ("admin: /keys два ключа, модели и Terra", keys_report_by_key_and_model),
@@ -3093,12 +3231,14 @@ ALL = [
     ("стрим: fixed route + живой on_chunk", chat_stream_fixed_route),
     ("стрим: обрыв середины → ProviderError", chat_stream_midstream_fail),
     ("фото: интент «реши» по tier", photo_solve_intent_re),
-    ("фото: Qwen OCR → Flash solve; Carbon/Neon routes", photo_solve_two_stage),
+    ("фото: direct Flash solve; Carbon OCR→solver; Neon direct", photo_solve_routes),
     ("эскалация: сложные → fixed Carbon", hard_tier_escalation),
     ("санитайзер: стрелки/⇌/{,}/)_2 (IMG_2505)", sanitizer_chem_arrows),
     ("стрим-превью: без ** и недописанных формул", stream_preview_clean),
     ("картинка: фото с подписью/ожидание инструкции", photo_edit_routing),
     ("картинка: img2img-резерв + дословный текст", img2img_fallback),
+    ("картинка: CheapToken schema + billing + edits", cheaptoken_image_request_schema),
+    ("картинка: Nano Banana 3 primary для tier/Agent + fallback", image_primary_tiers_and_fallback),
     ("картинка: итеративная правка (память контекста)", image_edit_continuity),
     ("ссылки: md→<a> + правило 9 прямых ссылок", md_links_and_direct_urls),
     ("инструменты: убрать фон → прозрачный PNG", imagetools_bg),

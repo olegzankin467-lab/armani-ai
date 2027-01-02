@@ -1924,7 +1924,7 @@ async def _handle_photo_edit(message: Message, bot: Bot, state: FSMContext,
             log.warning("ref_url не собрался: %s", e)
         img_bytes, model = await run_with_eta(
             status,
-            create_image(art_prompt, ref_image=ref_bytes, ref_url=ref_url),
+            create_image(art_prompt, ref_image=ref_bytes, ref_url=ref_url, tier=tier),
             total=60,
             label=_tr("photo.draw", language),
         )
@@ -2252,7 +2252,7 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
             asyncio.create_task(_autoname_chat(message.from_user.id, f"{_tr('photo.image_prefix', language)}{prompt}"))
             img_bytes, model = await run_with_eta(
                 status,
-                create_image(full_prompt, ref_image=ref),
+                create_image(full_prompt, ref_image=ref, tier=tier),
                 total=eta_seconds("image", tier),
                 label=label,
             )
