@@ -2755,19 +2755,27 @@ def miniapp_pin_permission_and_reuse():
             self.pin_error = pin_error
             self.sent = []
             self.pins = []
+            self.unpins = []
 
         async def get_chat(self, uid):
             return SimpleNamespace(pinned_message=self.pinned)
 
         async def send_message(self, uid, text, **kwargs):
             self.sent.append((uid, text, kwargs))
-            return SimpleNamespace(message_id=99)
+            return SimpleNamespace(message_id=98 + len(self.sent))
 
-        async def pin_chat_message(self, uid, message_id):
+        async def pin_chat_message(self, uid, message_id, **kwargs):
             if self.pin_error:
                 raise RuntimeError("pin denied")
             self.pins.append((uid, message_id))
-            self.pinned = SimpleNamespace(text=self.sent[-1][1])
+            self.pinned = SimpleNamespace(
+                message_id=message_id, text=self.sent[-1][1]
+            )
+            return True
+
+        async def unpin_chat_message(self, uid, message_id):
+            self.unpins.append((uid, message_id))
+            return True
 
     async def scenario():
         with (
@@ -2783,6 +2791,14 @@ def miniapp_pin_permission_and_reuse():
             # A second reconciliation must not send another launcher.
             assert await handlers.ensure_miniapp_pin(bot, 1001) is True
             assert len(bot.sent) == 1
+
+            # /start is different: it must create and pin a fresh launcher,
+            # then clean up the previous ARMANI pin after success.
+            forced = FakeBot()
+            assert await handlers.ensure_miniapp_pin(forced, 1003, force=True) is True
+            assert await handlers.ensure_miniapp_pin(forced, 1003, force=True) is True
+            assert len(forced.sent) == 2 and len(forced.pins) == 2
+            assert forced.unpins == [(1003, 99)]
 
             denied = FakeBot(pin_error=True)
             assert await handlers.ensure_miniapp_pin(denied, 1002) is False

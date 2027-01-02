@@ -294,19 +294,23 @@ def _is_miniapp_pin(message) -> bool:
     return str(text).startswith(MINIAPP_PIN_MARKER)
 
 
-async def ensure_miniapp_pin(bot: Bot, user_id: int) -> bool:
-    """Create/pin one launcher in a personal chat, only when Telegram allows it.
+async def ensure_miniapp_pin(bot: Bot, user_id: int, *, force: bool = False) -> bool:
+    """Create and pin a launcher in a personal chat when Telegram allows it.
 
-    getChat's pinned_message makes this idempotent across restarts: an existing
-    ARMANI launcher is reused, while a missing/deleted pin gets a fresh message.
-    Permission errors are deliberately non-fatal and are never reported as success.
+    Startup reconciliation reuses an existing ARMANI pin.  A explicit ``force``
+    (used by /start) sends a fresh launcher immediately, then removes the old
+    ARMANI pin only after the new one was pinned successfully.
     """
     if not config.WEBAPP_READY or not config.PUBLIC_URL:
         return False
+    previous_pin = None
     try:
         chat = await bot.get_chat(user_id)
-        if _is_miniapp_pin(getattr(chat, "pinned_message", None)):
-            return True
+        candidate = getattr(chat, "pinned_message", None)
+        if _is_miniapp_pin(candidate):
+            if not force:
+                return True
+            previous_pin = candidate
     except Exception as exc:  # Telegram may deny getChat or the chat may be blocked.
         log.info("miniapp pin inspection skipped for %s: %s", user_id, exc)
 
@@ -330,12 +334,28 @@ async def ensure_miniapp_pin(bot: Bot, user_id: int) -> bool:
         log.info("miniapp launcher pin skipped for %s: sent message has no id", user_id)
         return False
     try:
-        await bot.pin_chat_message(user_id, message_id)
+        pinned = await bot.pin_chat_message(
+            user_id, message_id, disable_notification=True
+        )
     except Exception as exc:
         # Sending and pinning are separate Bot API permissions.  Keep the
         # launcher usable, but do not claim that it was pinned.
         log.info("miniapp launcher pin skipped for %s: %s", user_id, exc)
         return False
+    if pinned is False:
+        log.info("miniapp launcher pin skipped for %s: Bot API returned False", user_id)
+        return False
+
+    if previous_pin is not None:
+        old_id = getattr(previous_pin, "message_id", None) or getattr(previous_pin, "id", None)
+        if old_id and old_id != message_id:
+            try:
+                await bot.unpin_chat_message(user_id, old_id)
+            except Exception as exc:
+                # The new pin is already active; an old-pin cleanup failure is
+                # not a reason to report the new pin as failed.
+                log.info("old miniapp pin cleanup skipped for %s: %s", user_id, exc)
+    log.info("miniapp launcher pinned for %s: message %s", user_id, message_id)
     return True
 
 
@@ -835,7 +855,7 @@ async def cmd_start(message: Message, state: FSMContext, command: CommandObject,
     # A new personal chat gets the same pinned launcher as existing users.
     # This is best-effort and never blocks the normal /start response.
     try:
-        await ensure_miniapp_pin(bot, uid)
+        await ensure_miniapp_pin(bot, uid, force=True)
     except Exception as exc:
         log.info("miniapp launcher on /start skipped for %s: %s", uid, exc)
     language = db.get_user_language(uid)
