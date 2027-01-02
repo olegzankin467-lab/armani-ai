@@ -1143,7 +1143,7 @@ body{background-image:radial-gradient(900px 420px at 12% -10%,rgba(96,165,250,.1
 .brandtext{display:block}
 .navbtn span{display:inline}
 #chatbar button span{display:block}
-.navbtn,.tab,#switch,#chatbar button,#sendinput,#sendbtn,.panelback,.memoryactions button,.widebtn,.copybtn,#modalinput,#modalbtns button,#memoryinput{border-radius:999px}
+.navbtn,.tab,#switch,#chatbar button,#sendinput,#sendbtn,.panelback,.memoryactions button,.widebtn,.copybtn,#modalinput,#modalbtns button,#memoryinput{border-radius:14px}
 #sendinput,#memoryinput,#modalinput{background:rgba(13,15,20,.72)}
 #sendbtn{flex:0 0 auto;width:auto;min-width:58px;height:58px;padding:0 16px;display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:999px}
 #sendbtn span{display:inline;font-size:12px;font-weight:750}
@@ -1213,12 +1213,13 @@ body{font-weight:600}
 button,input,textarea{font-weight:700}
 .brandtext h1{font-size:15px;font-weight:800}
 .brandtext span{font-size:11px;font-weight:600}
-.navbtn{min-height:46px;padding:0 11px;font-size:12px;font-weight:800}
-.navbtn svg{width:20px;height:20px}
-.tab{min-height:44px;padding:0 16px;font-size:14px;font-weight:750}
-#hint{font-size:13px;font-weight:600}
-#chatbar button{min-height:62px;padding:8px 3px;gap:5px;font-size:11px;font-weight:800}
-#chatbar button svg{width:22px;height:22px;color:inherit}
+.navbtn{min-height:44px;padding:0 12px;font-size:11px;font-weight:750;border-radius:14px}
+.navbtn svg{width:18px;height:18px}
+.tab{min-height:38px;padding:0 12px;font-size:12px;font-weight:700;border-radius:12px}
+#switch{min-height:40px;padding:8px 12px;font-size:12px;border-radius:12px}
+#hint{font-size:12px;font-weight:600}
+#chatbar button{min-height:54px;padding:6px 2px;gap:3px;font-size:10px;font-weight:750;border-radius:16px}
+#chatbar button svg{width:20px;height:20px;color:inherit}
 #chatbar button.danger svg{color:inherit}
 #sendinput{min-height:60px;font-weight:600}
 #sendbtn{min-width:62px;height:60px;padding:0 16px;font-weight:800}
@@ -1240,9 +1241,9 @@ button,input,textarea{font-weight:700}
 #opensite{background:rgba(167,139,250,.18);color:var(--violet);border-color:rgba(167,139,250,.50)}
 #modalbtns #modalok{background:rgba(96,165,250,.18);color:var(--blue);border-color:rgba(96,165,250,.50)}
 @media(max-width:699px){
-  .navbtn{min-height:46px;padding:0 10px;font-size:11px}
-  .tab{min-height:44px;padding:0 14px;font-size:13px}
-  #chatbar button{min-height:62px;padding:7px 2px;font-size:11px}
+  .navbtn{min-height:44px;padding:0 10px;font-size:11px;border-radius:14px}
+  .tab{min-height:38px;padding:0 12px;font-size:12px;border-radius:12px}
+  #chatbar button{min-height:54px;padding:6px 2px;font-size:10px;border-radius:16px}
   #sendinput{min-height:60px}
   #sendbtn{min-width:60px;height:60px;padding:0 13px}
   #sendbtn span{font-size:12px}

@@ -127,7 +127,7 @@ a push as successful without it.
   consistent spacing and large touch targets. Aurora, magnetic dodge and chaotic
   decorative animation are forbidden.
 - The authenticated mini-app chat may use **static translucent surfaces,
-  pill-shaped buttons/inputs and a compact translucent Dynamic Island** with the
+  compact rounded buttons/inputs and a compact translucent Dynamic Island** with the
   ARMANI AI logo and name. Button and navigation labels must remain visible on
   mobile. This explicitly supersedes the earlier blanket glass-blur prohibition
   only for this static mini-app treatment; it does not permit aurora, initDodge,
@@ -156,12 +156,13 @@ a push as successful without it.
 - `/help` is a base command in RU/EN/ZH and opens the localized user guide for
   chat, Agent, optional GitHub, mini-app and commands. It does not create a chat.
 - Mini-app mobile CSS must not hide brand, navigation or chat-action labels.
-  The send button has a visible label; controls use pill radii and translucent
-  surfaces; the brand uses one compact Dynamic Island surface without a nested
-  outer header container, with a subtle gradient border and soft shadow. The mark is
-  only a serif **A** between vertical side bars — no triangle or separate AI
-  caption — while the ARMANI AI label stays in the Dynamic Island. Controls are
-  larger and heavier, and colored buttons use translucent fills rather than solid
+  The send button has a visible label; controls use translucent surfaces and
+  restrained rounded radii rather than oversized ovals, while the brand uses one
+  compact Dynamic Island surface without a nested outer header container, with a
+  subtle gradient border and soft shadow. The mark is only a serif **A** between
+  vertical side bars — no triangle or separate AI caption — while the ARMANI AI
+  label stays in the Dynamic Island. Controls keep comfortable touch targets and
+  heavier type, and colored buttons use translucent fills rather than solid
   saturated fills. The upper navigation uses a warm palette; the lower chat-action
   bar uses a distinct cool palette. Scrolling down smoothly collapses the
   navigation, chat tabs, hint and chat-action bar with height, opacity and
