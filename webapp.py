@@ -1256,7 +1256,7 @@ button,input,textarea{font-weight:700}
 }
 .nav::-webkit-scrollbar{display:none}
 .navbtn{
-  min-width:0;min-height:38px;padding:0 9px;gap:5px;
+  min-width:0;min-height:38px;padding:0 9px;gap:5px;flex:0 0 auto;
   border:1px solid transparent;border-radius:9px;background:var(--nav-soft,rgba(167,139,250,.10));
   color:var(--nav,var(--muted));font-size:11px;font-weight:700;white-space:nowrap;
 }
@@ -1301,8 +1301,8 @@ button,input,textarea{font-weight:700}
 #sendbtn{min-width:58px;height:50px;padding:0 14px;border-radius:12px;font-size:12px;background:rgba(167,139,250,.18);border-color:rgba(167,139,250,.42)}
 #sendbtn svg{width:20px;height:20px}
 @media(max-width:699px){
-  .nav{width:100%;padding:3px}
-  .navbtn{min-height:38px;padding:0 8px;font-size:10px;border-radius:9px}
+  .nav{width:max-content;max-width:100%;margin:0 auto;padding:3px;gap:1px}
+  .navbtn{min-height:38px;padding:0 6px;gap:4px;font-size:10px;border-radius:9px}
   .navbtn svg{width:16px;height:16px}
   .tabs{padding-left:10px;padding-right:10px}
   .tab{min-height:32px;padding:0 9px;font-size:12px}

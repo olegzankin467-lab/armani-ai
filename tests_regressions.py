@@ -3772,6 +3772,8 @@ def miniapp_translucent_pill_ui():
     assert "background:rgba(96,165,250,.035)" in page
     assert "background:var(--nav-soft,rgba(167,139,250,.10))" in page
     assert "#chatsnav{--nav-soft:rgba(251,146,60,.10)" in page
+    assert "width:max-content;max-width:100%;margin:0 auto" in page
+    assert "gap:5px;flex:0 0 auto" in page
     assert "#chatbar button:nth-child(1){background:rgba(34,211,238,.10)" in page
     assert "#chatbar button:nth-child(4){background:rgba(45,212,191,.10)" in page
     assert "rgba(18,20,26,.72)" in page

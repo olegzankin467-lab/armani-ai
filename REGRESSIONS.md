@@ -157,7 +157,8 @@ a push as successful without it.
   chat, Agent, optional GitHub, mini-app and commands. It does not create a chat.
 - Mini-app mobile CSS must not hide brand, navigation or chat-action labels.
   The send button has a visible label. Navigation is a single compact segmented
-  row with subtle warm translucent fills; chat tabs are text tabs with a subtle
+  row with subtle warm translucent fills, centered at content width on mobile
+  without an empty trailing gap; chat tabs are text tabs with a subtle
   active underline rather than large framed buttons; chat actions form one compact
   dock with restrained cool translucent fills rather than large solid cards. The
   send input and button use the same restrained rounded treatment. The brand uses one compact
