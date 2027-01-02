@@ -87,7 +87,7 @@ Docker (Railway/любое облако): деплой репозитория ц
 
 | Tier | Провайдер | Модель | Настройка |
 |---|---|---|---|
-| Flash | CheapToken | `deepseek-v4-pro` | `CHEAPTOKEN_API_KEY`, `CHEAPTOKEN_BASE_URL` |
+| Flash | CheapToken | `deepseek-v4.1-flash-1214` | `CHEAPTOKEN_API_KEY`, `CHEAPTOKEN_BASE_URL` |
 | Neon | cheapdev | `qwen4-max` | `CHEAPDEV_API_KEY` (или legacy `DASHSCOPE_API_KEY`), `TEXT_API_BASE=https://cheapdev.ru/v1` |
 | Carbon | CheapToken | `grok-4.7` | `CHEAPTOKEN_API_KEY`, `CHEAPTOKEN_BASE_URL` |
 
@@ -97,7 +97,7 @@ Docker (Railway/любое облако): деплой репозитория ц
 
 Каждый текстовый tier имеет ровно один активный маршрут и не переключается на другой провайдер или модель при ошибке. Режим **Agent** использует только отдельный маршрут **CheapToken → `gpt-6.1-terra`** для оркестрации и инструментов; Grok и Claude в агентном цикле не используются. Carbon продолжает использовать Grok 4.7 с `reasoning_effort="xhigh"` — максимальной глубиной рассуждения; это может увеличить расход токенов. История агента ограничена восемью предыдущими сообщениями. Текстовые маршруты и история Flash/Neon/Carbon не изменены; изменение касается только обработки фото. Администратор может проверить актуальные маршруты командой `/apis`; ключи в ответе не показываются.
 
-Фото для **Flash** использует pipeline **Neon/Qwen reader → Flash/DeepSeek executor**: Qwen (`qwen4-max` через CheapDev) читает изображение, а DeepSeek (`deepseek-v4-pro` через CheapToken) даёт финальный ответ по описанию или транскрипту. Для запросов «реши» Flash использует Qwen OCR, затем DeepSeek решает по распознанному тексту. Фото для **Neon** обрабатывается **одним vision-запросом Qwen**, который читает изображение и сам даёт ответ. Flash executor не получает `image_url`. Carbon-режим сохраняет прямую Carbon vision и Carbon OCR/solver; видео по-прежнему использует Carbon reader → selected tier executor. Image-prompt director работает через Carbon. Это не скрытый fallback, а отдельные явные media pipeline.
+Фото для **Flash** использует pipeline **Neon/Qwen reader → Flash/DeepSeek executor**: Qwen (`qwen4-max` через CheapDev) читает изображение, а DeepSeek (`deepseek-v4.1-flash-1214` через CheapToken) даёт финальный ответ по описанию или транскрипту. Для запросов «реши» Flash использует Qwen OCR, затем DeepSeek решает по распознанному тексту. Фото для **Neon** обрабатывается **одним vision-запросом Qwen**, который читает изображение и сам даёт ответ. Flash executor не получает `image_url`. Carbon-режим сохраняет прямую Carbon vision и Carbon OCR/solver; видео по-прежнему использует Carbon reader → selected tier executor. Image-prompt director работает через Carbon. Это не скрытый fallback, а отдельные явные media pipeline.
 
 Аудио распознаётся отдельным Groq Whisper. Видео preprocessing (`media.py`, `imageio-ffmpeg`) извлекает до 4 кадров и WAV audio-track, после чего применяется тот же Carbon reader → executor pipeline. Для видео действуют ограничения 50 МБ / 5 минут; неподдерживаемый файл получает честную ошибку.
 

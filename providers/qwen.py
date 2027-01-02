@@ -579,7 +579,7 @@ def fixed_route(tier: str) -> tuple[str, str, str, str] | None:
 def provider_chain(tier: str) -> list[tuple[str, str, str, str]]:
     """Return exactly one configured route for a tier, never a fallback.
 
-    Flash  → CheapToken / deepseek-v4-pro
+    Flash  → CheapToken / deepseek-v4.1-flash-1214
     Neon   → cheapdev   / qwen4-max
     Carbon → CheapToken / grok-4.7
     Agent  → CheapToken / gpt-6.1-terra (dedicated orchestrator route)

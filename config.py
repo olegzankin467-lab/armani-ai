@@ -35,7 +35,7 @@ CHEAPTOKEN_BASE_URL: str = os.getenv(
     "CHEAPTOKEN_BASE_URL", "https://cheaptoken.ru/v1"
 ).rstrip("/")
 CHEAPTOKEN_FLASH_MODEL: str = os.getenv(
-    "CHEAPTOKEN_FLASH_MODEL", "deepseek-v4-pro"
+    "CHEAPTOKEN_FLASH_MODEL", "deepseek-v4.1-flash-1214"
 ).strip()
 CHEAPTOKEN_CARBON_MODEL: str = os.getenv(
     "CHEAPTOKEN_CARBON_MODEL", "grok-4.7"
@@ -50,7 +50,7 @@ TIERS: dict = {
         "mult": "×1",
         "qwen": CHEAPDEV_MODEL,
         "cheaptoken": CHEAPTOKEN_FLASH_MODEL,
-        # Final fixed route: CheapToken DeepSeek V4 Pro, no fallback.
+        # Final fixed route: CheapToken DeepSeek V4.1 Flash 1214, no fallback.
         "pool": ["cheaptoken"],
     },
     "neon": {

@@ -12,7 +12,7 @@ import sys
 os.environ.update({
     "CHEAPTOKEN_API_KEY": "test-cheaptoken",
     "CHEAPTOKEN_BASE_URL": "https://cheaptoken.ru/v1",
-    "CHEAPTOKEN_FLASH_MODEL": "deepseek-v4-pro",
+    "CHEAPTOKEN_FLASH_MODEL": "deepseek-v4.1-flash-1214",
     "CHEAPTOKEN_CARBON_MODEL": "grok-4.7",
     "DASHSCOPE_API_KEY": "test-cheapdev",
     "TEXT_API_BASE": "https://cheapdev.ru/v1",
@@ -138,7 +138,7 @@ def search_intent():
 def fixed_route_mapping():
     """Final mapping is one fixed route per tier, including vision."""
     expected = {
-        "flash": ("cheaptoken", "deepseek-v4-pro", "https://cheaptoken.ru/v1"),
+        "flash": ("cheaptoken", "deepseek-v4.1-flash-1214", "https://cheaptoken.ru/v1"),
         "neon": ("cheapdev", "qwen4-max", "https://cheapdev.ru/v1"),
         "carbon": ("cheaptoken", "grok-4.7", "https://cheaptoken.ru/v1"),
     }
@@ -166,6 +166,42 @@ def fixed_route_mapping():
         qwen._db_extra_providers = original
 
 
+def deepseek_flash_1214_route():
+    """Flash uses exact 1214 on the existing CheapToken key, with no fallback."""
+    flash = qwen.provider_chain("flash")
+    assert len(flash) == 1, flash
+    base, key, model, label = flash[0]
+    assert (base, model, label) == (
+        "https://cheaptoken.ru/v1", "deepseek-v4.1-flash-1214", "cheaptoken",
+    ), flash
+    assert key == qwen.effective_cheaptoken_key()
+    assert qwen.provider_chain("carbon")[0][1] == key
+    assert qwen.provider_chain("agent")[0][1] == key
+    assert qwen.provider_chain("neon")[0][2] == "qwen4-max"
+    assert qwen.provider_chain("agent")[0][2] == "gpt-6.1-terra"
+
+    original_post = qwen._post_chat
+    calls = []
+
+    async def fake_post(base, key, payload, timeout=240, retries=1):
+        calls.append((base, key, payload))
+        return {"choices": [{"message": {"content": "OK"}}]}
+
+    qwen._post_chat = fake_post
+    qwen._PROV_COOLDOWN.clear()
+    try:
+        result = asyncio.run(qwen.chat("test", tier="flash"))
+    finally:
+        qwen._post_chat = original_post
+        qwen._PROV_COOLDOWN.clear()
+    assert result == "OK"
+    assert len(calls) == 1, calls
+    called_base, called_key, payload = calls[0]
+    assert called_base == base and called_key == key
+    assert payload["model"] == "deepseek-v4.1-flash-1214"
+    assert "reasoning_effort" not in payload
+
+
 def fixed_routes_no_fallback():
     """A failed fixed route must not call another model or provider."""
     original_post = qwen._post_chat
@@ -178,7 +214,7 @@ def fixed_routes_no_fallback():
     qwen._post_chat = fail
     qwen._PROV_COOLDOWN.clear()
     try:
-        for tier, model in (("flash", "deepseek-v4-pro"), ("neon", "qwen4-max"),
+        for tier, model in (("flash", "deepseek-v4.1-flash-1214"), ("neon", "qwen4-max"),
                             ("carbon", "grok-4.7")):
             try:
                 asyncio.run(qwen.chat("test", tier=tier))
@@ -190,7 +226,7 @@ def fixed_routes_no_fallback():
         qwen._post_chat = original_post
         qwen._PROV_COOLDOWN.clear()
     assert [model for _base, model in calls] == [
-        "deepseek-v4-pro", "qwen4-max", "grok-4.7",
+        "deepseek-v4.1-flash-1214", "qwen4-max", "grok-4.7",
     ], calls
 
 
@@ -233,7 +269,7 @@ def carbon_grok_request_controls():
         assert len(payload["messages"]) == 10, payload["messages"]
         assert [m["content"] for m in payload["messages"][1:-1]] == [str(i) for i in range(4, 12)]
     flash = payloads[2]
-    assert flash["model"] == "deepseek-v4-pro", flash
+    assert flash["model"] == "deepseek-v4.1-flash-1214", flash
     assert "reasoning_effort" not in flash, flash
     assert len(flash["messages"]) == 14, flash["messages"]
 
@@ -323,7 +359,7 @@ def admin_addkey_fixed_keys():
         msg = Msg("/addkey sk-ct-new-key")
         await handlers.adm_addkey(msg)
         assert settings["cheaptoken_api_key"] == "sk-ct-new-key"
-        assert [call[1] for call in calls] == ["deepseek-v4-pro", "grok-4.7"]
+        assert [call[1] for call in calls] == ["deepseek-v4.1-flash-1214", "grok-4.7"]
 
         async def fail_test(base, model, key, language):
             raise RuntimeError("bad new-neon-key")
@@ -349,7 +385,7 @@ def media_executor_has_no_image_payload():
     """Flash uses Neon/Qwen as reader; DeepSeek executor receives text only."""
     routes = {
         "neon": ("https://neon.invalid", "neon-key", "qwen4-max", "cheapdev"),
-        "flash": ("https://flash.invalid", "flash-key", "deepseek-v4-pro", "cheaptoken"),
+        "flash": ("https://flash.invalid", "flash-key", "deepseek-v4.1-flash-1214", "cheaptoken"),
         "carbon": ("https://carbon.invalid", "carbon-key", "grok-4.7", "cheaptoken"),
     }
     originals = (
@@ -384,7 +420,7 @@ def media_executor_has_no_image_payload():
     assert vision_calls == [("neon", qwen._MEDIA_READER_SYSTEM)], vision_calls
     assert len(chat_payloads) == 1
     payload = chat_payloads[0]
-    assert payload["model"] == "deepseek-v4-pro"
+    assert payload["model"] == "deepseek-v4.1-flash-1214"
     assert isinstance(payload["messages"][-1]["content"], str)
     assert "image_url" not in str(payload)
     assert "objective reader description" in payload["messages"][-1]["content"]
@@ -814,15 +850,15 @@ def model_usage_storage():
         db._conn = None
         db.config.DB_PATH = os.path.join(directory, "usage.db")
         try:
-            db.record_model_usage(100, "cheaptoken", "deepseek-v4-pro")
-            db.record_model_usage(0, "cheaptoken", "deepseek-v4-pro", usage_reported=False)
+            db.record_model_usage(100, "cheaptoken", "deepseek-v4.1-flash-1214")
+            db.record_model_usage(0, "cheaptoken", "deepseek-v4.1-flash-1214", usage_reported=False)
             db.record_model_usage(25, "cheaptoken", "gpt-6.1-terra")
             db.record_model_usage(80, "cheapdev", "qwen4-max")
             rows = {
                 (row["key_id"], row["model"]): row
                 for row in db.model_usage_rows()
             }
-            flash = rows[("cheaptoken", "deepseek-v4-pro")]
+            flash = rows[("cheaptoken", "deepseek-v4.1-flash-1214")]
             assert flash["tokens"] == 100
             assert flash["requests"] == 2
             assert flash["usage_reports"] == 1
@@ -857,7 +893,7 @@ def api_usage_by_key_and_model():
             "https://cheapdev.ru/v1", {"model": "qwen4-max"}, {},
         )
         qwen._record_api_usage(
-            "https://cheaptoken.ru/v1", {"model": "deepseek-v4-pro"},
+            "https://cheaptoken.ru/v1", {"model": "deepseek-v4.1-flash-1214"},
             {"usage": {"total_tokens": 0}}, fallback_tokens=12,
         )
     finally:
@@ -866,7 +902,7 @@ def api_usage_by_key_and_model():
     assert model_calls == [
         (1044, "cheaptoken", "gpt-6.1-terra", True),
         (0, "cheapdev", "qwen4-max", False),
-        (0, "cheaptoken", "deepseek-v4-pro", True),
+        (0, "cheaptoken", "deepseek-v4.1-flash-1214", True),
     ], model_calls
     assert global_calls == [1044, 12], global_calls
 
@@ -878,13 +914,13 @@ def keys_report_by_key_and_model():
     old_fixed = qwen.fixed_route
     old_rows = db.model_usage_rows
     routes = {
-        "flash": ("https://cheaptoken.ru/v1", "cheaptoken-secret-123", "deepseek-v4-pro", "cheaptoken"),
+        "flash": ("https://cheaptoken.ru/v1", "cheaptoken-secret-123", "deepseek-v4.1-flash-1214", "cheaptoken"),
         "carbon": ("https://cheaptoken.ru/v1", "cheaptoken-secret-123", "grok-4.7", "cheaptoken"),
         "neon": ("https://cheapdev.ru/v1", "cheapdev-secret-123", "qwen4-max", "cheapdev"),
         "agent": ("https://cheaptoken.ru/v1", "cheaptoken-secret-123", "gpt-6.1-terra", "cheaptoken-agent"),
     }
     rows = [
-        {"key_id": "cheaptoken", "model": "deepseek-v4-pro", "tokens": 1200, "requests": 3, "usage_reports": 3},
+        {"key_id": "cheaptoken", "model": "deepseek-v4.1-flash-1214", "tokens": 1200, "requests": 3, "usage_reports": 3},
         {"key_id": "cheaptoken", "model": "grok-4.7", "tokens": 0, "requests": 2, "usage_reports": 0},
         {"key_id": "cheaptoken", "model": "gpt-6.1-terra", "tokens": 1044, "requests": 1, "usage_reports": 1},
         {"key_id": "cheapdev", "model": "qwen4-max", "tokens": 1812, "requests": 1, "usage_reports": 1},
@@ -898,7 +934,7 @@ def keys_report_by_key_and_model():
         db.model_usage_rows = old_rows
     assert text.count("<b>CheapToken</b>") == 1, text
     assert text.count("<b>CheapDev</b>") == 1, text
-    for model in ("deepseek-v4-pro", "grok-4.7", "gpt-6.1-terra", "qwen4-max"):
+    for model in ("deepseek-v4.1-flash-1214", "grok-4.7", "gpt-6.1-terra", "qwen4-max"):
         assert model in text, model
     for number in ("1 200", "1 044", "1 812"):
         assert number in text, (number, text)
@@ -916,14 +952,14 @@ def keys_report_missing_key_and_history():
     old_fixed = qwen.fixed_route
     old_rows = db.model_usage_rows
     routes = {
-        "flash": ("https://cheaptoken.ru/v1", "", "deepseek-v4-pro", "cheaptoken"),
+        "flash": ("https://cheaptoken.ru/v1", "", "deepseek-v4.1-flash-1214", "cheaptoken"),
         "carbon": ("https://cheaptoken.ru/v1", "", "grok-4.7", "cheaptoken"),
         "neon": ("https://cheapdev.ru/v1", "cheapdev-secret-123", "qwen4-max", "cheapdev"),
         "agent": ("https://cheaptoken.ru/v1", "", "gpt-6.1-terra", "cheaptoken-agent"),
     }
     qwen.fixed_route = lambda tier: routes.get(tier)
     db.model_usage_rows = lambda: [{
-        "key_id": "cheaptoken", "model": "deepseek-v4-pro",
+        "key_id": "cheaptoken", "model": "deepseek-v4.1-flash-1214",
         "tokens": 999, "requests": 1, "usage_reports": 1,
     }]
     try:
@@ -2238,7 +2274,7 @@ def agent_mode_uses_terra():
         assert route[0][0] == "https://cheaptoken.ru/v1", route
         assert route[0][2] == "gpt-6.1-terra", route
         assert route[0][3] == "cheaptoken-agent", route
-        assert qwen.provider_chain("flash")[0][2] == "deepseek-v4-pro"
+        assert qwen.provider_chain("flash")[0][2] == "deepseek-v4.1-flash-1214"
         assert qwen.provider_chain("neon")[0][2] == "qwen4-max"
         assert qwen.provider_chain("carbon")[0][2] == "grok-4.7"
         assert agent_mod._t_calc("6*7", {}) == "42"
@@ -3017,6 +3053,7 @@ ALL = [
     ("промпт: правило 8 честное, без «переключился»", prompt_rule8_honest),
     ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
     ("пул: фиксированные маршруты neon/carbon/flash", fixed_route_mapping),
+    ("модель: Flash → DeepSeek V4.1 Flash 1214 на том же CheapToken ключе", deepseek_flash_1214_route),
     ("пул: сбой не вызывает fallback", fixed_routes_no_fallback),
     ("Carbon: Grok xhigh reasoning + bounded history", carbon_grok_request_controls),
     ("admin: ключи работают без env readiness", fixed_route_admin_key_overrides),

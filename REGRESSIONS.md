@@ -13,7 +13,7 @@ a push as successful without it.
 
 | Tier | Provider | Model | Base URL |
 |---|---|---|---|
-| Flash | CheapToken | `deepseek-v4-pro` | `https://cheaptoken.ru/v1` |
+| Flash | CheapToken | `deepseek-v4.1-flash-1214` | `https://cheaptoken.ru/v1` |
 | Neon | cheapdev | `qwen4-max` | `https://cheapdev.ru/v1` |
 | Carbon | CheapToken | `grok-4.7` | `https://cheaptoken.ru/v1` |
 | Agent (orchestrator only) | CheapToken | `gpt-6.1-terra` | `https://cheaptoken.ru/v1` |
