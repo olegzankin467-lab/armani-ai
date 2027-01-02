@@ -1249,6 +1249,10 @@ button,input,textarea{font-weight:700}
 #body{overflow-anchor:none}
 #appbar.header-collapsed .nav{display:none}
 #appbar.header-collapsed .brand{margin:0 auto}
+#appbar.header-collapsed ~ #chatview .tabs,
+#appbar.header-collapsed ~ #chatview #switchrow,
+#appbar.header-collapsed ~ #chatview #hint,
+#appbar.header-collapsed ~ #chatview #chatbar{display:none}
 </style></head><body>
 <div id="appbar">
   <div class="brand dynamic-island"><div class="logo">__ARMANI_LOGO__</div><div class="brandtext"><h1>ARMANI AI</h1><span>__H_mini.private_chats__</span></div></div>

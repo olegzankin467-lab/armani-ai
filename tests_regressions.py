@@ -3773,6 +3773,10 @@ def miniapp_scroll_header():
     page = asyncio.run(_page())
     assert "#appbar.header-collapsed .nav{display:none}" in page
     assert "#appbar.header-collapsed .brand{margin:0 auto}" in page
+    assert "#appbar.header-collapsed ~ #chatview .tabs" in page
+    assert "#appbar.header-collapsed ~ #chatview #hint" in page
+    assert "#appbar.header-collapsed ~ #chatview #chatbar" in page
+    assert "#appbar.header-collapsed ~ #chatview #switchrow" in page
     assert "_scrollBody.addEventListener('scroll'" in page
     assert "delta>0&&top>64" in page and "delta<0" in page
     assert "_setHeaderCollapsed(false)" in page

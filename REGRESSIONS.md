@@ -162,8 +162,9 @@ a push as successful without it.
   caption — while the ARMANI AI label stays in the Dynamic Island. Controls are
   larger and heavier, and colored buttons use translucent fills rather than solid
   saturated fills. The upper navigation uses a warm palette; the lower chat-action
-  bar uses a distinct cool palette. Scrolling down collapses the navigation
-  while the ARMANI Dynamic Island brand stays visible; scrolling up restores it.
+  bar uses a distinct cool palette. Scrolling down collapses the navigation,
+  chat tabs, hint and chat-action bar while the ARMANI Dynamic Island brand and
+  message input stay visible; scrolling up restores the controls.
   Chat requests are right-aligned violet bubbles, while ARMANI answers are
   left-aligned with an avatar and a distinct surface, including optimistic
   messages while sending.
