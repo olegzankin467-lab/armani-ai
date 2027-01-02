@@ -147,28 +147,61 @@ def _default_chat_title(conn: sqlite3.Connection, user_id: int) -> str:
     return i18n.t("chat.default_title", language or "ru")
 
 
-def ensure_user(user_id: int) -> sqlite3.Row:
+def ensure_user(user_id: int, *, create_missing_chat: bool = True) -> sqlite3.Row:
+    """Ensure a user row and, when needed, initialize their first chat.
+
+    ``create_missing_chat=False`` is used by the explicit New Chat action:
+    that action must create exactly one chat, not an automatic first chat plus
+    a second one. Existing chats are never created or replaced by this repair.
+    """
     with _lock:
         conn = _get()
         conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
-        # если у юзера нет ни одного чата — создаём «Мой чат» и переносим туда старую историю
-        has_chat = conn.execute(
-            "SELECT 1 FROM chats WHERE user_id = ? LIMIT 1", (user_id,)
+        # Если чаты уже есть, восстановление сессии не должно создавать новый
+        # чат. Старые строки и прерванные миграции могут оставить current_chat
+        # NULL или ссылку на удалённый чат: тогда восстанавливаем последний
+        # активный существующий чат, а явно выбранный валидный не перезаписываем.
+        latest_chat = conn.execute(
+            "SELECT c.id FROM chats c "
+            "LEFT JOIN chat_history h ON h.chat_id = c.id AND h.user_id = c.user_id "
+            "WHERE c.user_id = ? "
+            "GROUP BY c.id "
+            "ORDER BY COALESCE(MAX(h.id), 0) DESC, c.id DESC LIMIT 1",
+            (user_id,),
         ).fetchone()
-        if not has_chat:
-            token = uuid.uuid4().hex[:16]
-            cur = conn.execute(
-                "INSERT INTO chats (user_id, title, share_token) VALUES (?, ?, ?)",
-                (user_id, _default_chat_title(conn, user_id), token),
-            )
-            first_chat = cur.lastrowid
-            conn.execute(
-                "UPDATE chat_history SET chat_id = ? WHERE user_id = ? AND chat_id = 1",
-                (first_chat, user_id),
-            )
+        user_row = conn.execute(
+            "SELECT current_chat FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        current_chat = user_row["current_chat"] if user_row else None
+        valid_current = False
+        if current_chat is not None:
+            valid_current = conn.execute(
+                "SELECT 1 FROM chats WHERE id = ? AND user_id = ?",
+                (current_chat, user_id),
+            ).fetchone() is not None
+        if latest_chat is None:
+            if create_missing_chat:
+                # только действительно новый пользователь или отсутствующие чаты
+                token = uuid.uuid4().hex[:16]
+                cur = conn.execute(
+                    "INSERT INTO chats (user_id, title, share_token) VALUES (?, ?, ?)",
+                    (user_id, _default_chat_title(conn, user_id), token),
+                )
+                first_chat = cur.lastrowid
+                conn.execute(
+                    "UPDATE chat_history SET chat_id = ? WHERE user_id = ? AND chat_id = 1",
+                    (first_chat, user_id),
+                )
+                conn.execute(
+                    "UPDATE users SET current_chat = ? WHERE user_id = ?",
+                    (first_chat, user_id),
+                )
+            # With create_missing_chat=False, create_chat() inserts the single
+            # explicit chat itself; do not leave a second automatic chat behind.
+        elif not valid_current:
             conn.execute(
                 "UPDATE users SET current_chat = ? WHERE user_id = ?",
-                (first_chat, user_id),
+                (latest_chat["id"], user_id),
             )
         conn.commit()
         return conn.execute(
@@ -264,10 +297,15 @@ def get_current_chat(user_id: int) -> int:
 
 
 def create_chat(user_id: int, title: str = "") -> int:
-    """Новый чат и сразу сделать его текущим."""
-    ensure_user(user_id)
+    """Создать ровно один явный новый чат и сделать его текущим."""
+    # ensure_user() normally initializes a first chat for a new user.  The
+    # explicit New Chat action must not get an automatic chat *and* this one.
+    ensure_user(user_id, create_missing_chat=False)
     with _lock:
         conn = _get()
+        had_chats = conn.execute(
+            "SELECT 1 FROM chats WHERE user_id = ? LIMIT 1", (user_id,)
+        ).fetchone() is not None
         if not title:
             title = _default_chat_title(conn, user_id)
         cur = conn.execute(
@@ -275,6 +313,13 @@ def create_chat(user_id: int, title: str = "") -> int:
             (user_id, title[:60], uuid.uuid4().hex[:16]),
         )
         chat_id = cur.lastrowid
+        if not had_chats:
+            # Preserve the legacy chat_id=1 migration when the first explicit
+            # chat is created for a user who only had old history rows.
+            conn.execute(
+                "UPDATE chat_history SET chat_id = ? WHERE user_id = ? AND chat_id = 1",
+                (chat_id, user_id),
+            )
         conn.execute(
             "UPDATE users SET current_chat = ? WHERE user_id = ?", (chat_id, user_id)
         )
@@ -463,15 +508,30 @@ def get_long_answer(rid: str) -> sqlite3.Row | None:
         ).fetchone()
 
 
-def add_history(user_id: int, role: str, content: str) -> int:
-    """Реплика в текущий чат (максимум 10 последних на чат). Возвращает id реплики."""
-    ensure_user(user_id)
+def add_history(
+    user_id: int, role: str, content: str, chat_id: int | None = None
+) -> int:
+    """Save a replica in the current chat or in an explicit owned chat.
+
+    An explicit ``chat_id`` is for mini-app sends: it must not change the
+    user's current chat. Each chat keeps at most its 10 latest replicas.
+    """
+    ensure_user(user_id, create_missing_chat=chat_id is None)
     with _lock:
         conn = _get()
-        row = conn.execute(
-            "SELECT current_chat FROM users WHERE user_id = ?", (user_id,)
-        ).fetchone()
-        chat_id = int(row["current_chat"])
+        if chat_id is None:
+            row = conn.execute(
+                "SELECT current_chat FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            chat_id = int(row["current_chat"])
+        else:
+            target = conn.execute(
+                "SELECT id FROM chats WHERE id = ? AND user_id = ?",
+                (chat_id, user_id),
+            ).fetchone()
+            if target is None:
+                raise ValueError("chat not found")
+            chat_id = int(target["id"])
         cur = conn.execute(
             "INSERT INTO chat_history (user_id, role, content, chat_id) VALUES (?, ?, ?, ?)",
             (user_id, role, content, chat_id),
@@ -487,15 +547,22 @@ def add_history(user_id: int, role: str, content: str) -> int:
         return int(new_id)
 
 
-def get_history(user_id: int, limit: int = 8) -> list[dict]:
-    """Контекст текущего чата (для модели)."""
-    ensure_user(user_id)
+def get_history(
+    user_id: int, limit: int = 8, chat_id: int | None = None
+) -> list[dict]:
+    """Return context from the current chat or an explicit owned chat.
+
+    The optional chat is a read target, not a selection: it never updates
+    ``users.current_chat``. Unknown/foreign chat IDs simply have no context.
+    """
+    ensure_user(user_id, create_missing_chat=chat_id is None)
     with _lock:
         conn = _get()
-        row = conn.execute(
-            "SELECT current_chat FROM users WHERE user_id = ?", (user_id,)
-        ).fetchone()
-        chat_id = int(row["current_chat"])
+        if chat_id is None:
+            row = conn.execute(
+                "SELECT current_chat FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            chat_id = int(row["current_chat"])
         rows = conn.execute(
             "SELECT role, content FROM ("
             "SELECT id, role, content FROM chat_history "

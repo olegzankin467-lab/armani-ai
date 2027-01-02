@@ -114,10 +114,15 @@ def bot_identity_in_image_pipeline():
 
 
 def prompt_rule8_honest():
+    """Text/vision prompts must not tell users to switch image modes."""
     src = open("providers/qwen.py", encoding="utf-8").read()
-    assert "переключился в режим" not in src, \
-        "фейковое «я переключился» вернулось в промпт — модель не умеет переключать режимы"
-    assert "НЕ утверждай" in src, "честная оговорка правила 8 потеряна"
+    for phrase in (
+        "переключился в режим",
+        "выбери режим",
+        "choose 🖼 Image in the menu",
+        "请在菜单选择 🖼 图像",
+    ):
+        assert phrase not in src, f"устаревшая подсказка режима вернулась: {phrase}"
 
 
 def search_intent():
@@ -1269,23 +1274,20 @@ def img2img_fallback():
         "публичная ссылка на референс не собирается"
 
     orig = qwen.download_image
-    orig_primary = qwen._cheaptoken_image
+    orig_cf_ready = qwen.config.CF_READY
     seen: list = []
 
     async def fake_dl(url: str) -> bytes:
         seen.append(url)
         return b"img"
 
-    async def fail_primary(*args, **kwargs):
-        raise qwen.ProviderError("synthetic primary failure")
-
     qwen.download_image = fake_dl
-    qwen._cheaptoken_image = fail_primary
+    qwen.config.CF_READY = False
     try:
         b, model = asyncio.run(qwen.create_image("тест", ref_url="https://x/p.jpg"))
     finally:
         qwen.download_image = orig
-        qwen._cheaptoken_image = orig_primary
+        qwen.config.CF_READY = orig_cf_ready
     assert model == "Flux" and b == b"img"
     assert "image=https%3A%2F%2Fx%2Fp.jpg" in seen[0], f"URL референса не попал: {seen[0][:120]}"
     url2 = qwen._pollinations_url("тест")
@@ -1353,45 +1355,77 @@ def cheaptoken_image_request_schema():
 
 
 def image_primary_tiers_and_fallback():
-    """All caller tiers use Nano Banana 3 first; legacy CF is only fallback."""
-    originals = (
-        qwen._cheaptoken_image, qwen._cf_image, qwen.download_image,
-        qwen.config.CF_READY,
-    )
-    tiers = []
+    """All caller tiers use Cloudflare first; NB3 is not in the active cascade."""
+    import inspect
 
-    async def primary(prompt, ref_image=None, ref_url=None, tier="flash"):
-        tiers.append(tier)
-        return b"nano-banana"
+    originals = (
+        qwen._cheaptoken_image, qwen._cf_image, qwen._alibaba_image,
+        qwen.download_image, qwen.config.CF_READY, qwen.config.IMAGE_READY,
+    )
+    prompts = []
+    references = []
+
+    async def unexpected_cheaptoken(*args, **kwargs):
+        raise AssertionError("CheapToken image helper must not be called")
 
     async def unexpected_legacy(*args, **kwargs):
-        raise AssertionError("legacy generator ran despite primary success")
+        raise AssertionError("fallback ran despite Cloudflare success")
 
-    qwen._cheaptoken_image = primary
-    qwen._cf_image = unexpected_legacy
+    async def cloudflare(prompt, width, height, ref_image=None):
+        prompts.append(prompt)
+        references.append(ref_image)
+        return b"cloudflare"
+
+    qwen._cheaptoken_image = unexpected_cheaptoken
+    qwen._cf_image = cloudflare
+    qwen._alibaba_image = unexpected_legacy
     qwen.download_image = unexpected_legacy
-    qwen.config.CF_READY = False
+    qwen.config.CF_READY = True
+    qwen.config.IMAGE_READY = False
     try:
         for tier in ("flash", "neon", "carbon", "agent"):
-            image, model = asyncio.run(qwen.create_image("test", tier=tier))
-            assert image == b"nano-banana" and model == "Nano Banana 3"
-        assert tiers == ["flash", "neon", "carbon", "agent"], tiers
+            image, model = asyncio.run(qwen.create_image("test-" + tier, tier=tier))
+            assert image == b"cloudflare" and model == "FLUX.2"
+        assert prompts == ["test-" + tier for tier in ("flash", "neon", "carbon", "agent")]
+        assert references == [None, None, None, None]
 
-        async def failed_primary(*args, **kwargs):
+        image, model = asyncio.run(qwen.create_image("edit", ref_image=b"photo"))
+        assert image == b"cloudflare" and model == "FLUX.2"
+        assert references[-1] == b"photo"
+        assert "_cheaptoken_image" not in inspect.getsource(qwen.create_image)
+
+        async def failed_cf(*args, **kwargs):
             raise qwen.ProviderError("synthetic primary failure")
 
-        async def legacy_cf(prompt, width, height, ref_image=None):
-            return b"legacy-cf"
+        downloaded = []
 
-        qwen._cheaptoken_image = failed_primary
-        qwen._cf_image = legacy_cf
-        qwen.config.CF_READY = True
-        image, model = asyncio.run(qwen.create_image("test", tier="neon"))
-        assert image == b"legacy-cf" and model == "FLUX.2"
+        async def fake_download(url):
+            downloaded.append(url)
+            return b"flux"
+
+        async def failed_alibaba(*args, **kwargs):
+            raise qwen.ProviderError("synthetic Alibaba failure")
+
+        qwen._cf_image = failed_cf
+        qwen._alibaba_image = failed_alibaba
+        qwen.download_image = fake_download
+        image, model = asyncio.run(qwen.create_image("test"))
+        assert image == b"flux" and model == "Flux"
+        assert len(downloaded) == 1 and "image=" not in downloaded[0]
+
+        # A real photo edit must not fall back to an unrelated text-to-image.
+        downloaded.clear()
+        try:
+            asyncio.run(qwen.create_image("edit", ref_image=b"photo"))
+        except qwen.ProviderError as e:
+            assert "editing fallbacks exhausted" in str(e)
+        else:
+            raise AssertionError("photo edit silently became text-to-image")
+        assert downloaded == []
     finally:
         (
-            qwen._cheaptoken_image, qwen._cf_image, qwen.download_image,
-            qwen.config.CF_READY,
+            qwen._cheaptoken_image, qwen._cf_image, qwen._alibaba_image,
+            qwen.download_image, qwen.config.CF_READY, qwen.config.IMAGE_READY,
         ) = originals
 
     handlers_source = open("handlers.py", encoding="utf-8").read()
@@ -1908,38 +1942,42 @@ def memory_api_edit_and_auth():
 
 
 def miniapp_chat_send_preserved():
-    """HTTP /send: чат отвечает, IDs сохраняются, явный факт попадает в память."""
-    from unittest.mock import patch
+    """HTTP /send keeps the viewed chat targeted without switching current."""
+    from unittest.mock import Mock, patch
 
     from aiohttp.test_utils import TestClient, TestServer
 
     async def scenario():
-        chat_row = {"user_id": UID, "title": "Тестовый чат"}
+        chat_row = {"id": 2, "user_id": UID, "title": "Тестовый чат"}
         values: dict[int, str] = {}
         history: list[dict] = []
         ids = iter((10, 11))
         captured: dict = {}
 
+        set_current = Mock()
+        get_history = Mock(return_value=[])
+
         async def fake_chat(prompt, mode="text", memory="", history=None, tier="flash"):
             captured.update({"prompt": prompt, "memory": memory, "tier": tier})
             return "Ответ модели"
 
-        async def fake_autoname(uid, prompt):
+        async def fake_autoname(uid, prompt, chat_id=None):
             return None
 
-        def add_history(uid, role, content):
-            history.append({"role": role, "content": content})
+        def add_history(uid, role, content, chat_id=None):
+            captured.setdefault("history_chat_ids", []).append(chat_id)
+            history.append({"role": role, "content": content, "chat_id": chat_id})
             return next(ids)
 
         with (
             patch.object(webapp.db, "get_chat", return_value=chat_row),
             patch.object(webapp.db, "get_current_chat", return_value=1),
-            patch.object(webapp.db, "set_current_chat", lambda *args: None),
+            patch.object(webapp.db, "set_current_chat", new=set_current),
             patch.object(
                 webapp.db, "ensure_user",
                 side_effect=lambda uid: {"memory": values.get(uid, ""), "model": "flash"},
             ),
-            patch.object(webapp.db, "get_history", return_value=[]),
+            patch.object(webapp.db, "get_history", new=get_history),
             patch.object(webapp.db, "add_history", side_effect=add_history),
             patch.object(webapp.db, "get_memory", side_effect=lambda uid: values.get(uid, "")),
             patch.object(webapp.db, "set_memory", side_effect=lambda uid, value: values.__setitem__(uid, value)),
@@ -1956,7 +1994,7 @@ def miniapp_chat_send_preserved():
             try:
                 r = await client.post(
                     f"/chats/{token}/send",
-                    json={"chat_id": 1, "text": "Я живу в Казани"},
+                    json={"chat_id": 2, "text": "Я живу в Казани"},
                 )
                 d = await r.json()
                 assert r.status == 200 and d.get("ok") == 1, d
@@ -1965,6 +2003,10 @@ def miniapp_chat_send_preserved():
                 assert "Я живу в Казани" in values[UID]
                 assert "Я живу в Казани" in captured["memory"], captured
                 assert len(history) == 2
+                assert captured["history_chat_ids"] == [2, 2], captured
+                assert get_history.call_args.kwargs["chat_id"] == 2
+                assert d["current"] == 1, d
+                set_current.assert_not_called()
                 await asyncio.sleep(0)
             finally:
                 await client.close()
@@ -2101,6 +2143,260 @@ def db_row_ids():
     assert len(after) == 1 and after[0]["id"] == i2, "chat_messages_after сломан"
     msgs = db.chat_messages(chat_id)
     assert all("id" in m for m in msgs), "chat_messages потерял id"
+
+
+def returning_user_restores_existing_chat():
+    """Returning users keep their existing chat, even after FSM expiry."""
+    import os
+    import tempfile
+
+    import config
+    import db
+
+    old_path, old_conn = config.DB_PATH, db._conn
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    os.unlink(path)
+    config.DB_PATH = path
+    db._conn = None
+    try:
+        conn = db._get()
+        uid = 987666
+        conn.execute("INSERT INTO users (user_id, current_chat) VALUES (?, NULL)", (uid,))
+        chat_ids = []
+        for title, text in (("old", "old message"), ("last", "last message")):
+            cur = conn.execute(
+                "INSERT INTO chats (user_id, title, share_token) VALUES (?, ?, ?)",
+                (uid, title, title + "-token"),
+            )
+            chat_ids.append(cur.lastrowid)
+            conn.execute(
+                "INSERT INTO chat_history (user_id, role, content, chat_id) VALUES (?, 'user', ?, ?)",
+                (uid, text, cur.lastrowid),
+            )
+        conn.commit()
+
+        # NULL current_chat is repaired to the last active existing chat.
+        row = db.ensure_user(uid)
+        assert row["current_chat"] == chat_ids[1], row["current_chat"]
+        assert db.get_current_chat(uid) == chat_ids[1]
+        assert conn.execute("SELECT COUNT(*) FROM chats WHERE user_id = ?", (uid,)).fetchone()[0] == 2
+
+        # A valid, explicitly selected older chat is not overwritten.
+        db.set_current_chat(uid, chat_ids[0])
+        db.ensure_user(uid)
+        assert db.get_current_chat(uid) == chat_ids[0]
+
+        # A deleted/stale pointer is also repaired without creating a chat.
+        conn.execute("UPDATE users SET current_chat = 999999 WHERE user_id = ?", (uid,))
+        conn.commit()
+        row = db.ensure_user(uid)
+        assert row["current_chat"] == chat_ids[1]
+        assert conn.execute("SELECT COUNT(*) FROM chats WHERE user_id = ?", (uid,)).fetchone()[0] == 2
+    finally:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = old_conn
+        config.DB_PATH = old_path
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def returning_user_entry_points_preserve_chat():
+    """/start and mini-app views reuse chats without selecting a new one."""
+    import os
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock, patch
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    import config
+    import db
+    import handlers
+    import webapp
+
+    old_path, old_conn = config.DB_PATH, db._conn
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    os.unlink(path)
+    config.DB_PATH = path
+    db._conn = None
+    token = None
+    try:
+        conn = db._get()
+        uid = 987670
+        conn.execute(
+            "INSERT INTO users (user_id, current_chat, language) VALUES (?, NULL, 'ru')",
+            (uid,),
+        )
+        chat_ids = []
+        for title, text in (("old", "old message"), ("last", "last message")):
+            cur = conn.execute(
+                "INSERT INTO chats (user_id, title, share_token) VALUES (?, ?, ?)",
+                (uid, title, title + "-token"),
+            )
+            chat_ids.append(cur.lastrowid)
+            conn.execute(
+                "INSERT INTO chat_history (user_id, role, content, chat_id) "
+                "VALUES (?, 'user', ?, ?)",
+                (uid, text, cur.lastrowid),
+            )
+        conn.execute(
+            "UPDATE users SET current_chat = ? WHERE user_id = ?",
+            (chat_ids[0], uid),
+        )
+        conn.commit()
+
+        async def scenario():
+            nonlocal token
+            token = webapp.chats_token_create(uid)
+            server = TestServer(webapp.build_app())
+            await server.start_server()
+            client = TestClient(server)
+            try:
+                # Opening a different existing chat is a read-only view.
+                response = await client.get(f"/chats/{token}?chat={chat_ids[1]}")
+                assert response.status == 200
+                response = await client.get(
+                    f"/chats/{token}/messages?chat_id={chat_ids[1]}"
+                )
+                assert response.status == 200
+                assert db.get_current_chat(uid) == chat_ids[0]
+                assert conn.execute(
+                    "SELECT COUNT(*) FROM chats WHERE user_id = ?", (uid,)
+                ).fetchone()[0] == 2
+            finally:
+                await client.close()
+                await server.close()
+
+            async def start():
+                message = SimpleNamespace(
+                    from_user=SimpleNamespace(id=uid, first_name="Test"),
+                    answer=AsyncMock(),
+                )
+                state = SimpleNamespace(clear=AsyncMock())
+                with (
+                    patch.object(
+                        handlers, "ensure_miniapp_pin",
+                        new=AsyncMock(return_value=False),
+                    ),
+                    patch.object(handlers, "_refresh_command_menu", new=AsyncMock()),
+                    patch.object(handlers.config, "ACCESS_MODE", "open"),
+                ):
+                    await handlers.cmd_start(
+                        message, state, SimpleNamespace(args=None), Mock()
+                    )
+
+            # A valid explicit selection survives /start.
+            await start()
+            assert db.get_current_chat(uid) == chat_ids[0]
+            # After an expired/invalid pointer, /start restores the last chat,
+            # still without inserting another one.
+            conn.execute("UPDATE users SET current_chat = NULL WHERE user_id = ?", (uid,))
+            conn.commit()
+            await start()
+            assert db.get_current_chat(uid) == chat_ids[1]
+            assert conn.execute(
+                "SELECT COUNT(*) FROM chats WHERE user_id = ?", (uid,)
+            ).fetchone()[0] == 2
+
+        asyncio.run(scenario())
+    finally:
+        if token is not None:
+            webapp._CHATS_TOKENS.pop(token, None)
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = old_conn
+        config.DB_PATH = old_path
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def explicit_new_chat_and_targeted_history():
+    """New Chat creates one chat; mini-app history does not select a chat."""
+    import os
+    import tempfile
+
+    import config
+    import db
+
+    old_path, old_conn = config.DB_PATH, db._conn
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    os.unlink(path)
+    config.DB_PATH = path
+    db._conn = None
+    try:
+        conn = db._get()
+        uid = 987667
+        conn.execute("INSERT INTO users (user_id) VALUES (?)", (uid,))
+        conn.commit()
+
+        # The explicit action for a chatless user creates exactly one chat.
+        first = db.create_chat(uid)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chats WHERE user_id = ?", (uid,)
+        ).fetchone()[0] == 1
+        assert db.get_current_chat(uid) == first
+
+        # A later explicit New Chat creates one additional chat and selects it.
+        second = db.create_chat(uid, "second")
+        assert second != first
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chats WHERE user_id = ?", (uid,)
+        ).fetchone()[0] == 2
+        assert db.get_current_chat(uid) == second
+
+        # Writing to viewed chat B leaves the bot in chat A and uses B's context.
+        db.set_current_chat(uid, first)
+        db.add_history(uid, "user", "first message", chat_id=first)
+        db.add_history(uid, "user", "second message", chat_id=second)
+        assert db.get_current_chat(uid) == first
+        assert [m["content"] for m in db.get_history(uid, chat_id=second)] == [
+            "second message"
+        ]
+        assert [m["content"] for m in db.get_history(uid)] == ["first message"]
+        db.ensure_user(uid)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chats WHERE user_id = ?", (uid,)
+        ).fetchone()[0] == 2
+
+        # Legacy rows are migrated when the first explicit chat is created.
+        legacy_uid = 987668
+        conn.execute("INSERT INTO users (user_id) VALUES (?)", (legacy_uid,))
+        conn.execute(
+            "INSERT INTO chat_history (user_id, role, content, chat_id) "
+            "VALUES (?, 'user', 'legacy', 1)",
+            (legacy_uid,),
+        )
+        conn.commit()
+        legacy_chat = db.create_chat(legacy_uid)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chats WHERE user_id = ?", (legacy_uid,)
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT chat_id FROM chat_history WHERE user_id = ?", (legacy_uid,)
+        ).fetchone()[0] == legacy_chat
+
+        # An invalid explicit target must not cause automatic first-chat creation.
+        other_uid = 987669
+        try:
+            db.add_history(other_uid, "user", "bad target", chat_id=999999)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid chat target was accepted")
+        assert conn.execute(
+            "SELECT COUNT(*) FROM chats WHERE user_id = ?", (other_uid,)
+        ).fetchone()[0] == 0
+    finally:
+        if db._conn is not None:
+            db._conn.close()
+        db._conn = old_conn
+        config.DB_PATH = old_path
+        if os.path.exists(path):
+            os.unlink(path)
 
 
 def mirror_label_signature():
@@ -2990,6 +3286,76 @@ def unified_chat_auto_routing():
     asyncio.run(scenario())
 
 
+def photo_edit_chat_routing():
+    """«Переделай фото…» goes to the editor, never to a mode-switch answer."""
+    caption = (
+        "переделай фото, этот миньон должен быть на пляже на песочке под солнцем "
+        "рядом с морем под большим красивым зонтом и вокруг такие же сородичи его"
+    )
+    assert handlers._EDIT_CMD_RE.search(caption)
+    assert handlers._auto_mode(caption, photo=True) == "image"
+    assert handlers._auto_mode("что на этом фото?", photo=True) == "text"
+    # A code request must not be swallowed by the broader photo-edit command.
+    assert handlers._auto_mode("исправь ошибку в Python", image_context=True) == "code"
+
+    async def scenario():
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock, patch
+
+        uid = 987655
+        row = {"model": "flash", "memory": "", "user_id": uid}
+        state = SimpleNamespace(get_data=AsyncMock(return_value={"mode": "auto"}))
+        message = SimpleNamespace(
+            text=None,
+            photo=[SimpleNamespace(file_id="photo")],
+            caption=caption,
+            media_group_id=None,
+            from_user=SimpleNamespace(id=uid),
+            answer=AsyncMock(),
+        )
+        with (
+            patch.object(handlers.db, "ensure_user", return_value=row),
+            patch.object(handlers, "_language_for", return_value="ru"),
+            patch.object(handlers, "_auto_profile", return_value=[]),
+            patch.object(handlers, "_try_photo_tool", new=AsyncMock(return_value=False)),
+            patch.object(handlers, "_handle_photo_edit", new=AsyncMock()) as edit,
+            patch.object(handlers, "_handle_photo_analysis", new=AsyncMock()) as analyze,
+        ):
+            await handlers.on_prompt(message, state, None)
+            edit.assert_awaited_once()
+            analyze.assert_not_awaited()
+
+        # Legacy explicit Text state must not be rewritten just because the
+        # text contains an image-intent phrase. Auto/Chat still routes it.
+        state = SimpleNamespace(
+            get_data=AsyncMock(return_value={"mode": "text"}),
+            update_data=AsyncMock(),
+        )
+        status = SimpleNamespace(edit_text=AsyncMock())
+        message = SimpleNamespace(
+            text="нарисуй кота",
+            photo=None,
+            caption=None,
+            media_group_id=None,
+            from_user=SimpleNamespace(id=uid),
+            answer=AsyncMock(return_value=status),
+        )
+        with (
+            patch.object(handlers.db, "ensure_user", return_value=row),
+            patch.object(handlers.db, "set_mode", new=Mock()) as set_mode,
+            patch.object(handlers, "_language_for", return_value="ru"),
+            patch.object(handlers, "_auto_profile", return_value=[]),
+            patch.object(handlers, "_run_text_task", new=AsyncMock()) as run_text,
+        ):
+            await handlers.on_prompt(message, state, None)
+            assert run_text.await_count == 1
+            assert run_text.await_args.args[3] == "text"
+            state.update_data.assert_not_awaited()
+            set_mode.assert_not_called()
+
+    asyncio.run(scenario())
+
+
 def miniapp_copy_contract():
     answer = "Before\n```py\nprint('x')\n```\nAfter"
     rendered = webapp._answer_html(answer)
@@ -3177,6 +3543,256 @@ def miniapp_secondary_panels():
     asyncio.run(scenario())
 
 
+# ------------------------------------------------------- optional GitHub + UI
+class _OfferState:
+    def __init__(self):
+        self.current = None
+        self.data = {}
+
+    async def clear(self):
+        self.current = None
+        self.data = {}
+
+    async def set_state(self, value):
+        self.current = value
+
+    async def update_data(self, **values):
+        self.data.update(values)
+
+    async def get_data(self):
+        return dict(self.data)
+
+
+class _OfferMessage:
+    def __init__(self, uid):
+        self.from_user = type("User", (), {"id": uid})()
+        self.chat = type("Chat", (), {"id": uid})()
+        self.message_id = 7001
+        self.text = ""
+        self.edits = []
+        self.answers = []
+        self.deleted = False
+
+    async def edit_text(self, text, reply_markup=None):
+        self.edits.append((text, reply_markup))
+
+    async def answer(self, text, reply_markup=None):
+        self.answers.append((text, reply_markup))
+        return self
+
+    async def delete(self):
+        self.deleted = True
+
+
+class _OfferCallback:
+    def __init__(self, uid, data):
+        self.from_user = type("User", (), {"id": uid})()
+        self.data = data
+        self.message = _OfferMessage(uid)
+        self.answers = []
+
+    async def answer(self, text=None, show_alert=False):
+        self.answers.append((text, show_alert))
+
+
+def _callback_values(kb):
+    return [
+        button.callback_data
+        for row in kb.inline_keyboard for button in row
+        if button.callback_data
+    ]
+
+
+def agent_github_offer_flow():
+    """The offer is per explicit Agent selection, never a blocking prompt."""
+    import inspect
+    from unittest.mock import patch
+
+    class OfferBot:
+        def __init__(self):
+            self.edits = []
+
+        async def edit_message_text(self, **kwargs):
+            self.edits.append(kwargs)
+
+    async def scenario():
+        state = _OfferState()
+        cb = _OfferCallback(990001, "mode:agent")
+        with (
+            patch.object(handlers, "_language_for", return_value="ru"),
+            patch.object(handlers.db, "set_mode"),
+            patch.object(handlers, "_github_linked", return_value=False),
+        ):
+            await handlers.cb_mode(cb, state)
+            assert state.current == handlers.Wait.prompt
+            assert state.data["mode"] == "agent"
+            assert state.data["agent_github_prompt"] is True
+            first_kb = cb.message.edits[-1][1]
+            assert "agent:github_link" in _callback_values(first_kb)
+            assert "agent:github_continue" in _callback_values(first_kb)
+            bot = OfferBot()
+            await handlers._dismiss_agent_github_offer(cb.message, state, bot)
+            assert state.data["agent_github_prompt"] is False
+            assert bot.edits[0]["message_id"] == 7001
+            assert "agent:github_link" not in _callback_values(bot.edits[0]["reply_markup"])
+            # A second explicit selection offers it again, as requested.
+            await handlers.cb_mode(cb, state)
+            assert len(cb.message.edits) == 2
+            assert "agent:github_link" in _callback_values(cb.message.edits[-1][1])
+
+        with (
+            patch.object(handlers, "_language_for", return_value="ru"),
+            patch.object(handlers.db, "set_mode"),
+            patch.object(handlers, "_github_linked", return_value=True),
+        ):
+            await handlers.cb_mode(cb, state)
+            assert "agent:github_link" not in _callback_values(cb.message.edits[-1][1])
+
+        link_state = _OfferState()
+        link_state.data["mode"] = "agent"
+        link_cb = _OfferCallback(990001, "agent:github_link")
+        with (
+            patch.object(handlers, "_language_for", return_value="ru"),
+            patch.object(handlers, "_github_linked", return_value=False),
+        ):
+            await handlers.cb_agent_github_link(link_cb, link_state)
+        assert link_state.current == handlers.ServiceToken.input
+        assert link_state.data["return_to_agent"] is True
+        buttons = [b for row in link_cb.message.edits[-1][1].inline_keyboard for b in row]
+        assert any(b.url == handlers.GITHUB_TOKEN_URL for b in buttons)
+        with (
+            patch.object(handlers, "_language_for", return_value="ru"),
+            patch.object(handlers.db, "set_mode"),
+        ):
+            await handlers.cb_agent_github_continue(link_cb, link_state)
+        assert link_state.current == handlers.Wait.prompt
+        assert link_state.data["mode"] == "agent"
+
+    asyncio.run(scenario())
+    source = inspect.getsource(handlers.on_prompt)
+    assert "agent.github_prompt" not in source
+    assert "agent:github_link" not in source, "normal Agent messages must not re-offer GitHub"
+    assert "_dismiss_agent_github_offer" in source
+
+
+def github_token_restores_agent():
+    """A verified PAT closes the input flow and resumes the originating Agent."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    async def scenario():
+        state = _OfferState()
+        state.current = handlers.ServiceToken.input
+        state.data = {
+            "service": "github", "return_to_agent": True, "mode": "agent",
+            "agent_github_prompt": True, "agent_github_prompt_message_id": 7001,
+        }
+        message = _OfferMessage(990002)
+        message.text = "test-token"
+        edits = []
+
+        async def edit_message_text(**kwargs):
+            edits.append(kwargs)
+
+        message.bot = SimpleNamespace(edit_message_text=edit_message_text)
+        response = SimpleNamespace(status_code=200, json=lambda: {"login": "octocat"})
+        with (
+            patch.object(handlers, "_language_for", return_value="ru"),
+            patch.object(handlers.httpx, "get", return_value=response),
+            patch.object(handlers.db_helpers, "set_user_setting") as save,
+            patch.object(handlers.db, "set_mode") as set_mode,
+        ):
+            await handlers.on_service_token(message, state)
+        save.assert_called_once_with(990002, "github_pat", "test-token")
+        set_mode.assert_called_once_with(990002, "agent")
+        assert state.current == handlers.Wait.prompt
+        assert state.data["mode"] == "agent"
+        assert state.data["agent_github_prompt"] is False
+        assert edits and edits[0]["message_id"] == 7001
+        assert "agent:github_link" not in _callback_values(edits[0]["reply_markup"])
+        assert message.deleted
+        answer = message.answers[-1][0]
+        assert "GitHub" in answer and "Агент" in answer
+        assert "test-token" not in answer
+
+    asyncio.run(scenario())
+
+    async def cancel_scenario():
+        state = _OfferState()
+        state.current = handlers.ServiceToken.input
+        state.data = {
+            "service": "github", "return_to_agent": True,
+            "agent_github_prompt": True, "agent_github_prompt_message_id": 7001,
+        }
+        message = _OfferMessage(990003)
+        edits = []
+
+        async def edit_message_text(**kwargs):
+            edits.append(kwargs)
+
+        message.bot = SimpleNamespace(edit_message_text=edit_message_text)
+        with (
+            patch.object(handlers, "_language_for", return_value="ru"),
+            patch.object(handlers.db, "get_user_language", return_value="ru"),
+            patch.object(handlers.db, "set_mode"),
+        ):
+            await handlers.cmd_cancel(message, state)
+        assert edits and edits[0]["message_id"] == 7001
+        assert state.current == handlers.Wait.prompt
+        assert state.data["mode"] == "agent"
+        assert state.data["agent_github_prompt"] is False
+
+    asyncio.run(cancel_scenario())
+
+
+def help_command_guide():
+    import commands
+    import inspect
+
+    assert "help" in [cmd.command for cmd in commands.make_commands("ru")]
+    assert "help" in [cmd.command for cmd in commands.make_commands("en")]
+    for language in ("ru", "en", "zh"):
+        guide = __import__("i18n").t("guide.text", language)
+        assert "/help" in guide and "GitHub" in guide
+        assert " آنجا" not in guide
+    assert "guide.text" in inspect.getsource(handlers.cmd_help)
+
+
+def miniapp_translucent_pill_ui():
+    page = asyncio.run(_page())
+    assert 'class="brand dynamic-island"' in page
+    assert "<span>Отправить</span>" in page
+    assert "border-radius:999px" in page
+    assert "rgba(18,20,26,.72)" in page
+    assert page.rfind(".brandtext{display:block}") > page.rfind(".brandtext{display:none}")
+    assert page.rfind("#chatbar button span{display:block}") > page.rfind("#chatbar button span{display:none}")
+
+
+def miniapp_chat_bubbles():
+    """User requests and ARMANI answers keep distinct bubble identities."""
+    user = webapp._message_html({"role": "user", "content": "Вопрос", "time": "12:00"})
+    assistant = webapp._message_html({"role": "assistant", "content": "Ответ", "time": "12:01"})
+    assert "msg user" in user and "msghead" in user
+    assert "msg assistant" in assistant and "msg-avatar" in assistant
+    assert "ARMANI AI" in assistant and "copyAnswer(this)" in assistant
+    assert 'font-family="Georgia, serif"' in assistant and ">A</text>" in assistant
+    assert ">AI</text>" not in assistant
+    assert "M8 6v36M40 6v36" in assistant
+    assert "M24 43 5 7h38L24 43Z" not in assistant
+    page = asyncio.run(_page())
+    assert 'font-family="Georgia, serif"' in page
+    assert "M24 43 5 7h38L24 43Z" not in page
+    assert "M12 3 3 20h18L12 3Z" not in page
+    assert "M8 6v36M40 6v36" in page
+    assert "#body .msg.user" in page and "#body .msg.assistant" in page
+    assert "#chatbar button{min-height:62px" in page
+    assert "#chatsnav{--nav:#fb923c" in page
+    assert "rgba(34,211,238,.16)" in page and "rgba(167,139,250,.20)" in page
+    assert "border-bottom-right-radius:7px" in page
+    assert "border-bottom-left-radius:7px" in page
+    assert "msg empty-state" in page
+
+
 ALL = [
     ("дроби-ТГ: инлайн без «</>» и LaTeX", frac_tg_symbolic),
     ("дроби-ТГ: ½ ¾ ⅓ и ¹²⁄₅", frac_tg_vulgar),
@@ -3187,7 +3803,7 @@ ALL = [
     ("инлайн-код не испорчен", code_inline_untouched),
     ("интент картинок (нарисуй кота)", image_intent),
     ("интент картинок: многострочное лого/ава", image_intent_multiline),
-    ("промпт: правило 8 честное, без «переключился»", prompt_rule8_honest),
+    ("промпт: без устаревшей подсказки выбирать режим", prompt_rule8_honest),
     ("личность бота + референс-аватар в картинках", bot_identity_in_image_pipeline),
     ("пул: фиксированные маршруты neon/carbon/flash", fixed_route_mapping),
     ("модель: Flash → DeepSeek V4.1 Flash 1214 на том же CheapToken ключе", deepseek_flash_1214_route),
@@ -3203,6 +3819,7 @@ ALL = [
     ("меню: Flash/Neon/Carbon + широкие кнопки", model_menu_labels_and_shape),
     ("меню: единый чат с авто-режимом и отдельным агентом", minimal_menu_and_commands),
     ("чат: авто-выбор текста, кода и картинки", unified_chat_auto_routing),
+    ("фото: «переделай фото» не отправляет в текстовый режим", photo_edit_chat_routing),
     ("TG: память удалена, управление только в мини-апе", telegram_memory_removed),
     ("профили: username/имя/ID и постраничный запрос", profile_storage_and_users_query),
     ("middleware: сохранение Telegram-профиля", profile_capture_middleware),
@@ -3238,7 +3855,7 @@ ALL = [
     ("картинка: фото с подписью/ожидание инструкции", photo_edit_routing),
     ("картинка: img2img-резерв + дословный текст", img2img_fallback),
     ("картинка: CheapToken schema + billing + edits", cheaptoken_image_request_schema),
-    ("картинка: Nano Banana 3 primary для tier/Agent + fallback", image_primary_tiers_and_fallback),
+    ("картинка: Cloudflare primary для tier/Agent + безопасный fallback", image_primary_tiers_and_fallback),
     ("картинка: итеративная правка (память контекста)", image_edit_continuity),
     ("ссылки: md→<a> + правило 9 прямых ссылок", md_links_and_direct_urls),
     ("инструменты: убрать фон → прозрачный PNG", imagetools_bg),
@@ -3259,6 +3876,9 @@ ALL = [
     ("share-страница: фото, без плейсхолдеров", share_page_ok),
     ("фото: битые/чужие pid → 404", photo_security),
     ("БД: id реплик и chat_messages_after", db_row_ids),
+    ("БД: возвращение пользователя восстанавливает существующий чат", returning_user_restores_existing_chat),
+    ("вход: /start и просмотр mini-app не создают чат", returning_user_entry_points_preserve_chat),
+    ("БД: явный новый чат и история без переключения", explicit_new_chat_and_targeted_history),
     ("метка «🗂 чат» в ленте", mirror_label_signature),
     ("маршруты фото зарегистрированы", photo_routes_registered),
     ("локализация: каталог RU/EN/ZH и меню", localization_catalog_and_menus),
@@ -3281,6 +3901,11 @@ ALL = [
     ("агент: retry остаётся на Terra", agent_retry_uses_same_fixed_route),
     ("агент: malformed response -> tool-free Terra final", agent_malformed_response_forced_final),
     ("провайдер: JSON и stream errors обёрнуты", provider_transport_errors_are_wrapped),
+    ("агент: optional GitHub offer и повтор при выборе", agent_github_offer_flow),
+    ("агент: GitHub токен восстанавливает режим", github_token_restores_agent),
+    ("команды: /help и инструкция пользователя", help_command_guide),
+    ("панель: прозрачность, pill-кнопки и Dynamic Island", miniapp_translucent_pill_ui),
+    ("мини-ап: отдельные пузыри запросов и ответов ARMANI", miniapp_chat_bubbles),
 ]
 
 

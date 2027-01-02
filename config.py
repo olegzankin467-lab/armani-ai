@@ -40,8 +40,8 @@ CHEAPTOKEN_FLASH_MODEL: str = os.getenv(
 CHEAPTOKEN_CARBON_MODEL: str = os.getenv(
     "CHEAPTOKEN_CARBON_MODEL", "grok-4.7"
 ).strip()
-# Image generation shares the existing CheapToken key and base URL. The old
-# IMAGE_* settings remain only as part of the legacy fallback cascade.
+# Legacy direct CheapToken image helper only. The active create_image cascade
+# uses Cloudflare FLUX.2 first and never calls this image model.
 CHEAPTOKEN_IMAGE_MODEL: str = os.getenv(
     "CHEAPTOKEN_IMAGE_MODEL", "nano-banana-3"
 ).strip()
@@ -121,7 +121,7 @@ TIER_BY_LEGACY: dict = {
     "qwen4-max": "carbon",
 }
 
-# --- Cloudflare Workers AI (FLUX.2) — legacy fallback для картинок ---
+# --- Cloudflare Workers AI (FLUX.2) — основной канал картинок ---
 # URL воркера целиком с эндпоинтом, например: https://my-image-proxy.user.workers.dev/ai/image
 CF_WORKER_URL: str = os.getenv("CF_WORKER_URL", "").strip()
 CF_READY: bool = bool(CF_WORKER_URL)

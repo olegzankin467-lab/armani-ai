@@ -17,7 +17,7 @@ a push as successful without it.
 | Neon | cheapdev | `qwen4-max` | `https://cheapdev.ru/v1` |
 | Carbon | CheapToken | `grok-4.7` | `https://cheaptoken.ru/v1` |
 | Agent (orchestrator only) | CheapToken | `gpt-6.1-terra` | `https://cheaptoken.ru/v1` |
-| Images (Flash/Neon/Carbon + Agent `draw_image`) | CheapToken | `nano-banana-3` | same existing key/base URL |
+| Images (Flash/Neon/Carbon + Agent `draw_image`) | Cloudflare Workers AI | `FLUX.2` | `CF_WORKER_URL` |
 
 - Carbon uses `grok-4.7` with `reasoning_effort="xhigh"` and at most eight
   previous messages in text, streaming, vision and image-direction requests.
@@ -28,10 +28,10 @@ a push as successful without it.
   Grok or Claude and has no fallback to another model or provider. Tool-free
   finalization stays on that same Terra route.
 - `provider_chain(tier)` returns exactly one configured text/vision route or an
-  empty list. Image generation has a separate explicit primary route for all
-  caller tiers and Agent; its legacy cascade is fallback only, not a hidden
-  text-provider fallback. A missing key/model/base never silently selects a
-  different text provider or model.
+  empty list. Image generation has a separate explicit Cloudflare FLUX.2 primary
+  route for all caller tiers and Agent; Alibaba and Pollinations are image-only
+  fallback, not a hidden text-provider fallback. A missing key/model/base never
+  silently selects a different text provider or model.
 - `healthy_chain` may retry the **same** fixed route after a cooldown. It must
   never turn a failure into a hidden provider/model failover.
 - Empty output, malformed output, blind vision output and transport failures
@@ -71,14 +71,17 @@ a push as successful without it.
   this accounting version are unknown and shows only new ledger records.
 - Reported tokens are `usage.total_tokens`, not a guaranteed provider balance
   deduction. Model multipliers can make the balance charge different; exact
-  provider balances must be checked in the provider cabinet. Image responses
-  additionally record CheapToken `billing` in the per-key/per-model ledger;
-  image units are not mixed into the legacy global text-token estimate.
-- Nano Banana 3 is the primary image model for Flash, Neon, Carbon and Agent
-  `draw_image`. Cloudflare, Alibaba and Pollinations remain legacy fallback.
-  A verified default generation returned `billing.images=1.33` and the key
-  ledger recorded `c=1,330,000`, `rate=1.33`; resolution and reference inputs
-  can change the charge. No cheaper-model quality equivalence is assumed.
+  provider balances must be checked in the provider cabinet. The legacy direct
+  CheapToken image helper records `billing` in the per-key/per-model ledger if
+  invoked explicitly; image units are not mixed into the legacy global
+  text-token estimate. The active Cloudflare cascade does not call that helper.
+- Cloudflare FLUX.2 is the primary image model for Flash, Neon, Carbon and Agent
+  `draw_image`, restored after the Nano Banana 3 consumption complaint. Alibaba
+  and Pollinations remain image-only fallback. Read-only key inspection found
+  `nano-banana-pro`, `nano-banana-3` and `gpt-image-2.6-sunburst`; the cheapest
+  available alternative was only about 6.5–6.56× cheaper by the public catalog,
+  not tens of times cheaper, so no alternative was selected and no paid probe
+  was run.
 
 ## 2. Media architecture and limits
 
@@ -120,9 +123,15 @@ a push as successful without it.
   start with **Completed → Result**; **Sources** is present only for real
   sources. The same format rule is injected for RU/EN/ZH chat, media executor
   and agent prompts.
-- The panel and share page use flat dark surfaces, clear sections, consistent
-  spacing and large touch targets. Aurora, glass blur, magnetic dodge and
-  chaotic decorative animation are forbidden.
+- The share page and non-mini-app panels use flat dark surfaces, clear sections,
+  consistent spacing and large touch targets. Aurora, magnetic dodge and chaotic
+  decorative animation are forbidden.
+- The authenticated mini-app chat may use **static translucent surfaces,
+  pill-shaped buttons/inputs and a compact translucent Dynamic Island** with the
+  ARMANI AI logo and name. Button and navigation labels must remain visible on
+  mobile. This explicitly supersedes the earlier blanket glass-blur prohibition
+  only for this static mini-app treatment; it does not permit aurora, initDodge,
+  magnetic or chaotic animated UI.
 - Panel inputs remain at least 16 px; `visualViewport`/`viewportStableHeight`
   and flex layout are required. The send row is not fixed. The answer-page copy
   button is in normal flow, not an overlay.
@@ -132,6 +141,31 @@ a push as successful without it.
 - Panel tokens and the per-user token cache share one TTL. Expired tokens are
   removed and a fresh token is issued. Telegram `initData` requires both a valid
   HMAC and a fresh `auth_date` (five minutes for the immediate launcher exchange).
+
+## 3A. Optional GitHub offer, `/help` and mini-app controls
+
+- Selecting **Agent** with no saved `github_pat` shows a non-blocking **Link
+  GitHub** offer. The FSM remains in `Wait.prompt` with `mode=agent`, so the next
+  ordinary message is an Agent task even if the user ignores the offer. Normal
+  Agent messages never re-offer the link; a new explicit Agent selection does.
+- The offer opens the existing PAT instructions and a button for the known
+  GitHub token-creation URL. A successful verification from this flow closes the
+  token input, restores `Wait.prompt`/`mode=agent`, and never exposes the PAT in
+  the answer. `/cancel` from this flow also restores Agent. `/services` retains
+  its original menu-return behavior.
+- `/help` is a base command in RU/EN/ZH and opens the localized user guide for
+  chat, Agent, optional GitHub, mini-app and commands. It does not create a chat.
+- Mini-app mobile CSS must not hide brand, navigation or chat-action labels.
+  The send button has a visible label; controls use pill radii and translucent
+  surfaces; the brand uses the compact Dynamic Island treatment. The mark is
+  only a serif **A** between vertical side bars — no triangle or separate AI
+  caption — while the ARMANI AI label stays in the Dynamic Island. Controls are
+  larger and heavier, and colored buttons use translucent fills rather than solid
+  saturated fills. The upper navigation uses a warm palette; the lower chat-action
+  bar uses a distinct cool palette.
+  Chat requests are right-aligned violet bubbles, while ARMANI answers are
+  left-aligned with an avatar and a distinct surface, including optimistic
+  messages while sending.
 
 ## 4. Memory, access and administration
 
@@ -166,7 +200,7 @@ a push as successful without it.
 | 26 | Wide model buttons and the manual Carbon password flow remain; do not restore old model multipliers or cascades. |
 | 27 | Removed `qwen3.8-*` IDs stay out of active requests; old provider/model lists are historical only. |
 | 28 | Memory UI and automatic-memory restrictions remain as described above. |
-| 29 | Flat panel redesign remains; the share page now follows the same no-aurora/no-glass rule. |
+| 29 | Flat panel redesign remains; the share page keeps the no-aurora/no-glass rule. The later static mini-app Dynamic Island/translucency request is covered separately and does not restore animated UI. |
 | 30 | Admin user listing, profile storage and access controls remain covered. |
 | 31 | Russian fallback, per-user localization and case-insensitive commands remain covered. |
 | 32 | Auto-memory is available to the current turn through a row reread. |
@@ -183,9 +217,10 @@ a push as successful without it.
 - `flash_photo_direct_vision`, `flash_vision_payload_controls` and
   `media_reader_routing` — Flash receives `image_url` and answers directly on
   DeepSeek; Neon and Carbon routes remain explicit.
-- `cheaptoken_image_request_schema` and `image_primary_tiers_and_fallback` —
-  generations/edits schema, image billing ledger, Nano Banana 3 primary routing
-  for all tiers/Agent and legacy fallback are covered hermetically.
+- `cheaptoken_image_request_schema` preserves the legacy direct-helper schema
+  hermetically, while `image_primary_tiers_and_fallback` verifies that the
+  active cascade uses Cloudflare for all tiers/Agent, never calls CheapToken,
+  preserves photo references and does not turn an edit into text-to-image.
 - `chat_empty_answer_is_error`, `vision_blind_is_error`,
   `vision_two_pass` — no hidden fallback; retry only the same fixed route.
 - `answer_format_contract_all_languages` — one disciplined format contract in
@@ -198,6 +233,12 @@ a push as successful without it.
   once per successful response.
 - `provider_transport_errors_are_wrapped` — invalid JSON and stream network
   failures become honest `ProviderError` instances.
+- `agent_github_offer_flow` — optional offer is per explicit Agent selection,
+  normal Agent messages do not repeat it, and the PAT flow can resume Agent.
+- `github_token_restores_agent` — verified PAT closes token input and restores
+  Agent without leaking the token; `help_command_guide` covers `/help` RU/EN/ZH.
+- `miniapp_translucent_pill_ui` — visible labels, translucent surfaces, pill
+  controls and the compact Dynamic Island remain in the rendered mobile page.
 - `model_usage_storage`, `api_usage_by_key_and_model`,
   `keys_report_by_key_and_model`, `keys_report_missing_key_and_history`,
   `keys_admin_feedback`, `stream_usage_recording` and
@@ -207,7 +248,7 @@ a push as successful without it.
 
 ## 7. Verification status
 
-The hermetic regression suite contains **103 tests** and is the deployment gate.
+The hermetic regression suite contains **112 tests** and is the deployment gate.
 Earlier live probes confirmed canonical CheapDev text/vision, CheapToken text,
 Carbon media reader and synthetic media preprocessing. The Carbon/Grok route,
 xhigh reasoning setting and eight-message history cap are covered synthetically.
@@ -216,15 +257,19 @@ retries disabled: text returned `CARBON_GROK_TEXT_OK` (232 reported total
 tokens), and a generated photo returned `PHOTO OK 42` (569 reported total
 tokens). Those results do not verify live `xhigh` behavior.
 
-The current image work added one explicit CheapToken `nano-banana-3` generation
-probe: HTTP 200, an image payload and `billing.images=1.33`; the key's read-only
-`/api/me` history recorded `c=1,330,000`, `rate=1.33`. This verifies endpoint
-availability and billing for that request, **not** visual quality equivalence or
-the complete Telegram pipeline. The new direct Flash photo route is covered by
-hermetic tests; its full real-Telegram/photo E2E and edit-endpoint behavior still
-require an authorized live check. A subsequent direct Flash `_vision_pool` probe
-with a synthetic digit image returned `7` and reported `total_tokens=2157`; this
-validates the new vision payload, not the complete Telegram pipeline.
+The earlier CheapToken `nano-banana-3` probe returned HTTP 200, an image payload
+and `billing.images=1.33`; the key's read-only `/api/me` history recorded
+`c=1,330,000`, `rate=1.33`. That was billing evidence, not visual-quality or
+full-Telegram verification. Read-only catalog inspection subsequently found only
+`nano-banana-pro`, `nano-banana-3` and `gpt-image-2.6-sunburst` enabled for the
+key; the cheapest available alternative was about 6.5–6.56× cheaper by the public
+catalog, not tens of times cheaper. The active generator was therefore restored
+to Cloudflare FLUX.2, and no new paid image/vision probe was performed. The
+direct Flash photo route remains covered by hermetic tests; full real-Telegram
+photo E2E and live edit-endpoint behavior still require an authorized check. A
+subsequent direct Flash `_vision_pool` probe with a synthetic digit image returned
+`7` and reported `total_tokens=2157`; this validates the payload, not the complete
+Telegram pipeline.
 
 The dedicated Terra agent route is CheapToken / `gpt-6.1-terra`. After the
 CheapDev env key returned HTTP 403, a controlled live smoke test using the env

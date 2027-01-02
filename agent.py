@@ -660,7 +660,7 @@ def _t_docs(args: dict) -> str:
 
 
 def _t_draw_image(args: dict) -> str:
-    """Agent image tool: Nano Banana 3 first, legacy generator only as fallback."""
+    """Agent image tool: Cloudflare FLUX.2 first, legacy generators as fallback."""
     prompt = (args.get("prompt") or "").strip()[:600]
     name = (args.get("name") or "image.jpg").strip()
     if not prompt:

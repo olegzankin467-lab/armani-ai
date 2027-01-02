@@ -1,8 +1,8 @@
 """Провайдеры нейросетей для ARMANI AI.
 
 Текст/код/фото-анализ: OpenAI-совместимый API (дешёвый ключ реселлера или прямой Alibaba).
-Картинки: CheapToken Nano Banana 3 как основной генератор; Cloudflare, Alibaba
-и Pollinations остаются только legacy fallback.
+Картинки: Cloudflare FLUX.2 как основной генератор; Alibaba и Pollinations
+остаются legacy fallback. CheapToken image helper не участвует в основном pipeline.
 Видео: прямой Alibaba (включается позже переменной VIDEO_ENABLED).
 """
 
@@ -299,11 +299,6 @@ _LOCALIZED_RULES = {
         "construction so the bot draws a horizontal bar with the numerator above and denominator "
         "below. NEVER write a fraction with a slash (forbidden: (a+b)/c, x/2), except Unicode "
         "fractions ½ ¼ ¾ and units such as km/h or kg/m³. Use '•' for list markers, not '*'.\n"
-        "8. The bot CAN draw (a separate image generator, 🖼 Image mode). If asked to draw/generate "
-        "an image, logo, or avatar, NEVER say 'I cannot generate images', invent Midjourney prompts, "
-        "or claim that you switched modes: you are a text model and do not change modes. Reply with "
-        "one honest sentence: '🖼 The image generator will draw this — choose 🖼 Image in the menu "
-        "and send the request again' (if the request is not about an image, answer normally).\n"
         "9. DIRECT LINKS: if the user asks for links, 'where to buy', or 'on Ozon/Wildberries/Ali', "
         "give a SEPARATE link for EVERY item/problem (at least Ozon), with a clear product label in "
         "the response language. Use only these deterministic search patterns: Ozon — "
@@ -339,10 +334,6 @@ _LOCALIZED_RULES = {
         "$…$、$$…$ 或 \\sqrt。分数：始终使用 \\frac{分子}{分母} 结构，让机器人绘制水平分数线，"
         "分子在上、分母在下。绝不使用斜杠写分数（禁止 (a+b)/c、x/2），例外是 ½ ¼ ¾ 等 Unicode 分数"
         "以及 km/h、kg/m³ 等单位。列表标记使用“•”，不要使用“*”。\n"
-        "8. 机器人能够绘制图像（独立图像生成器，🖼 图像模式）。如果用户要求绘制/生成图片、标志或头像，"
-        "绝不回答“我不能生成图像”、绝不编造 Midjourney 提示词、也绝不声称已经切换模式：你是文本模型，"
-        "不会改变模式。只用一句诚实的话回复：“🖼 这将由图像生成器绘制——请在菜单选择 🖼 图像并重新发送请求”"
-        "（如果请求与图像无关，则正常回答）。\n"
         "9. 直接链接：如果用户要求链接、“在哪里购买”或“在 Ozon/Wildberries/Ali”，必须为每一项/每个问题"
         "单独提供链接（至少 Ozon），商品标签使用回复语言。只允许以下确定性搜索模式：Ozon — "
         "https://www.ozon.ru/search/?text=<query+with+%20>；Wildberries — "
@@ -467,11 +458,6 @@ def _system(mode: str, memory: str, language: str | None = None) -> str:
         "горизонтальную черту, числитель сверху, знаменатель снизу. НИКОГДА не пиши дробь через слэш "
         "(запрещено (a+b)/c, x/2) — исключения только: юникод-доли ½ ¼ ¾ и единицы измерения (км/ч, кг/м³). "
         "Маркеры списков — «•», не «*».\n"
-        "8. Бот УМЕЕТ рисовать (отдельный генератор картинок, режим 🖼 Картинка). Если просят нарисовать/"
-        "сгенерировать картинку, лого, аватар — НИКОГДА не отвечай «я не могу генерировать изображения», "
-        "не сочиняй промптов для Midjourney и НЕ утверждай, что ты что-то переключила: ты текстовая модель "
-        "и режимы не меняешь. Ответь одной честной фразой: «🖼 Это нарисует генератор картинок — выбери режим "
-        "🖼 Картинка в меню и отправь запрос ещё раз» (если просьба не про картинку — отвечай как обычно).\n"
         "9. ПРЯМЫЕ ССЫЛКИ: если пользователь просит ссылки, «где купить», «на озон/вб/али» — на КАЖДУЮ "
         "позицию/проблему дай ОТДЕЛЬНУЮ ссылку (минимум Ozon), метка = понятное русское название товара. "
         "Только детерминированные поисковые схемы: Ozon — https://www.ozon.ru/search/?text=<запрос+через+%20>; "
@@ -1498,10 +1484,10 @@ def _extract_urls(data: dict) -> list[str]:
 
 
 # -------------------------------------------------------------------- картинка
-# Primary: CheapToken Nano Banana 3. Legacy fallback only:
-#   1) Cloudflare Workers AI (FLUX.2 klein -> dev; image-to-image через input_image_0)
-#   2) прямой ключ Alibaba (qwen-image), если задан IMAGE_API_KEY
-#   3) Pollinations Flux — бесплатный резерв (только text2image)
+# Primary: Cloudflare Workers AI (FLUX.2 klein -> dev; image-to-image через
+# input_image_0), как до перехода на Nano Banana 3. Legacy fallback only:
+#   1) прямой ключ Alibaba (qwen-image), если задан IMAGE_API_KEY
+#   2) Pollinations Flux — бесплатный резерв (img2img при наличии ref_url)
 
 def _shrink(image_bytes: bytes, max_side: int = 512) -> bytes:
     """Сжимает фото до max_side px JPEG (ограничение FLUX.2 на вход)."""
@@ -1802,36 +1788,25 @@ async def refine_image_prompt(prompt: str, history: list[dict], memory: str = ""
 
 async def create_image(prompt: str, ref_image: bytes | None = None,
                        ref_url: str | None = None, tier: str = "flash") -> tuple[bytes, str]:
-    """Generate an image with Nano Banana 3 first, legacy generators only as fallback.
+    """Generate/edit an image with the pre-Nano-Banana Cloudflare cascade.
 
-    ``tier`` identifies Flash, Neon, Carbon or Agent at the call site. All four
-    use the same existing CheapToken key and image model; it does not alter the
-    fixed text routes. ``ref_image`` enables image editing, while ``ref_url`` is
-    retained for the legacy Pollinations image-to-image fallback.
+    Cloudflare FLUX.2 is primary for both text-to-image and image-to-image.
+    ``tier`` remains in the signature for Telegram, mini-app and Agent callers,
+    but the image route does not consume or switch the fixed text-tier models.
+    A real photo reference is never silently replaced by a text-to-image result.
     """
     errors: list[str] = []
 
-    # 1) Primary: CheapToken Nano Banana 3 (text-to-image and image editing).
-    try:
-        image = await _cheaptoken_image(
-            prompt, ref_image=ref_image, ref_url=ref_url, tier=tier,
-        )
-        if image:
-            return image, _image_model_label(config.CHEAPTOKEN_IMAGE_MODEL)
-    except Exception as e:
-        errors.append(f"CheapToken: {e}")
-        logging.warning("CheapToken Nano Banana 3 упал (tier=%s): %s", tier, e)
-
-    # 2) Legacy fallback: Cloudflare Workers AI — FLUX.2.
+    # 1) Primary: Cloudflare Workers AI — FLUX.2 (text-to-image and editing).
     if config.CF_READY:
         try:
             return await _cf_image(prompt, 1024, 1024, ref_image), "FLUX.2"
         except ProviderError as e:
             errors.append(f"CF: {e}")
-            logging.warning("reserve image channel CF failed: %s", e)
+            logging.warning("primary image channel CF failed: %s", e)
 
-    # 3) Legacy fallback: direct Alibaba qwen-image (text-to-image only).
-    if ref_image is None:
+    # 2) Legacy fallback: direct Alibaba qwen-image (text-to-image only).
+    if ref_image is None and not ref_url:
         try:
             image = await _alibaba_image(prompt)
             if image:
@@ -1840,12 +1815,15 @@ async def create_image(prompt: str, ref_image: bytes | None = None,
             errors.append(f"Alibaba: {e}")
             logging.warning("reserve image channel Alibaba failed: %s", e)
 
-    # 4) Legacy free fallback: Pollinations Flux, preserving img2img when a
+    # 3) Legacy free fallback: Pollinations Flux, preserving img2img when a
     #    public reference URL is available.
     if ref_url:
         logging.warning("image fallbacks %s → Pollinations img2img", errors or "none")
         image = await download_image(_pollinations_url(prompt, image_url=ref_url))
         return image, "Flux"
+    if ref_image is not None:
+        # Never answer a photo edit with an unrelated text-to-image generation.
+        raise ProviderError("image editing fallbacks exhausted")
     logging.warning("image fallbacks %s → Pollinations t2i (no reference)", errors or "none")
     image = await download_image(_pollinations_url(prompt))
     return image, "Flux"

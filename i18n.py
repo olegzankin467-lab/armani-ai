@@ -1151,6 +1151,109 @@ _TRANSLATIONS.update({
 
 
 _TRANSLATIONS.update({
+    "agent.github_prompt": (
+        "🤖 <b>Агент готов к работе</b>\n\n"
+        "GitHub не привязан. Он нужен только для репозиториев, файлов и коммитов.\n\n"
+        "Можно просто написать задачу — агент выполнит её без GitHub, и подсказка не будет повторяться во время этого сеанса. "
+        "Если GitHub нужен, нажми кнопку ниже. При следующем выборе «Агента» предложение появится снова.",
+        "🤖 <b>Agent is ready</b>\n\n"
+        "GitHub is not linked. It is only needed for repositories, files and commits.\n\n"
+        "You can simply send a task — the Agent will do it without GitHub, and this hint will not repeat during this session. "
+        "If you need GitHub, tap the button below. The offer appears again the next time you select Agent.",
+        "🤖 <b>智能体已就绪</b>\n\n"
+        "GitHub 尚未连接，仅用于仓库、文件和提交。\n\n"
+        "你可以直接发送任务——智能体无需 GitHub 也能完成，本次会话不会重复此提示。\n"
+        "如需使用 GitHub，请点击下方按钮。下次选择“智能体”时会再次显示。",
+    ),
+    "agent.github_link": (
+        "🐙 Привязать GitHub", "🐙 Link GitHub", "🐙 连接 GitHub",
+    ),
+    "agent.github_continue": (
+        "👉 Продолжить без GitHub", "👉 Continue without GitHub", "👉 不使用 GitHub 继续",
+    ),
+    "agent.github_ready": (
+        "✓ Поля токена закрыты. GitHub привязан, режим «Агент» снова активен — можно написать задачу.",
+        "✓ Token fields are closed. GitHub is linked and Agent is active again — you can send a task.",
+        "✓ 令牌输入框已关闭。GitHub 已连接，智能体已恢复——现在可以发送任务。",
+    ),
+    "agent.github_already_linked": (
+        "GitHub уже привязан.", "GitHub is already linked.", "GitHub 已连接。",
+    ),
+    "agent.github_cancelled": (
+        "Привязка отменена. Режим «Агент» снова активен; GitHub можно не привязывать.",
+        "Linking cancelled. Agent is active again; you can continue without GitHub.",
+        "已取消连接。智能体已恢复，可以不使用 GitHub 继续。",
+    ),
+    "service.github_open": (
+        "🐙 Открыть GitHub для токена", "🐙 Open GitHub to create a token", "🐙 打开 GitHub 创建令牌",
+    ),
+    "command.help": (
+        "Как пользоваться", "How to use", "如何使用",
+    ),
+    "guide.text": (
+        "📖 <b>Как пользоваться ARMANI AI</b>\n\n"
+        "<b>1. Обычный чат</b>\n"
+        "Нажми «💬 Чат» или просто напиши запрос — бот сам выберет текст, код или картинку.\n"
+        "• «Новый чат» — начать новый диалог.\n"
+        "• Фото + описание изменения — правка изображения.\n"
+        "• <code>/files</code> — файлы агента, <code>/export</code> — экспорт чата.\n\n"
+        "<b>2. Агент</b>\n"
+        "Выбери «🤖 Агент». Он сам планирует шаги, пишет код, ищет в интернете и ведёт заметки.\n"
+        "GitHub нужен только для репозиториев, файлов и коммитов. Если он не привязан, появится кнопка «Привязать GitHub».\n"
+        "Можно не нажимать её и просто написать задачу — агент работает без GitHub. Подсказка не повторяется во время этого сеанса; "
+        "при следующем выборе «Агента» она появится снова.\n\n"
+        "<b>3. Привязка GitHub</b>\n"
+        "Нажми «Привязать GitHub» → открой ссылку на создание токена → выбери доступ <code>repo</code> → <b>Generate token</b> → "
+        "отправь токен следующим сообщением. После проверки бот покажет аккаунт и вернёт режим агента. <code>/cancel</code> — отмена.\n\n"
+        "<b>4. Мини-приложение</b>\n"
+        "Открой его кнопкой из закреплённого сообщения ARMANI AI. Там чаты, память, файлы и сервисы. "
+        "Ключи вводятся только в личном чате бота.\n\n"
+        "<b>5. Команды</b>\n"
+        "<code>/start</code> — меню; <code>/new</code> — новый чат; <code>/services</code> — сервисы; "
+        "<code>/language</code> — язык; <code>/cancel</code> — отмена; <code>/help</code> — эта инструкция.",
+        "📖 <b>How to use ARMANI AI</b>\n\n"
+        "<b>1. Regular chat</b>\n"
+        "Tap “💬 Chat” or simply write a request — the bot chooses text, code or an image itself.\n"
+        "• “New chat” starts a new dialogue.\n"
+        "• A photo plus an edit instruction edits the image.\n"
+        "• <code>/files</code> — agent files; <code>/export</code> — export the chat.\n\n"
+        "<b>2. Agent</b>\n"
+        "Select “🤖 Agent”. It plans steps, writes code, searches the web and keeps notes.\n"
+        "GitHub is only needed for repositories, files and commits. If it is not linked, a “Link GitHub” button appears.\n"
+        "You can ignore it and simply send a task — Agent works without GitHub. The hint does not repeat during this session; "
+        "it appears again the next time you select Agent.\n\n"
+        "<b>3. Link GitHub</b>\n"
+        "Tap “Link GitHub” → open the token-creation link → choose <code>repo</code> access → <b>Generate token</b> → "
+        "send the token in your next message. After verification the bot shows the account and restores Agent. <code>/cancel</code> cancels.\n\n"
+        "<b>4. Mini-app</b>\n"
+        "Open it with the button in the pinned ARMANI AI message. Chats, memory, files and services are there. "
+        "Keys are entered only in the bot’s private chat.\n\n"
+        "<b>5. Commands</b>\n"
+        "<code>/start</code> — menu; <code>/new</code> — new chat; <code>/services</code> — services; "
+        "<code>/language</code> — language; <code>/cancel</code> — cancel; <code>/help</code> — this guide.",
+        "📖 <b>如何使用 ARMANI AI</b>\n\n"
+        "<b>1. 普通聊天</b>\n"
+        "点击“💬 聊天”或直接发送请求——机器人会自动选择文本、代码或图片。\n"
+        "• “新聊天”开始新的对话。\n"
+        "• 照片加修改说明即可编辑图片。\n"
+        "• <code>/files</code> 查看代理文件，<code>/export</code> 导出聊天。\n\n"
+        "<b>2. 智能体</b>\n"
+        "选择“🤖 智能体”。它会规划步骤、编写代码、搜索网络并记录笔记。\n"
+        "GitHub 仅用于仓库、文件和提交。未连接时会显示“连接 GitHub”按钮。\n"
+        "你可以忽略按钮并直接发送任务——智能体无需 GitHub 也能工作。本次会话不会重复提示；下次选择“智能体”时会再次显示。\n\n"
+        "<b>3. 连接 GitHub</b>\n"
+        "点击“连接 GitHub”→打开令牌创建链接→选择 <code>repo</code> 权限→<b>Generate token</b>→"
+        "在下一条消息中发送令牌。验证后机器人会显示账户并恢复智能体。<code>/cancel</code> 可取消。\n\n"
+        "<b>4. 小程序</b>\n"
+        "通过置顶的 ARMANI AI 消息中的按钮打开。在这里聊天、记忆、文件和服务。密钥只在机器人私聊中输入。\n\n"
+        "<b>5. 命令</b>\n"
+        "<code>/start</code> 主菜单；<code>/new</code> 新聊天；<code>/services</code> 服务；"
+        "<code>/language</code> 语言；<code>/cancel</code> 取消；<code>/help</code> 本指南。",
+    ),
+})
+
+
+_TRANSLATIONS.update({
     "command.start": ("Запуск / главное меню", "Start / main menu", "启动 / 主菜单"),
     "command.new": ("Новый чат", "New chat", "新聊天"),
     "command.cancel": ("Отменить действие", "Cancel action", "取消操作"),

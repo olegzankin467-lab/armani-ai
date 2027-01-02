@@ -11,7 +11,7 @@ import i18n
 
 
 BASE_COMMANDS = (
-    "start", "new", "files", "export", "language", "services",
+    "start", "help", "new", "files", "export", "language", "services",
 )
 ADMIN_COMMANDS = (
     "stats", "users", "tokens", "apis", "keys", "tiers", "sys", "invite",

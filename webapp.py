@@ -46,6 +46,16 @@ BACK_SVG = (
     'aria-hidden="true" focusable="false"><path d="m15 18-6-6 6-6"/></svg>'
 )
 
+# The ARMANI mark is a serif A between vertical side bars. The brand label
+# remains separately in the Dynamic Island header; no triangle or AI caption.
+ARMANI_LOGO_SVG = (
+    '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true" focusable="false">'
+    '<path d="M8 6v36M40 6v36" stroke="#a78bfa" stroke-width="2.4" stroke-linecap="round"/>'
+    '<text x="24" y="35" text-anchor="middle" fill="#a78bfa" '
+    'font-family="Georgia, serif" font-size="30" font-weight="700">A</text>'
+    '</svg>'
+)
+
 
 # Shared by the full-answer, chat, and public-reading pages.  Keeping the raw
 # answer in a hidden textarea avoids copying UI labels or code-language bars.
@@ -118,6 +128,7 @@ def _render_i18n(template: str, language: str | None = None, **values) -> str:
     rendered = rendered.replace("__COPY_JS__", COPY_JS)
     rendered = rendered.replace("__COPY_SVG__", COPY_SVG)
     rendered = rendered.replace("__BACK_SVG__", BACK_SVG)
+    rendered = rendered.replace("__ARMANI_LOGO__", ARMANI_LOGO_SVG)
     for key, value in values.items():
         rendered = rendered.replace("__" + key + "__", str(value))
     return rendered
@@ -282,10 +293,22 @@ def _answer_html(answer: str) -> str:
 
 
 def _message_html(m, photo_base: str = "", *, copy_answer: bool = True) -> str:
-    """Render one history message with optional full-answer and code copying."""
+    """Render a chat bubble with a distinct user/ARMANI visual identity."""
     is_user = m["role"] == "user"
     who = _tr("chat.user") if is_user else "ARMANI AI"
-    cls = "msg user" if is_user else "msg"
+    time = html.escape(m["time"])
+    if is_user:
+        cls = "msg user"
+        head = (
+            f"<div class='msghead'><span class='who'>{who}</span>"
+            f"<span class='time'>{time}</span></div>"
+        )
+    else:
+        cls = "msg assistant"
+        head = (
+            f"<div class='msghead'><span class='msg-avatar' aria-hidden='true'>{ARMANI_LOGO_SVG}</span>"
+            f"<span class='who'>{who}</span><span class='time'>{time}</span></div>"
+        )
     inner = html.escape(m["content"]) if is_user else _answer_html(m["content"])
     if photo_base:
         inner = photos.render_photos(inner, photo_base)
@@ -293,9 +316,8 @@ def _message_html(m, photo_base: str = "", *, copy_answer: bool = True) -> str:
     source = "" if is_user else _answer_source(m["content"])
     action = _copy_button(_tr("answer.copy_all"), "copyAnswer(this)", "answer-copy") if not is_user else ""
     return (
-        f"<div class='{cls}'><div class='who'>{who}</div>"
+        f"<div class='{cls}'>{head}"
         f"<div class='txt'>{inner}</div>"
-        f"<div class='time'>{html.escape(m['time'])}</div>"
         f"{action}{source}</div>"
     )
 
@@ -316,7 +338,7 @@ button:focus-visible,a:focus-visible{outline:2px solid var(--text);outline-offse
 .hdr{display:flex;align-items:center;gap:10px;margin-bottom:18px}
 .backbtn{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:8px 10px;border:1px solid var(--line);border-radius:16px;background:var(--surface);color:var(--muted);font-size:13px;font-weight:700}.backbtn svg{width:19px;height:19px}.backbtn:active{background:var(--surface2);color:var(--text)}
 .logo{width:34px;height:34px;border:1px solid var(--line);border-radius:10px;display:grid;place-items:center;color:var(--text);background:var(--surface)}
-.logo svg{width:21px;height:21px}
+.logo svg{width:21px;height:auto}
 .brand{font-weight:750;font-size:14px;letter-spacing:.14em}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:16px}
 .lbl{font-size:11px;letter-spacing:.12em;color:var(--muted);text-transform:uppercase;margin-bottom:7px}
@@ -357,7 +379,7 @@ body{background-image:radial-gradient(700px 360px at 100% 0%,rgba(167,139,250,.0
 .big:active{background:var(--violet);color:var(--violet-text)}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
 </style></head><body><main class="page">
-<div class="hdr"><button type="button" class="backbtn" onclick="goBack()" aria-label="__H_nav.back__">__BACK_SVG__<span>__H_nav.back__</span></button><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg></div><div class="brand">ARMANI AI</div></div>
+<div class="hdr"><button type="button" class="backbtn" onclick="goBack()" aria-label="__H_nav.back__">__BACK_SVG__<span>__H_nav.back__</span></button><div class="logo">__ARMANI_LOGO__</div><div class="brand">ARMANI AI</div></div>
 <div class="card"><div class="lbl">__H_answer.request__</div><div class="txt">__REQUEST__</div></div>
 <div class="lbl">__H_answer.answer__</div>
 <div id="answer">__ANSWER__</div>
@@ -565,7 +587,7 @@ async def chat_page(request: web.Request) -> web.Response:
         return web.Response(text=_tr("mini.not_found"), status=404)
     msgs = db.chat_messages(chat["id"], limit=100)
     blocks = [_message_html(m, f"/chat/{token}") for m in msgs]
-    body = "".join(blocks) or f"<div class='msg'><div class='txt'>{_tr('chat.empty')}</div></div>"
+    body = "".join(blocks) or f"<div class='msg empty-state'><div class='txt'>{_tr('chat.empty')}</div></div>"
     page = _render_i18n(
         SHARE_PAGE, TITLE=html.escape(chat["title"]), BODY=body
     )
@@ -626,7 +648,7 @@ def _chats_body(uid: int, view_id: int | None = None, token: str = "") -> tuple[
         _message_html(m, f"/chats/{token}" if token else "")
         for m in msgs
     ]
-    body = "".join(blocks) or f"<div class='msg'><div class='txt'>{_tr('chat.empty')}</div></div>"
+    body = "".join(blocks) or f"<div class='msg empty-state'><div class='txt'>{_tr('chat.empty')}</div></div>"
     last_id = max((m.get("id") or 0 for m in msgs), default=0)
     return "".join(tabs), body, int(view_id), int(current), int(last_id)
 
@@ -693,9 +715,9 @@ LAUNCHER = """<!doctype html>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
 :root{color-scheme:dark;--bg:#121316;--surface:#1b1d21;--line:#35383e;--text:#f1f1f2;--muted:#a8aab0}
-*{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font:15px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;min-height:100dvh;padding:calc(24px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom))}.loader{text-align:center;max-width:360px;width:100%}.logo{width:58px;height:58px;border:1px solid var(--line);border-radius:17px;background:var(--surface);color:var(--text);display:grid;place-items:center;margin:0 auto 18px}.logo svg{width:31px;height:31px}h1{font-size:21px;margin-bottom:8px;letter-spacing:.08em}#st{color:var(--muted);line-height:1.5}.sub{color:var(--muted);font-size:12px;margin-top:14px;opacity:.75}@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--line:#d2d2d2;--text:#151515;--muted:#606060}}
+*{box-sizing:border-box;margin:0;padding:0}body{background:var(--bg);color:var(--text);font:15px -apple-system,'Segoe UI',Roboto,Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;min-height:100dvh;padding:calc(24px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom))}.loader{text-align:center;max-width:360px;width:100%}.logo{width:58px;height:58px;border:1px solid var(--line);border-radius:17px;background:var(--surface);color:var(--text);display:grid;place-items:center;margin:0 auto 18px}.logo svg{width:31px;height:auto}h1{font-size:21px;margin-bottom:8px;letter-spacing:.08em}#st{color:var(--muted);line-height:1.5}.sub{color:var(--muted);font-size:12px;margin-top:14px;opacity:.75}@media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#fff;--surface:#f5f5f5;--line:#d2d2d2;--text:#151515;--muted:#606060}}
 </style></head><body><main class="loader">
-<div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg></div>
+<div class="logo">__ARMANI_LOGO__</div>
 <h1>ARMANI AI</h1><div id="st" role="status" aria-live="polite">__H_mini.opening__</div><div class="sub">__H_mini.subtitle__</div>
 </main>
 <script>
@@ -997,7 +1019,7 @@ async def chats_messages(request: web.Request) -> web.Response:
         _message_html(m, f"/chats/{request.match_info['token']}")
         for m in messages
     ]
-    body = "".join(blocks) or f"<div class='msg'><div class='txt'>{_tr('chat.empty')}</div></div>"
+    body = "".join(blocks) or f"<div class='msg empty-state'><div class='txt'>{_tr('chat.empty')}</div></div>"
     last_id = max((m.get("id") or 0 for m in messages), default=0)
     return web.json_response({"html": body, "title": chat["title"], "last_id": last_id})
 
@@ -1024,7 +1046,7 @@ CHAT_PAGE = CHATS_PAGE = """<!doctype html>
 <title>ARMANI AI — __H_nav.chats__</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{color-scheme:dark;--bg:#08090c;--surface:#12141a;--surface2:#191c24;--line:#2b303b;--text:#f5f5f7;--muted:#a7adba;--accent:#a78bfa;--accent2:#c4b5fd;--accent-text:#171020;--danger:#fb7185;--blue:#60a5fa;--blue-text:#07182c;--blue-soft:rgba(96,165,250,.13);--green:#34d399;--green-text:#052b1d;--green-soft:rgba(52,211,153,.13);--yellow:#fbbf24;--yellow-text:#2a1b02;--yellow-soft:rgba(251,191,36,.13);--orange:#fb923c;--orange-text:#2b1303;--orange-soft:rgba(251,146,60,.13);--violet:#a78bfa;--violet-text:#1b1030;--violet-soft:rgba(167,139,250,.14)}
+:root{color-scheme:dark;--bg:#08090c;--surface:rgba(18,20,26,.72);--surface2:rgba(25,28,36,.64);--line:rgba(255,255,255,.14);--text:#f5f5f7;--muted:#a7adba;--accent:#a78bfa;--accent2:#c4b5fd;--accent-text:#171020;--danger:#fb7185;--blue:#60a5fa;--blue-text:#07182c;--blue-soft:rgba(96,165,250,.13);--green:#34d399;--green-text:#052b1d;--green-soft:rgba(52,211,153,.13);--yellow:#fbbf24;--yellow-text:#2a1b02;--yellow-soft:rgba(251,191,36,.13);--orange:#fb923c;--orange-text:#2b1303;--orange-soft:rgba(251,146,60,.13);--violet:#a78bfa;--violet-text:#1b1030;--violet-soft:rgba(167,139,250,.14)}
 *{box-sizing:border-box;margin:0;padding:0}
 [hidden]{display:none!important}
 html,body{height:100%;background:var(--bg)}
@@ -1037,7 +1059,7 @@ svg{display:block;width:22px;height:22px;flex:0 0 auto}
 #appbar{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:calc(10px + env(safe-area-inset-top)) 12px 9px;background:var(--bg);border-bottom:1px solid var(--line);z-index:5}
 .brand{display:flex;align-items:center;gap:9px;min-width:0}
 .logo{width:36px;height:36px;border:1px solid var(--line);border-radius:11px;background:var(--surface);color:var(--text);display:grid;place-items:center;flex:0 0 auto}
-.logo svg{width:21px;height:21px}
+.logo svg{width:21px;height:auto}
 .brandtext{min-width:0}.brandtext h1{font-size:14px;line-height:1.2;letter-spacing:.05em;white-space:nowrap}.brandtext span{display:block;color:var(--muted);font-size:11px;margin-top:3px;white-space:nowrap}
 .nav{display:flex;gap:5px;flex:0 0 auto}.navbtn{min-height:44px;min-width:44px;padding:0 9px;border:1px solid var(--line);border-radius:13px;background:var(--surface);color:var(--muted);display:inline-flex;align-items:center;justify-content:center;gap:6px;font-weight:700;font-size:11px}.navbtn.active{background:var(--accent);color:var(--accent-text);border-color:var(--accent)}.navbtn svg{width:19px;height:19px}
 .panelback{display:flex;align-items:center;gap:7px;width:max-content;max-width:100%;min-height:44px;margin:0 auto 12px;padding:8px 12px;border:1px solid var(--line);border-radius:16px;background:var(--surface);color:var(--muted);font-size:13px;font-weight:700}.panelback svg{width:19px;height:19px}.panelback:active{background:var(--surface2);color:var(--text)}
@@ -1064,11 +1086,11 @@ body{background-image:radial-gradient(900px 420px at 12% -10%,rgba(96,165,250,.1
 #appbar,#sendrow{background:rgba(8,9,12,.94);backdrop-filter:blur(16px)}
 .logo{color:var(--violet);background:var(--violet-soft);border-color:rgba(167,139,250,.35)}
 .navbtn{color:var(--nav,var(--muted));background:var(--nav-soft,var(--surface));border-color:var(--nav-line,var(--line));transition:transform .16s ease,background .16s ease,color .16s ease}
-#chatsnav{--nav:var(--blue);--nav-text:var(--blue-text);--nav-soft:var(--blue-soft);--nav-line:rgba(96,165,250,.32)}
-#servicesnav{--nav:var(--orange);--nav-text:var(--orange-text);--nav-soft:var(--orange-soft);--nav-line:rgba(251,146,60,.32)}
-#filesnav{--nav:var(--green);--nav-text:var(--green-text);--nav-soft:var(--green-soft);--nav-line:rgba(52,211,153,.32)}
-#memorynav{--nav:var(--violet);--nav-text:var(--violet-text);--nav-soft:var(--violet-soft);--nav-line:rgba(167,139,250,.32)}
-#langurenav{--nav:var(--yellow);--nav-text:var(--yellow-text);--nav-soft:var(--yellow-soft);--nav-line:rgba(251,191,36,.32)}
+#chatsnav{--nav:#fb923c;--nav-text:#2b1303;--nav-soft:rgba(251,146,60,.16);--nav-line:rgba(251,146,60,.48)}
+#servicesnav{--nav:#fbbf24;--nav-text:#2a1b02;--nav-soft:rgba(251,191,36,.16);--nav-line:rgba(251,191,36,.48)}
+#filesnav{--nav:#f472b6;--nav-text:#2a0718;--nav-soft:rgba(244,114,182,.16);--nav-line:rgba(244,114,182,.48)}
+#memorynav{--nav:#fb7185;--nav-text:#2b0710;--nav-soft:rgba(251,113,133,.16);--nav-line:rgba(251,113,133,.48)}
+#langurenav{--nav:#facc15;--nav-text:#2a2002;--nav-soft:rgba(250,204,21,.16);--nav-line:rgba(250,204,21,.48)}
 .navbtn.active{background:var(--nav);color:var(--nav-text);border-color:var(--nav)}
 .navbtn:active,.tab:active,#chatbar button:active,.widebtn:active{transform:translateY(1px)}
 .panelback{color:var(--blue);background:var(--blue-soft);border-color:rgba(96,165,250,.30)}
@@ -1108,9 +1130,124 @@ body{background-image:radial-gradient(900px 420px at 12% -10%,rgba(96,165,250,.1
 #modalbtns #modalok{background:var(--blue);color:var(--blue-text);border-color:var(--blue)}
 #toast{background:#1b1d26;border-color:rgba(167,139,250,.35)}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+/* Compact translucent mini-app controls: labels stay visible on small screens. */
+#appbar{background:rgba(8,9,12,.58);border:1px solid rgba(255,255,255,.10);border-radius:28px;margin:8px 10px 0;padding:8px 10px;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
+#sendrow{background:rgba(8,9,12,.62);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
+.brand.dynamic-island{width:max-content;max-width:100%;padding:4px 11px 4px 4px;border:1px solid rgba(167,139,250,.28);border-radius:999px;background:rgba(18,20,26,.62);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px)}
+.dynamic-island .logo{width:32px;height:32px;border:0;border-radius:0;background:transparent;color:var(--violet)}
+.dynamic-island .logo svg{width:30px;height:auto}
+.dynamic-island .brandtext h1{font-size:13px}
+.dynamic-island .brandtext span{font-size:10px;margin-top:1px}
+.brandtext{display:block}
+.navbtn span{display:inline}
+#chatbar button span{display:block}
+.navbtn,.tab,#switch,#chatbar button,#sendinput,#sendbtn,.panelback,.memoryactions button,.widebtn,.copybtn,#modalinput,#modalbtns button,#memoryinput{border-radius:999px}
+#sendinput,#memoryinput,#modalinput{background:rgba(13,15,20,.72)}
+#sendbtn{flex:0 0 auto;width:auto;min-width:58px;height:58px;padding:0 16px;display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:999px}
+#sendbtn span{display:inline;font-size:12px;font-weight:750}
+@media(max-width:699px){
+  #appbar{flex-wrap:wrap;gap:7px;margin:7px 8px 0;padding:7px 8px;border-radius:24px}
+  .brand.dynamic-island{width:max-content;max-width:100%;margin:0 auto}
+  .dynamic-island .brandtext span{display:none}
+  .nav{width:100%;overflow-x:auto;justify-content:flex-start;scrollbar-width:none;padding-bottom:2px}
+  .nav::-webkit-scrollbar{display:none}
+  .navbtn{width:auto;min-width:44px;padding:0 10px;min-height:40px}
+  .navbtn span{display:inline;font-size:10px}
+  #chatbar{gap:6px}
+  #chatbar button{min-height:54px;padding:6px 2px;font-size:9px;border-radius:999px}
+  #chatbar button span{display:block;line-height:1.1}
+  #sendrow{gap:7px;padding-left:10px;padding-right:10px}
+  #sendinput{min-height:54px;padding:11px 14px;border-radius:999px}
+  #sendbtn{min-width:54px;height:54px;padding:0 12px}
+  #sendbtn span{font-size:11px}
+}
+/* Conversation bubbles: requests and ARMANI answers have different identities. */
+#body{padding-top:12px;padding-bottom:18px}
+#body .msg{
+  width:fit-content;max-width:86%;margin:0 0 14px;padding:11px 14px 12px;
+  border-radius:22px;box-shadow:0 8px 24px rgba(0,0,0,.16);
+}
+#body .msg.user{
+  max-width:82%;margin-left:auto;margin-right:0;
+  background:linear-gradient(135deg,rgba(167,139,250,.30),rgba(96,165,250,.16)),rgba(25,28,36,.86);
+  border:1px solid rgba(167,139,250,.52);border-bottom-right-radius:7px;
+}
+#body .msg.assistant{
+  max-width:90%;margin-left:0;margin-right:auto;
+  background:linear-gradient(135deg,rgba(52,211,153,.075),rgba(18,20,26,.84));
+  border:1px solid rgba(167,139,250,.25);border-bottom-left-radius:7px;
+}
+#body .msghead{display:flex;align-items:center;gap:7px;min-height:26px;margin-bottom:7px}
+#body .msghead .who{margin:0;font-size:10px;font-weight:800;letter-spacing:.09em}
+#body .msg.user .msghead{justify-content:flex-end}
+#body .msg.user .msghead .who{color:#e9e2ff}
+#body .msg.assistant .msghead .who{color:var(--accent2)}
+#body .msghead .time{margin:0 0 0 auto;font-size:10px;line-height:1;white-space:nowrap}
+#body .msg.user .msghead .time{margin-left:8px;margin-right:0}
+#body .msg-avatar{
+  width:28px;height:28px;display:grid;place-items:center;flex:0 0 auto;
+  background:transparent;color:var(--violet);box-shadow:none;
+}
+#body .msg-avatar svg{width:100%;height:auto}
+#body .msg .txt{min-width:0}
+#body .msg.user .txt{color:#fff;font-weight:550}
+#body .msg.assistant .txt{color:var(--text);line-height:1.62}
+#body .msg.empty-state{
+  width:100%;max-width:none;margin:8px auto 14px;padding:18px 14px;text-align:center;
+  background:rgba(18,20,26,.32);border:1px dashed rgba(255,255,255,.14);
+  border-radius:18px;box-shadow:none;color:var(--muted);
+}
+#body .msg.empty-state .txt{color:var(--muted)}
+@media(max-width:699px){
+  #body{padding-left:10px;padding-right:10px}
+  #body .msg{max-width:92%;padding:10px 12px 11px;border-radius:20px}
+  #body .msg.user{max-width:88%}
+  #body .msg.assistant{max-width:94%}
+  #body .msghead{gap:6px}
+  #body .msg-avatar{width:24px;height:24px}
+}
+/* Larger touch targets, heavier type and translucent colour controls. */
+body{font-weight:600}
+button,input,textarea{font-weight:700}
+.brandtext h1{font-size:15px;font-weight:800}
+.brandtext span{font-size:11px;font-weight:600}
+.navbtn{min-height:46px;padding:0 11px;font-size:12px;font-weight:800}
+.navbtn svg{width:20px;height:20px}
+.tab{min-height:44px;padding:0 16px;font-size:14px;font-weight:750}
+#hint{font-size:13px;font-weight:600}
+#chatbar button{min-height:62px;padding:8px 3px;gap:5px;font-size:11px;font-weight:800}
+#chatbar button svg{width:22px;height:22px;color:inherit}
+#chatbar button.danger svg{color:inherit}
+#sendinput{min-height:60px;font-weight:600}
+#sendbtn{min-width:62px;height:60px;padding:0 16px;font-weight:800}
+#sendbtn span{font-size:13px}
+.copybtn,.answer-copy{min-height:44px;font-size:12px;font-weight:750}
+#body .msghead .who,#body .msghead .time{font-size:11px}
+#body .msg.user .txt{font-weight:650}
+#body .msg.assistant .txt{font-weight:600}
+/* Keep colour, but let the dark surface show through the buttons. */
+.navbtn.active{background:var(--nav-soft,rgba(167,139,250,.14));color:var(--nav,var(--accent2));border-color:var(--nav-line,rgba(167,139,250,.35))}
+#chatbar button:nth-child(1){background:rgba(34,211,238,.16);color:#22d3ee;border-color:rgba(34,211,238,.48)}
+#chatbar button:nth-child(2){background:rgba(167,139,250,.16);color:#a78bfa;border-color:rgba(167,139,250,.48)}
+#chatbar button:nth-child(3),#chatbar button.danger{background:rgba(96,165,250,.14);color:#60a5fa;border-color:rgba(96,165,250,.45)}
+#chatbar button:nth-child(4){background:rgba(45,212,191,.16);color:#2dd4bf;border-color:rgba(45,212,191,.48)}
+#sendbtn{background:rgba(167,139,250,.20);color:#ddd3ff;border-color:rgba(167,139,250,.62)}
+.widebtn{background:rgba(96,165,250,.16);color:var(--blue);border-color:rgba(96,165,250,.45)}
+#memorysave{background:rgba(52,211,153,.18);color:var(--green);border-color:rgba(52,211,153,.50)}
+#downloadall{background:rgba(52,211,153,.18);color:var(--green);border-color:rgba(52,211,153,.50)}
+#opensite{background:rgba(167,139,250,.18);color:var(--violet);border-color:rgba(167,139,250,.50)}
+#modalbtns #modalok{background:rgba(96,165,250,.18);color:var(--blue);border-color:rgba(96,165,250,.50)}
+@media(max-width:699px){
+  .navbtn{min-height:46px;padding:0 10px;font-size:11px}
+  .tab{min-height:44px;padding:0 14px;font-size:13px}
+  #chatbar button{min-height:62px;padding:7px 2px;font-size:11px}
+  #sendinput{min-height:60px}
+  #sendbtn{min-width:60px;height:60px;padding:0 13px}
+  #sendbtn span{font-size:12px}
+}
 </style></head><body>
 <div id="appbar">
-  <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg></div><div class="brandtext"><h1>ARMANI AI</h1><span>__H_mini.private_chats__</span></div></div>
+  <div class="brand dynamic-island"><div class="logo">__ARMANI_LOGO__</div><div class="brandtext"><h1>ARMANI AI</h1><span>__H_mini.private_chats__</span></div></div>
   <nav class="nav" aria-label="__H_mini.sections__">
     <button id="chatsnav" data-section="chats" class="navbtn active" onclick="showSection('chats')" aria-label="__H_nav.chats__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H8l-4 3V5z"/><path d="M8 9h8M8 12h5"/></svg><span>__H_nav.chats__</span></button>
     <button id="servicesnav" data-section="services" class="navbtn" onclick="showSection('services')" aria-label="__H_nav.services__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 14.5 14.5 9M7 17l-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0M17 7l1-1a3.5 3.5 0 0 1 5 5l-4 4a3.5 3.5 0 0 1-5 0" transform="translate(-1 -1) scale(.92)"/></svg><span>__H_nav.services__</span></button>
@@ -1130,7 +1267,7 @@ body{background-image:radial-gradient(900px 420px at 12% -10%,rgba(96,165,250,.1
     <button type="button" onclick="shareChat()" aria-label="__H_chat.share__" title="__H_chat.share__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.2 10.8 7.6-4.5M8.2 13.2l7.6 4.5"/></svg><span>__H_chat.share__</span></button>
   </div>
   <div id="body">__BODY__</div>
-  <div id="sendrow"><input id="sendinput" placeholder="__H_chat.message__" maxlength="2000" aria-label="__H_chat.message__"><button id="sendbtn" onclick="sendMsg()" aria-label="__H_chat.send__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 17 8-17 8 3-8-3-8zM7 12h14"/></svg></button></div>
+  <div id="sendrow"><input id="sendinput" placeholder="__H_chat.message__" maxlength="2000" aria-label="__H_chat.message__"><button id="sendbtn" onclick="sendMsg()" aria-label="__H_chat.send__"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 17 8-17 8 3-8-3-8zM7 12h14"/></svg><span>__H_chat.send__</span></button></div>
 </section>
 <section id="memoryview" hidden>
   <button type="button" class="panelback" onclick="showSection('chats')" aria-label="__H_nav.back_chats__">__BACK_SVG__<span>__H_nav.back_chats__</span></button>
@@ -1321,11 +1458,11 @@ async function sendMsg(){
   inp.value='';inp.disabled=true;
   const body=document.getElementById('body');
   const now=new Date().toTimeString().slice(0,5);
-  body.insertAdjacentHTML('beforeend',`<div class='msg user'><div class='who'>${tr('chat.user')}</div><div class='txt'></div><div class='time'>${now}</div></div>`);
+  body.insertAdjacentHTML('beforeend',`<div class='msg user'><div class='msghead'><span class='who'>${tr('chat.user')}</span><span class='time'>${now}</span></div><div class='txt'></div></div>`);
   body.lastElementChild.querySelector('.txt').textContent=text;
   const wantsImg=/нарисуй|сгенерируй|картинк|draw|generate|image|画|生成|图片/i.test(text);
-  const pend=document.createElement('div');pend.className='msg';
-  pend.innerHTML=`<div class='who'>ARMANI AI</div><div class='txt'>${wantsImg?tr('chat.drawing'):tr('chat.thinking')}</div>`;
+  const pend=document.createElement('div');pend.className='msg assistant';
+  pend.innerHTML=`<div class='msghead'><span class='msg-avatar' aria-hidden='true'>__ARMANI_LOGO__</span><span class='who'>ARMANI AI</span></div><div class='txt'>${wantsImg?tr('chat.drawing'):tr('chat.thinking')}</div>`;
   body.appendChild(pend);body.scrollTop=body.scrollHeight;
   let d;
   try{
@@ -1334,7 +1471,9 @@ async function sendMsg(){
     if(!r.ok||d.error){pend.querySelector('.txt').textContent=d.error||tr('mini.send_failed');}
     else{
       pend.outerHTML=d.answer_html;
-      curIdNow=viewId;paintSwitch();
+      // Sending does not implicitly make the viewed chat current.
+      if(d.current!=null)curIdNow=+d.current;
+      paintSwitch();
       const sel=document.querySelector('.tab.sel');
       if(sel&&d.title)sel.textContent=d.title;
     }
@@ -1362,7 +1501,7 @@ async function newChat(){
   document.querySelectorAll('.tab').forEach(t=>t.classList.remove('sel'));
   const tab=document.createElement('button');tab.type='button';tab.className='tab sel';tab.dataset.id=d.id;tab.textContent=d.title;tab.onclick=()=>openChat(tab);tabs.appendChild(tab);
   viewId=d.id;curIdNow=d.id;
-  document.getElementById('body').innerHTML=`<div class='msg'><div class='txt'>${tr('chat.empty')}</div></div>`;
+  document.getElementById('body').innerHTML=`<div class='msg empty-state'><div class='txt'>${tr('chat.empty')}</div></div>`;
   paintSwitch();
 }
 function renStart(){if(viewId==null)return;const sel=document.querySelector('.tab.sel');modalOpen(tr('chat.rename_title'),sel?sel.textContent.replace(/^•\\s*/,''):'');}
@@ -1418,13 +1557,14 @@ SHARE_PAGE = """<!doctype html><html lang="__LANG__"><head><meta charset="utf-8"
 *{box-sizing:border-box;margin:0;padding:0}[hidden]{display:none!important}
 body{background:var(--bg);color:var(--text);font:15px/1.55 -apple-system,'Segoe UI',Roboto,Arial,sans-serif;padding:calc(14px + env(safe-area-inset-top)) 14px calc(28px + env(safe-area-inset-bottom))}
 #hdr{max-width:760px;margin:0 auto;padding:0 0 14px;font-size:17px;font-weight:800;display:flex;align-items:center;gap:9px;border-bottom:1px solid var(--line)}
-#hdr svg{width:23px;height:23px}#bd{max-width:760px;margin:0 auto;padding:16px 0 0}
+#hdr svg{width:23px;height:auto}#bd{max-width:760px;margin:0 auto;padding:16px 0 0}
 .msg{background:var(--surface);border:1px solid var(--line);border-radius:15px;padding:13px;margin-bottom:11px}.msg.user{background:var(--surface2)}.who{font-size:10px;letter-spacing:.11em;color:var(--muted);text-transform:uppercase;margin-bottom:6px}.txt{white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere}.txt p{margin:0 0 10px}.photo{width:100%;max-width:420px;border-radius:14px;display:block;margin:6px 0}.time{font-size:10px;color:var(--muted);margin-top:7px;text-align:right}
+.msghead{display:flex;align-items:center;gap:7px;margin-bottom:6px}.msghead .who{margin-bottom:0}.msghead .time{margin:0 0 0 auto}.msg.user .msghead{justify-content:flex-end}.msg.user .msghead .time{margin-left:8px}.msg-avatar{width:26px;height:26px;display:grid;place-items:center;flex:0 0 auto;background:transparent}.msg-avatar svg{width:100%;height:auto}
 code{background:var(--surface2);border:1px solid var(--line);border-radius:8px;padding:1px 6px;font:12.5px ui-monospace,Menlo,Consolas,monospace;color:var(--text)}pre{background:var(--bg);border:1px solid var(--line);border-radius:13px;padding:12px;overflow-x:auto;font:13px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:8px 0;tab-size:4}.frac{display:inline-flex;flex-direction:column;align-items:center;vertical-align:middle;margin:0 3px}.frac .fn{border-bottom:1.5px solid var(--text);padding:0 5px}.frac .fd{padding:0 5px}
 .codebox{background:var(--bg);border:1px solid var(--line);border-radius:13px;margin:8px 0;overflow:hidden}.codebar{display:flex;justify-content:space-between;align-items:center;gap:8px;background:var(--surface2);padding:7px 9px;font-size:12px;color:var(--muted)}.copybtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:10px;cursor:pointer;min-height:38px;padding:6px 9px;font:inherit;font-size:12px}.copybtn:active,.copybtn.done{background:var(--surface2);color:var(--muted)}.copyicon{width:16px;height:16px}.answer-copy{margin-top:9px}.answer-source{display:none!important}
 @media(prefers-color-scheme:light){:root{color-scheme:light;--bg:#f5f5f6;--surface:#ffffff;--surface2:#eeeeef;--line:#dcdde1;--text:#222326;--muted:#686b72;--accent:#27292d;--accent-text:#ffffff}}
 </style></head><body>
-<div id="hdr"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 20h18L12 3Z"/><path d="M12 8v7M8 15h8"/></svg><span>__TITLE__</span></div>
+<div id="hdr">__ARMANI_LOGO__<span>__TITLE__</span></div>
 <div id="bd">__BODY__</div>
 <script>const I18N=__I18N__;const tr=(key)=>I18N[key]||key;__COPY_JS__</script>
 </body></html>"""
@@ -1485,11 +1625,12 @@ async def chats_send(request: web.Request) -> web.Response:
     label = "" if int(chat_id) == int(prev_current) else f"🗂 {chat_title}\n\n"
     label_html = "" if not label else f"🗂 <b>{html.escape(chat_title)}</b>\n\n"
 
-    # продолжаем ИМЕННО этот чат
-    db.set_current_chat(uid, chat_id)
+    # Продолжаем именно открытый чат, но не меняем текущий чат бота:
+    # открытие/просмотр и отправка сообщения — не явная команда переключения.
+    # История читается и пишется по тому же chat_id, который проверен выше.
     row = db.ensure_user(uid)
     memory = row["memory"] if "memory" in row.keys() else ""
-    history = db.get_history(uid, limit=8)
+    history = db.get_history(uid, limit=8, chat_id=chat_id)
 
     from handlers import (
         _IMAGE_INTENT_RE,
@@ -1503,11 +1644,7 @@ async def chats_send(request: web.Request) -> web.Response:
     tier = norm_tier(row["model"])
     is_image = bool(_IMAGE_INTENT_RE.search(text))
     now_str = time.strftime("%H:%M")
-    user_html = (
-        f"<div class='msg user'><div class='who'>{_tr('chat.user')}</div>"
-        f"<div class='txt'>{html.escape(text)}</div>"
-        f"<div class='time'>{now_str}</div></div>"
-    )
+    user_html = _message_html({"role": "user", "content": text, "time": now_str})
     try:
         if is_image:
             from providers.qwen import create_image, refine_image_prompt
@@ -1524,13 +1661,18 @@ async def chats_send(request: web.Request) -> web.Response:
             )
             img, model = await create_image(full_prompt, ref_image=_ref, tier=tier)
             _gpid = photos.save_photo(uid, img)
-            _u1 = db.add_history(uid, "user", text)
-            _a1 = db.add_history(uid, "assistant", f"[картинка:{_gpid}] {text}")
+            _u1 = db.add_history(uid, "user", text, chat_id=chat_id)
+            _a1 = db.add_history(
+                uid, "assistant", f"[картинка:{_gpid}] {text}", chat_id=chat_id
+            )
             _img_url = f"/chats/{request.match_info['token']}/photo/{_gpid}"
             answer_html = (
-                "<div class='msg'><div class='who'>ARMANI AI</div><div class='txt'>"
+                "<div class='msg assistant'><div class='msghead'>"
+                f"<span class='msg-avatar' aria-hidden='true'>{ARMANI_LOGO_SVG}</span>"
+                "<span class='who'>ARMANI AI</span>"
+                f"<span class='time'>{html.escape(model)}</span></div><div class='txt'>"
                 f"<img class='photo' src='{_img_url}' alt='{_tr('chat.image_alt')}'>"
-                f"<div class='time'>{html.escape(model)}</div></div></div>"
+                "</div></div>"
             )
             _mirror_photo(uid, img, text, label)
         else:
@@ -1538,8 +1680,8 @@ async def chats_send(request: web.Request) -> web.Response:
                 text, mode="text", memory=memory, history=history,
                 tier=tier,
             )
-            _u2 = db.add_history(uid, "user", text)
-            _a2 = db.add_history(uid, "assistant", answer)
+            _u2 = db.add_history(uid, "user", text, chat_id=chat_id)
+            _a2 = db.add_history(uid, "assistant", answer, chat_id=chat_id)
             answer_html = _message_html(
                 {"role": "assistant", "content": answer, "time": now_str},
                 f"/chats/{request.match_info['token']}",
@@ -1554,7 +1696,9 @@ async def chats_send(request: web.Request) -> web.Response:
 
         import handlers as _h
 
-        _aio.get_running_loop().create_task(_h._autoname_chat(uid, text[:120]))
+        _aio.get_running_loop().create_task(
+            _h._autoname_chat(uid, text[:120], chat_id=chat_id)
+        )
     except Exception:
         pass
     _SEND_LAST[request.match_info["token"]] = time.monotonic()  # окно до конца обработки
@@ -1562,6 +1706,7 @@ async def chats_send(request: web.Request) -> web.Response:
     return web.json_response({
         "ok": 1,
         "title": str(chat["title"])[:22],
+        "current": int(prev_current),
         "user_html": user_html,
         "answer_html": answer_html,
         "ids": {"user": int(_u1 if is_image else _u2), "assistant": int(_a1 if is_image else _a2)},

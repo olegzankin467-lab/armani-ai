@@ -65,6 +65,11 @@ class Wait(StatesGroup):
     prompt = State()
 
 
+# The same token-creation URL is already used by the localized GitHub instructions.
+# Keep the button URL raw (&), while the HTML instruction uses &amp;.
+GITHUB_TOKEN_URL = "https://github.com/settings/tokens/new?scopes=repo&description=ARMANI%20AI"
+
+
 class ChatRename(StatesGroup):
     input = State()
 
@@ -195,10 +200,13 @@ def _is_unnamed(title: str) -> bool:
     return title in UNNAMED_TITLES or title.startswith("Чат ·") or title.startswith("Чат ")
 
 
-async def _autoname_chat(user_id: int, prompt: str):
+async def _autoname_chat(user_id: int, prompt: str, chat_id: int | None = None):
     """Нейронка даёт чату короткое точное имя по первому сообщению (New chat → «Поиск о Роналду»)."""
     try:
-        chat_id = db.get_current_chat(user_id)
+        # Mini-app sends name the chat they were sent to, without switching
+        # the bot's current chat underneath them.
+        if chat_id is None:
+            chat_id = db.get_current_chat(user_id)
         chat_row = db.get_chat(chat_id)
         if not chat_row or not _is_unnamed(chat_row["title"]):
             return
@@ -790,6 +798,13 @@ async def cmd_language(message: Message, state: FSMContext):
     await _show_language_picker(message, db.get_user_language(message.from_user.id))
 
 
+@router.message(Command("help", ignore_case=True))
+async def cmd_help(message: Message):
+    """Show the user guide without creating a chat or changing the current mode."""
+    language = _language_for(message.from_user.id)
+    await message.answer(_tr("guide.text", language), reply_markup=main_menu(language))
+
+
 @router.callback_query(F.data.startswith("lang:"))
 async def cb_language(cb: CallbackQuery, state: FSMContext):
     code = cb.data.split(":", 1)[1]
@@ -1091,9 +1106,22 @@ async def cmd_export(message: Message):
 
 @router.message(Command("cancel", ignore_case=True))
 async def cmd_cancel(message: Message, state: FSMContext):
-    await state.clear()
+    data = await state.get_data()
+    return_to_agent = bool(data.get("return_to_agent"))
     language = db.get_user_language(message.from_user.id)
-    await message.answer(_tr("cancel.done", language), reply_markup=main_menu(language))
+    if return_to_agent:
+        await _dismiss_agent_github_offer(message, state, getattr(message, "bot", None))
+        await state.clear()
+        await state.set_state(Wait.prompt)
+        await state.update_data(
+            mode="agent", agent_github_prompt=False, agent_github_prompt_message_id=None,
+        )
+        db.set_mode(message.from_user.id, "agent")
+        text = _tr("cancel.done", language) + "\n\n" + _tr("agent.github_cancelled", language)
+    else:
+        await state.clear()
+        text = _tr("cancel.done", language)
+    await message.answer(text, reply_markup=main_menu(language))
 
 
 # ---------------------------------------------------------------------- меню
@@ -1408,6 +1436,115 @@ async def cb_chatshare(cb: CallbackQuery, bot: Bot):
 
 # ------------------------------------------------------------- выбор режима
 
+
+def _github_linked(user_id: int) -> bool:
+    """GitHub is optional for Agent; only a saved PAT enables its tools."""
+    return bool(db_helpers.get_user_setting(user_id, "github_pat"))
+
+
+def _agent_github_prompt_kb(language: str | None = None) -> InlineKeyboardMarkup:
+    """A non-blocking offer: the next normal message still goes to Agent."""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=_tr("agent.github_link", language),
+            callback_data="agent:github_link",
+        )],
+        [InlineKeyboardButton(
+            text=_tr("agent.github_continue", language),
+            callback_data="agent:github_continue",
+        )],
+        [InlineKeyboardButton(text=_tr("common.back", language), callback_data="menu")],
+    ])
+
+
+async def _dismiss_agent_github_offer(
+    message: Message, state: FSMContext, bot: Bot | None = None,
+) -> None:
+    """Remove the old offer when the user starts an Agent task directly."""
+    data = await state.get_data()
+    if not data.get("agent_github_prompt"):
+        return
+    prompt_id = data.get("agent_github_prompt_message_id")
+    await state.update_data(
+        agent_github_prompt=False, agent_github_prompt_message_id=None,
+    )
+    if not prompt_id:
+        return
+    target_bot = bot or getattr(message, "bot", None)
+    if target_bot is None:
+        return
+    language = _language_for(message.from_user.id)
+    chat_id = getattr(getattr(message, "chat", None), "id", message.from_user.id)
+    try:
+        await target_bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=prompt_id,
+            text=_tr("mode.agent", language),
+            reply_markup=return_kb(language),
+        )
+    except Exception as exc:
+        # A deleted/old menu message must never block the actual Agent task.
+        log.info("agent GitHub offer dismissal skipped: %s", exc)
+
+
+async def _resume_agent_without_github(cb: CallbackQuery, state: FSMContext) -> None:
+    """Leave the optional offer without changing the Agent into a text chat."""
+    language = _language_for(cb.from_user.id)
+    await state.clear()
+    await state.set_state(Wait.prompt)
+    await state.update_data(
+        mode="agent", agent_github_prompt=False, agent_github_prompt_message_id=None,
+    )
+    db.set_mode(cb.from_user.id, "agent")
+    text = _tr("mode.agent", language)
+    try:
+        await cb.message.edit_text(text, reply_markup=return_kb(language))
+    except TelegramBadRequest:
+        await cb.message.answer(text, reply_markup=return_kb(language))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "agent:github_continue")
+async def cb_agent_github_continue(cb: CallbackQuery, state: FSMContext):
+    await _resume_agent_without_github(cb, state)
+
+
+@router.callback_query(F.data == "agent:github_link")
+async def cb_agent_github_link(cb: CallbackQuery, state: FSMContext):
+    """Open the existing PAT flow, remembering that Agent should be restored."""
+    language = _language_for(cb.from_user.id)
+    if _github_linked(cb.from_user.id):
+        await cb.answer(_tr("agent.github_already_linked", language), show_alert=True)
+        return
+    await state.set_state(ServiceToken.input)
+    await state.update_data(service="github", return_to_agent=True)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=_tr("service.github_open", language), url=GITHUB_TOKEN_URL,
+        )],
+        [InlineKeyboardButton(
+            text=_tr("agent.github_continue", language),
+            callback_data="agent:github_continue",
+        )],
+        [InlineKeyboardButton(text=_tr("common.back", language), callback_data="menu")],
+    ])
+    text = (
+        f"{_tr('service.github_desc', language)}\n\n"
+        + _tr("service.send_value", language)
+    )
+    try:
+        await cb.message.edit_text(text, reply_markup=kb)
+        instruction_message = cb.message
+    except TelegramBadRequest:
+        instruction_message = await cb.message.answer(text, reply_markup=kb)
+    await state.update_data(
+        agent_github_prompt_message_id=getattr(
+            instruction_message, "message_id", getattr(cb.message, "message_id", None),
+        ),
+    )
+    await cb.answer()
+
+
 @router.callback_query(F.data.startswith("mode:"))
 async def cb_mode(cb: CallbackQuery, state: FSMContext):
     requested_mode = cb.data.split(":", 1)[1]
@@ -1424,11 +1561,30 @@ async def cb_mode(cb: CallbackQuery, state: FSMContext):
     await state.set_state(Wait.prompt)
     await state.update_data(mode=mode)
     db.set_mode(cb.from_user.id, mode)
-    text = _tr(f"mode.{mode}", language)
+    show_github_offer = mode == "agent" and not _github_linked(cb.from_user.id)
+    if show_github_offer:
+        # This is shown only on an explicit Agent selection.  The FSM remains
+        # Wait.prompt, so the user can ignore the offer and send a task directly.
+        await state.update_data(agent_github_prompt=True, agent_github_prompt_message_id=None)
+        text = _tr("agent.github_prompt", language)
+        kb = _agent_github_prompt_kb(language)
+    else:
+        await state.update_data(
+            agent_github_prompt=False, agent_github_prompt_message_id=None,
+        )
+        text = _tr(f"mode.{mode}", language)
+        kb = return_kb(language)
     try:
-        await cb.message.edit_text(text, reply_markup=return_kb(language))
+        await cb.message.edit_text(text, reply_markup=kb)
+        prompt_message = cb.message
     except TelegramBadRequest:
-        await cb.message.answer(text, reply_markup=return_kb(language))
+        prompt_message = await cb.message.answer(text, reply_markup=kb)
+    if show_github_offer:
+        await state.update_data(
+            agent_github_prompt_message_id=getattr(
+                prompt_message, "message_id", getattr(cb.message, "message_id", None),
+            ),
+        )
     await cb.answer()
 
 
@@ -1732,7 +1888,7 @@ _TOOL_UP_RE = re.compile(
 
 # Глаголы правки фото: ими отличаем инструкцию «вставь 1 фото…» от вопроса
 _EDIT_CMD_RE = re.compile(
-    r"(встав|замени|перерис|перенес|поменя|исправ|убери|убрал|удал|добав|налож|"
+    r"(встав|замени|перерис|передел|перенес|поменя|исправ|убери|убрал|удал|добав|налож|"
     r"улучш|сдела|отредактир|обои|сочнее|четче|ярче)", re.IGNORECASE)
 
 
@@ -2132,6 +2288,9 @@ async def on_voice(message: Message, state: FSMContext, bot: Bot, media=None):
 async def on_prompt(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     mode = data.get("mode") or "auto"
+    if mode == "agent":
+        # Ignoring the optional offer must also remove its old inline button.
+        await _dismiss_agent_github_offer(message, state, bot)
     row = db.ensure_user(message.from_user.id)
     tier = norm_tier(row["model"])
     language = _language_for(message.from_user.id)
@@ -2186,11 +2345,9 @@ async def on_prompt(message: Message, state: FSMContext, bot: Bot):
         last = _ART_LAST.get(message.from_user.id)
         image_context = bool(last and time.monotonic() - last[1] <= 1800)
         mode = _auto_mode(prompt, image_context=image_context)
-    elif mode == "text" and _IMAGE_INTENT_RE.search(prompt):
-        # Backward compatibility for old inline "Text" keyboards.
-        mode = "image"
-        await state.update_data(mode="image")
-        db.set_mode(message.from_user.id, "image")
+    # Явный режим Text остаётся текстовым для обычных сообщений. Не меняем
+    # состояние пользователя по одному регулярному выражению: это ломало
+    # следующий запрос и возвращало совет «выбери режим Картинка».
 
     label = {
         "text": _tr("status.thinking", language),
@@ -2919,15 +3076,31 @@ async def on_service_token(message: Message, state: FSMContext):
             return
         who = r.json().get("login", "?")
         db_helpers.set_user_setting(message.from_user.id, info["key"], token)
-        await state.clear()
+        return_to_agent = bool(data.get("return_to_agent"))
+        if return_to_agent:
+            # The PAT input fields and the old instruction buttons are finished;
+            # restore the mode that opened the offer for the next Agent task.
+            await _dismiss_agent_github_offer(message, state, getattr(message, "bot", None))
+            await state.clear()
+            await state.set_state(Wait.prompt)
+            await state.update_data(
+                mode="agent", agent_github_prompt=False, agent_github_prompt_message_id=None,
+            )
+            db.set_mode(message.from_user.id, "agent")
+            text = (
+                _tr("service.github.connected", language, who=html.escape(who))
+                + "\n\n"
+                + _tr("agent.github_ready", language)
+            )
+        else:
+            # /services keeps its original behaviour and returns to the menu.
+            await state.clear()
+            text = _tr("service.github.connected", language, who=html.escape(who))
         try:
             await message.delete()
         except TelegramBadRequest:
             pass
-        await message.answer(
-            _tr("service.github.connected", language, who=html.escape(who)),
-            reply_markup=main_menu(language),
-        )
+        await message.answer(text, reply_markup=main_menu(language))
         return
 
     # ---- gmail: пароль + реальная проверка входом ----
